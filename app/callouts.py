@@ -2106,6 +2106,22 @@ def mark_callout_sent(callout_id, message_id):
         connection.close()
 
 
+def mark_callout_console_printed(callout_id):
+    """Record a queued callout after it was printed in the local terminal."""
+    connection = _open_database()
+    try:
+        cursor = connection.execute(
+            """UPDATE automatic_callouts
+            SET delivery_status='sent',last_error=NULL,updated_at=?
+            WHERE id=? AND delivery_status='queued'""",
+            (_now(), callout_id),
+        )
+        connection.commit()
+        return cursor.rowcount == 1
+    finally:
+        connection.close()
+
+
 def mark_callout_delivery_error(callout_id, error, retryable=False):
     connection = _open_database()
     try:

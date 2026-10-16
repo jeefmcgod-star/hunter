@@ -700,12 +700,14 @@ class PumpPortalMigrationWorker:
                         self._record_connection_event(
                             connection, "disconnected", error
                         )
+                    delay = min(self._backoff_seconds, 60.0)
+                    retry_after = delay + random.uniform(0, delay * 0.25)
                     self._log_error(
                         f"PumpPortal migration stream disconnected "
-                        f"({type(error).__name__}): {self._redact(error)}"
+                        f"({type(error).__name__}): {self._redact(error)}; "
+                        f"retrying in {retry_after:.1f}s"
                     )
-                    delay = min(self._backoff_seconds, 60.0)
-                    self.stop_event.wait(delay + random.uniform(0, delay * 0.25))
+                    self.stop_event.wait(retry_after)
                     self._backoff_seconds = min(delay * 2, 60.0)
         except Exception as error:
             self._log_error(

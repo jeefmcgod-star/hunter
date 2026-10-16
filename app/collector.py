@@ -2065,7 +2065,12 @@ def _run_forever(stop_event):
                 "set SOLANA_TRACKER_API_KEY to enable it.",
                 flush=True,
             )
-        if tracker_keys or os.getenv("SOLANA_TRACKER_DATASTREAM_API_KEY", "").strip():
+        if (
+            tracker_keys
+            or os.getenv("SOLANA_TRACKER_DATASTREAM_API_KEY", "").strip()
+            or os.getenv("SOLANA_TRACKER_WS_URL", "").strip()
+            or os.getenv("SOLANA_TRACKER_DATASTREAM_URL", "").strip()
+        ):
             kol_wallet_worker = KolWalletTrackerWorker(
                 db_path=DB_PATH, stop_event=stop_event
             )
@@ -2073,7 +2078,8 @@ def _run_forever(stop_event):
         else:
             _safe_print(
                 "Solana Tracker KOL wallet streaming is not configured; "
-                "set SOLANA_TRACKER_DATASTREAM_API_KEY or SOLANA_TRACKER_API_KEY.",
+                "set SOLANA_TRACKER_WS_URL from the dashboard, or configure "
+                "SOLANA_TRACKER_DATASTREAM_API_KEY.",
                 flush=True,
             )
     except BaseException:

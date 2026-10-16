@@ -17,7 +17,7 @@ from app.callouts import (
     callout_digest,
     get_queued_callouts,
     initialize_callouts,
-    mark_callout_sent,
+    mark_callout_console_printed,
     scan_new_snapshots,
 )
 
@@ -127,7 +127,7 @@ def _scan_and_print_console_callouts():
                 f"\n[CALLOUT] Token CA: {mint} | Stage: {stage} | Market Called At: Mcap {mcap_str}, Price {price_str}\n",
                 flush=True,
             )
-            mark_callout_sent(callout["id"], "console")
+            mark_callout_console_printed(callout["id"])
     except Exception as error:
         print(f"Error during console callout scan: {error}", flush=True)
 

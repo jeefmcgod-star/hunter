@@ -1,3 +1,4 @@
+import asyncio
 import sqlite3
 import tempfile
 import unittest
@@ -5,8 +6,10 @@ from pathlib import Path
 
 from app.kol_wallet_tracker import (
     KolWalletTrackerWorker,
+    build_datastream_url,
     load_wallet_roster,
     normalize_wallet_trade,
+    reply_to_datastream_ping,
 )
 
 
@@ -19,6 +22,32 @@ class KolWalletTrackerTests(unittest.TestCase):
         self.assertEqual(len(roster), 160)
         self.assertEqual(len(set(roster)), 160)
         self.assertEqual(roster[self.WALLET], "Nosh")
+
+    def test_dashboard_websocket_url_is_preferred_and_validated(self):
+        self.assertEqual(
+            build_datastream_url(websocket_url="wss://stream.example/key?auth=secret"),
+            "wss://stream.example/key?auth=secret",
+        )
+        self.assertEqual(
+            build_datastream_url(datastream_api_key="key/with space"),
+            "wss://datastream.solanatracker.io/key%2Fwith%20space",
+        )
+        with self.assertRaisesRegex(ValueError, "valid wss://"):
+            build_datastream_url(websocket_url="https://stream.example/key")
+
+    def test_json_ping_gets_pong_reply(self):
+        class FakeSocket:
+            def __init__(self):
+                self.sent = []
+
+            async def send(self, message):
+                self.sent.append(message)
+
+        socket = FakeSocket()
+        was_ping = asyncio.run(reply_to_datastream_ping(socket, {"type": "ping"}))
+        self.assertTrue(was_ping)
+        self.assertEqual(socket.sent, ['{"type": "pong"}'])
+        self.assertFalse(asyncio.run(reply_to_datastream_ping(socket, {"type": "message"})))
 
     def test_normalizes_exact_mint_buy_and_sell_without_treating_transfers_as_buys(self):
         buy = {

@@ -9,8 +9,10 @@ import sqlite3
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote, urlsplit
 
 import websockets
+from dotenv import load_dotenv
 
 from app.db import DB_PATH, connect, run_write_transaction
 from app.token_creation import is_solana_public_key
@@ -21,6 +23,57 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ROSTER_PATH = ROOT / "config" / "kol_wallets.json"
 STREAM_URL = "wss://datastream.solanatracker.io/{}"
 LOGGER = logging.getLogger(__name__)
+
+
+def build_datastream_url(*, websocket_url=None, datastream_api_key=None, api_key=None):
+    """Prefer the provider's full dashboard URL; retain legacy key settings."""
+    load_dotenv(ROOT / ".env", override=False)
+    configured_url = (
+        websocket_url
+        or os.getenv("SOLANA_TRACKER_WS_URL", "").strip()
+        or os.getenv("SOLANA_TRACKER_DATASTREAM_URL", "").strip()
+    )
+    if configured_url:
+        parsed = urlsplit(configured_url)
+        if parsed.scheme != "wss" or not parsed.netloc or parsed.fragment:
+            raise ValueError("Solana Tracker WebSocket URL must be a valid wss:// URL.")
+        return configured_url
+
+    key = (
+        datastream_api_key
+        or os.getenv("SOLANA_TRACKER_DATASTREAM_API_KEY", "").strip()
+        or api_key
+        or (configured_solana_tracker_api_keys() or (None,))[0]
+    )
+    if not isinstance(key, str) or not key.strip():
+        raise ValueError(
+            "Set SOLANA_TRACKER_WS_URL from the Datastream dashboard, or configure "
+            "SOLANA_TRACKER_DATASTREAM_API_KEY."
+        )
+    return STREAM_URL.format(quote(key.strip(), safe=""))
+
+
+def describe_datastream_error(error):
+    """Summarize disconnects without exposing a credential-bearing URL."""
+    if isinstance(error, websockets.exceptions.ConnectionClosed):
+        reason = getattr(error, "reason", None)
+        suffix = f", reason={reason!r}" if reason else ""
+        return f"server closed WebSocket (code={error.code}{suffix})"
+    response = getattr(error, "response", None)
+    status = getattr(response, "status_code", None)
+    if isinstance(status, int):
+        return f"WebSocket handshake rejected with HTTP {status}"
+    if isinstance(error, OSError) and getattr(error, "errno", None) is not None:
+        return f"{type(error).__name__} (errno={error.errno})"
+    return type(error).__name__
+
+
+async def reply_to_datastream_ping(websocket, message):
+    """Reply to Solana Tracker's JSON heartbeat (distinct from WS ping frames)."""
+    if isinstance(message, dict) and message.get("type") == "ping":
+        await websocket.send(json.dumps({"type": "pong"}))
+        return True
+    return False
 
 
 def load_wallet_roster(path=DEFAULT_ROSTER_PATH):
@@ -113,19 +166,18 @@ class KolWalletTrackerWorker:
     """Subscribe to configured wallets using Solana Tracker Datastream."""
 
     def __init__(self, *, db_path=DB_PATH, stop_event=None, roster_path=DEFAULT_ROSTER_PATH,
-                 api_key=None, reconnect_max_seconds=60):
+                 api_key=None, datastream_api_key=None, websocket_url=None,
+                 reconnect_max_seconds=60):
         if isinstance(reconnect_max_seconds, bool) or not isinstance(reconnect_max_seconds, int) or reconnect_max_seconds < 1:
             raise ValueError("reconnect_max_seconds must be a positive integer.")
         self.db_path = db_path
         self.stop_event = stop_event or threading.Event()
         self.roster_path = roster_path
-        self.api_key = (
-            api_key
-            or os.getenv("SOLANA_TRACKER_DATASTREAM_API_KEY", "").strip()
-            or (configured_solana_tracker_api_keys() or (None,))[0]
+        self.websocket_url = build_datastream_url(
+            websocket_url=websocket_url,
+            datastream_api_key=datastream_api_key,
+            api_key=api_key,
         )
-        if not self.api_key:
-            raise ValueError("Solana Tracker API key is required for KOL wallet streaming.")
         self.reconnect_max_seconds = reconnect_max_seconds
         self._thread = None
         self._loop = None
@@ -193,9 +245,10 @@ class KolWalletTrackerWorker:
         delay = 1
         while not self.stop_event.is_set():
             connected_since = datetime.now(timezone.utc).isoformat()
+            connection_started = asyncio.get_running_loop().time()
             try:
                 async with websockets.connect(
-                    STREAM_URL.format(self.api_key), ping_interval=20, ping_timeout=20,
+                    self.websocket_url, ping_interval=20, ping_timeout=20,
                     close_timeout=5, max_size=2 * 1024 * 1024,
                 ) as websocket:
                     for wallet in roster:
@@ -204,7 +257,6 @@ class KolWalletTrackerWorker:
                         }))
                         await asyncio.sleep(0.02)
                     self._set_state("connected", connected_since=connected_since)
-                    delay = 1
                     while not self.stop_event.is_set():
                         try:
                             raw = await asyncio.wait_for(websocket.recv(), timeout=1)
@@ -213,6 +265,8 @@ class KolWalletTrackerWorker:
                         try:
                             message = json.loads(raw)
                         except (TypeError, json.JSONDecodeError):
+                            continue
+                        if await reply_to_datastream_ping(websocket, message):
                             continue
                         trade = normalize_wallet_trade(message)
                         if trade is not None and trade["wallet"] in roster:
@@ -229,7 +283,14 @@ class KolWalletTrackerWorker:
                                     else:
                                         await asyncio.sleep(0.25 * (2 ** attempt))
             except (OSError, websockets.exceptions.WebSocketException, asyncio.TimeoutError) as error:
-                self._set_state("reconnecting", error=str(error)[:500])
+                connected_for = asyncio.get_running_loop().time() - connection_started
+                if connected_for >= 30:
+                    delay = 1
+                error_summary = describe_datastream_error(error)
+                self._set_state(
+                    "reconnecting",
+                    error=f"{error_summary}; retry_in={delay}s",
+                )
                 if self.stop_event.wait(delay):
                     break
                 delay = min(delay * 2, self.reconnect_max_seconds)

@@ -92,6 +92,17 @@ Hunter does not claim that every listed wallet meets Solana Tracker's private
 KOL-performance classification. These are confidence-only signals, never
 eligibility filters.
 
-If the Datastream subscription uses a separate credential, configure it as
-`SOLANA_TRACKER_DATASTREAM_API_KEY`; otherwise the worker falls back to the
-first configured `SOLANA_TRACKER_API_KEY`.
+For Datastream, copy the full `wss://` URL from the Solana Tracker dashboard to
+`SOLANA_TRACKER_WS_URL` in `.env`. The full URL may contain a credential, so
+keep it private. `SOLANA_TRACKER_DATASTREAM_API_KEY` remains available for
+accounts that provide a separate key; older deployments can still fall back to
+the first `SOLANA_TRACKER_API_KEY`. The worker answers Datastream JSON `ping`
+frames with `pong` and automatically rejoins all 160 wallet rooms after a
+reconnect. A successful socket connection alone does not prove trades are
+arriving; verify `kol_wallet_trade_observations` receives events.
+
+PumpPortal HTTP 5xx handshake failures are upstream gateway errors. Hunter
+keeps the migration inbox intact and retries with capped exponential backoff;
+new migration events cannot arrive until PumpPortal accepts the connection.
+The PumpSwap minimum-balance warning is separate from the free migration
+subscription.
