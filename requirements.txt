@@ -1,0 +1,5 @@
+httpx
+websockets>=12,<18
+python-dotenv
+discord.py>=2.3,<3
+groq>=0.13,<2

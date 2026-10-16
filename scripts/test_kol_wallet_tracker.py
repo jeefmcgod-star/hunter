@@ -1,0 +1,80 @@
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+
+from app.kol_wallet_tracker import (
+    KolWalletTrackerWorker,
+    load_wallet_roster,
+    normalize_wallet_trade,
+)
+
+
+class KolWalletTrackerTests(unittest.TestCase):
+    WALLET = "5o5P6jK1suNxykvh8Rj8JLYCPTi5HRNrpTvRmHw9iZsC"
+    MINT = "So11111111111111111111111111111111111111112"
+
+    def test_imported_roster_contains_all_unique_valid_source_wallets(self):
+        roster = load_wallet_roster()
+        self.assertEqual(len(roster), 160)
+        self.assertEqual(len(set(roster)), 160)
+        self.assertEqual(roster[self.WALLET], "Nosh")
+
+    def test_normalizes_exact_mint_buy_and_sell_without_treating_transfers_as_buys(self):
+        buy = {
+            "type": "message",
+            "data": {
+                "wallet": self.WALLET, "type": "buy", "tx": "buy-signature",
+                "time": 1792100000000,
+                "from": {"address": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"},
+                "to": {"address": self.MINT, "amount": 10,
+                       "token": {"address": self.MINT}},
+                "volume": {"usd": 50},
+            },
+        }
+        sell = {
+            **buy,
+            "data": {
+                **buy["data"], "type": "sell", "tx": "sell-signature",
+                "from": {"address": self.MINT, "amount": 5,
+                         "token": {"address": self.MINT}},
+                "to": {"address": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"},
+            },
+        }
+        self.assertEqual(normalize_wallet_trade(buy, expected_wallet=self.WALLET)["mint"], self.MINT)
+        self.assertEqual(normalize_wallet_trade(sell)["side"], "sell")
+        self.assertIsNone(normalize_wallet_trade(buy, expected_wallet="11111111111111111111111111111111"))
+        self.assertIsNone(normalize_wallet_trade({"data": {**buy["data"], "type": "transfer"}}))
+
+    def test_persists_wallet_roster_and_deduplicates_trade_signatures(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = Path(temp_dir) / "hunter.db"
+            worker = KolWalletTrackerWorker(db_path=db_path, api_key="test-key")
+            roster = worker._roster()
+            self.assertEqual(len(roster), 160)
+            event = {
+                "type": "message",
+                "data": {
+                    "wallet": self.WALLET, "type": "buy", "tx": "dedupe-signature",
+                    "time": 1792100000000,
+                    "from": {"address": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"},
+                    "to": {"address": self.MINT, "amount": 1,
+                           "token": {"address": self.MINT}},
+                    "volume": {"usd": 5},
+                },
+            }
+            trade = normalize_wallet_trade(event)
+            worker._persist_trade(trade)
+            worker._persist_trade(trade)
+            connection = sqlite3.connect(db_path)
+            self.assertEqual(connection.execute(
+                "SELECT COUNT(*) FROM kol_wallet_trade_observations"
+            ).fetchone()[0], 1)
+            self.assertEqual(connection.execute(
+                "SELECT COUNT(*) FROM tracked_kol_wallets"
+            ).fetchone()[0], 160)
+            connection.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

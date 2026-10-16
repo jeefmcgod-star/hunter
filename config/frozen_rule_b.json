@@ -1,0 +1,17 @@
+{
+  "name": "pool liq>=10000 AND buy_ratio_h24>=0.5",
+  "group": "pool",
+  "conditions": [
+    {
+      "field": "liquidity_usd",
+      "op": ">=",
+      "value": 10000
+    },
+    {
+      "field": "buy_ratio_h24",
+      "op": ">=",
+      "value": 0.5
+    }
+  ],
+  "frozen_at": "2026-10-06T04:38:41.3013254Z"
+}

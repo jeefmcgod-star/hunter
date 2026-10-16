@@ -1,0 +1,11 @@
+{
+  "source": "RugCheck public read-only API response fixture",
+  "method": "GET",
+  "endpoint_template": "https://api.rugcheck.xyz/v1/tokens/{mint}/report",
+  "requested_identifier_note": "Public Solana token mint; the response fixture retains the exact decoded report for identity testing.",
+  "http_status": 200,
+  "content_type": "application/json; charset=utf-8",
+  "fetched_at_utc": "2026-10-13T12:38:11.034205+00:00",
+  "response_bytes": 3255,
+  "storage": "decoded response JSON; no request headers, credentials, or HTTP error body stored"
+}

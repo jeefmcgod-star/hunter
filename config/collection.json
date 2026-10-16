@@ -1,0 +1,17 @@
+{
+  "market_features": {
+    "abnormal_price_jump_5m_threshold_pct": 50.0,
+    "flat_window_minutes": 15.0,
+    "flat_window_max_gap_minutes": 5.0,
+    "flat_range_threshold_pct": 0.1,
+    "window_max_gap_minutes": {
+      "m5": 2.5,
+      "h1": 10.0,
+      "h6": 30.0,
+      "h24": 120.0
+    }
+  },
+  "security": {
+    "minimum_observation_interval_minutes": 10
+  }
+}

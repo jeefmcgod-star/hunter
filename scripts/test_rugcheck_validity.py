@@ -1,0 +1,803 @@
+import json
+import sqlite3
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+from app import collector, rugcheck_logger
+from app.callouts import _filter_profile_observation
+from app.db import connect
+from app.token_analysis import load_token_analysis
+from app.rugcheck_evidence import classify_source_timestamp
+from scripts.report import rugcheck_report
+
+
+class _Response:
+    def __init__(self, status, payload=None, *, error=None, headers=None):
+        self.status_code = status
+        self.is_success = 200 <= status < 300
+        self.payload = payload
+        self.error = error
+        self.headers = headers or {"content-type": "application/json"}
+
+    def json(self):
+        if self.error:
+            raise self.error
+        return self.payload
+
+
+class _Client:
+    def __init__(self, response):
+        self.response = response
+
+    def get(self, *_args, **_kwargs):
+        return self.response
+
+
+class RugCheckValidityTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.database_path = Path(self.tempdir.name) / "rugcheck-validity.db"
+        self.connection = connect(self.database_path)
+        with patch("app.rugcheck_logger.DB_PATH", self.database_path):
+            setup = rugcheck_logger.open_database()
+            setup.close()
+        self.connection.close()
+        self.connection = connect(self.database_path)
+        self.connection.row_factory = sqlite3.Row
+        self.connection.executescript(
+            """CREATE TABLE IF NOT EXISTS token_checks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                mint TEXT UNIQUE, snapshot_id INTEGER, checked_at TEXT,
+                seconds_since_snapshot REAL, http_status INTEGER,
+                ds_liquidity_usd REAL, ds_mcap REAL, score INTEGER,
+                score_normalised REAL, rugged INTEGER,
+                mint_authority_active INTEGER, freeze_authority_active INTEGER,
+                creator TEXT, creator_balance_pct REAL, total_holders INTEGER,
+                total_market_liquidity REAL, total_lp_providers INTEGER,
+                graph_insiders INTEGER, insider_holders_in_top20 INTEGER,
+                pool_held_pct REAL, top1_nonpool_pct REAL,
+                top5_nonpool_pct REAL, top10_nonpool_pct REAL,
+                danger_risk_count INTEGER, warn_risk_count INTEGER,
+                risks_json TEXT, creator_tokens_count INTEGER,
+                launchpad TEXT, top_holders_json TEXT
+            );"""
+        )
+        self.connection.row_factory = sqlite3.Row
+        self.now = datetime.now(timezone.utc).isoformat()
+        self.mint_number = 0
+
+    def tearDown(self):
+        self.connection.close()
+        self.tempdir.cleanup()
+
+    def _snapshot(self, *, http_status, parse_status, report, values=None):
+        self.mint_number += 1
+        mint = f"validity-mint-{self.mint_number}"
+        if isinstance(report, dict) and (
+            {"token", "score", "totalHolders", "risks", "mintAuthority"}
+            & report.keys()
+        ) and "mint" not in report:
+            report = {**report, "mint": mint}
+        if values is not None and isinstance(report, dict):
+            values = {**rugcheck_logger.report_values(report), **values}
+        self.now = datetime.now(timezone.utc).isoformat()
+        snapshot_ts = (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat()
+        pair = {
+            "chainId": "solana",
+            "baseToken": {"address": mint},
+            "quoteToken": {"address": "quote-mint"},
+            "dexId": "test",
+            "pairAddress": f"pair-{self.mint_number}",
+            "priceUsd": 1,
+            "marketCap": 10000,
+            "fdv": 12000,
+            "liquidity": {"usd": 5000},
+            "volume": {"h24": 100},
+            "txns": {"h24": {"buys": 10, "sells": 5}},
+            "info": {"socials": [{"type": "website", "url": "https://example.invalid"}]},
+        }
+        snapshot_id, _, _ = collector.write_snapshot(
+            self.connection, mint, snapshot_ts, [pair]
+        )
+        # Ensure the report observation is not newer than the snapshot used by
+        # the analysis-time join.
+        candidate = {
+            "mint": mint,
+            "snapshot_id": snapshot_id,
+            "ts": snapshot_ts,
+            "liquidity_usd": 5000,
+            "mcap": 10000,
+        }
+        row = rugcheck_logger.make_check_row(
+            candidate, http_status, values, report, parse_status
+        )
+        self.connection.execute(rugcheck_logger.INSERT_TOKEN_CHECK, row)
+        self.connection.execute(rugcheck_logger.INSERT_SECURITY_OBSERVATION, row)
+        if parse_status is None:
+            self.connection.execute(
+                "UPDATE security_observations SET report_parse_status=NULL "
+                "WHERE snapshot_id=?", (snapshot_id,)
+            )
+        analysis_snapshot_id, _, _ = collector.write_snapshot(
+            self.connection, mint, datetime.now(timezone.utc).isoformat(), [pair]
+        )
+        self.connection.commit()
+        return mint, analysis_snapshot_id, row
+
+    def test_http_200_parse_outcomes_remain_distinct(self):
+        valid_payload = {
+            "mint": "fixture-mint", "totalHolders": 125,
+            "updatedAt": self.now,
+        }
+        cases = (
+            (_Response(200, valid_payload), "valid", True),
+            (_Response(200, error=ValueError("bad json")), "invalid_json", False),
+            (_Response(200, {"unknown": True}), "invalid_payload", False),
+            (_Response(503, {"error": "unavailable"}), "not_attempted", False),
+        )
+        for response, expected_status, expected_success in cases:
+            with self.subTest(expected_status=expected_status):
+                with patch("app.rugcheck_logger.pace_request", return_value=5.0):
+                    status, values, succeeded, *_rest, report, parse_status, error_info = (
+                        rugcheck_logger.fetch_report(
+                            _Client(response), "fixture-mint", None
+                        )
+                    )
+                self.assertEqual(status, response.status_code)
+                self.assertEqual(parse_status, expected_status)
+                self.assertEqual(succeeded, expected_success)
+                if expected_status == "valid":
+                    self.assertEqual(values["total_holders"], 125)
+                    self.assertEqual(report, valid_payload)
+                elif expected_status == "invalid_payload":
+                    self.assertIsNone(values)
+                    self.assertEqual(report, {"unknown": True})
+                else:
+                    self.assertIsNone(values)
+                if response.status_code == 503:
+                    self.assertEqual(error_info["category"], "http_error")
+                    self.assertEqual(error_info["details"]["http_status"], 503)
+
+    def test_exact_mint_identity_is_required_and_mismatch_raw_body_survives(self):
+        good = {"mint": "fixture-mint", "totalHolders": 12}
+        wrong = {"mint": "different-mint", "totalHolders": 99}
+        missing = {"totalHolders": 99}
+        for payload, expected_semantic, expected_success in (
+            (good, "valid", True),
+            (wrong, "identity_mismatch", False),
+            (missing, "identity_missing", False),
+        ):
+            with self.subTest(expected=expected_semantic):
+                with patch("app.rugcheck_logger.pace_request", return_value=1.0):
+                    status, values, succeeded, *_rest, report, parse_status, _error_info = (
+                        rugcheck_logger.fetch_report(
+                            _Client(_Response(200, payload)), "fixture-mint", None
+                        )
+                    )
+                self.assertEqual(status, 200)
+                self.assertEqual(parse_status, "valid")
+                self.assertEqual(succeeded, expected_success)
+                row = rugcheck_logger.make_check_row(
+                    {"mint": "fixture-mint", "snapshot_id": 500,
+                     "ts": self.now, "liquidity_usd": 1, "mcap": 1},
+                    status, values, report, parse_status,
+                )
+                self.assertEqual(row["report_semantic_status"], expected_semantic)
+                self.assertEqual(json.loads(row["report_json"]), payload)
+                if not expected_success:
+                    self.assertIsNone(row["total_holders"])
+
+    def test_report_timestamp_validation_has_no_invented_age_limit(self):
+        observed = "2026-10-13T12:00:00+00:00"
+        cases = (
+            (None, False, "missing"),
+            (None, True, "null"),
+            ("not-a-date", True, "invalid"),
+            ("2026-10-13T12:00:01Z", True, "future"),
+            ("2026-10-13T12:00:00Z", True, "timestamped_unbounded"),
+            ("2026-10-13T17:30:00+05:30", True, "timestamped_unbounded"),
+            ("2026-10-13T11:59:00", True, "invalid"),
+            ("2020-01-01T00:00:00Z", True, "timestamped_unbounded"),
+        )
+        for value, present, expected in cases:
+            with self.subTest(value=value, expected=expected):
+                self.assertEqual(
+                    classify_source_timestamp(value, present, observed), expected
+                )
+
+    def test_real_bounded_report_fixture_is_retained_without_invented_semantics(self):
+        fixture_path = Path(__file__).parent / "fixtures" / "rugcheck_live_report_fixture.json"
+        report = json.loads(fixture_path.read_text(encoding="utf-8"))
+        expected_mint = report["mint"]
+        semantic, validation = rugcheck_logger.validate_report_identity(
+            report, expected_mint
+        )
+        self.assertEqual(semantic, "valid")
+        self.assertEqual(validation["risk_data_status"], "valid")
+        self.assertEqual(validation["score_semantics"]["direction"], "undocumented")
+        self.assertIn("detectedAt", validation["raw_only_observed_fields"])
+        self.assertIn("token_extensions", validation["raw_only_observed_fields"])
+        # The captured response uses detectedAt. The full-report contract does
+        # not define that field as an update/creation timestamp, so it remains
+        # raw-only instead of being promoted to a freshness timestamp.
+        row = rugcheck_logger.make_check_row(
+            {"mint": expected_mint, "snapshot_id": 888, "ts": self.now,
+             "liquidity_usd": None, "mcap": None},
+            200,
+            rugcheck_logger.report_values(report),
+            report,
+            "valid",
+        )
+        self.assertIsNone(row["source_timestamp"])
+        self.assertIsNone(row["source_timestamp_field"])
+        self.assertEqual(row["report_freshness_status"], "missing")
+        persisted = json.loads(row["report_json"])
+        self.assertEqual(persisted, report)
+        self.assertIn("token_extensions", persisted)
+        self.assertIn("detectedAt", persisted)
+        self.assertIn("lockerScanStatus", persisted)
+        self.assertIsNone(persisted["markets"])
+        self.assertIsNone(persisted["topHolders"])
+
+    def test_actual_report_schema_invalid_fields_are_partial_without_semantic_guessing(self):
+        fixture_path = Path(__file__).parent / "fixtures" / "rugcheck_live_report_fixture.json"
+        report = json.loads(fixture_path.read_text(encoding="utf-8"))
+        malformed = {
+            **report, "score": True, "totalHolders": "unknown",
+            "lockerOwners": [],
+        }
+        semantic, validation = rugcheck_logger.validate_report_identity(
+            malformed, report["mint"]
+        )
+        self.assertEqual(semantic, "partial")
+        self.assertEqual(
+            validation["invalid_fields"],
+            ["lockerOwners", "score", "totalHolders"],
+        )
+        values = rugcheck_logger.report_values(malformed)
+        self.assertIsNone(values["score"])
+        self.assertIsNone(values["total_holders"])
+        # The raw response, including malformed values, remains available.
+        row = rugcheck_logger.make_check_row(
+            {"mint": report["mint"], "snapshot_id": 889, "ts": self.now,
+             "liquidity_usd": None, "mcap": None},
+            200, values, malformed, "valid",
+        )
+        self.assertEqual(json.loads(row["report_json"])["score"], True)
+
+    def test_malformed_risks_and_holder_counts_are_unavailable_not_zero(self):
+        malformed = {
+            "mint": "fixture",
+            "totalHolders": -2,
+            "risks": None,
+        }
+        values = rugcheck_logger.report_values(malformed)
+        self.assertIsNone(values["total_holders"])
+        self.assertIsNone(values["danger_risk_count"])
+        self.assertIsNone(values["warn_risk_count"])
+        self.assertIsNone(values["risks_json"])
+        status, validation = rugcheck_logger.validate_report_identity(
+            malformed, "fixture"
+        )
+        self.assertEqual(status, "partial")
+        self.assertIn("totalHolders", validation["invalid_fields"])
+        empty_risks = rugcheck_logger.report_values({"risks": []})
+        self.assertEqual(empty_risks["danger_risk_count"], 0)
+        self.assertEqual(empty_risks["warn_risk_count"], 0)
+
+    def test_score_fields_are_typed_but_never_given_an_unverified_interpretation(self):
+        report = {
+            "mint": "score-mint",
+            "score": 810,
+            "score_normalised": 81,
+            "risks": [{
+                "description": "fixture claim", "level": "danger",
+                "name": "fixture", "score": 25, "value": "reported",
+                "unknown_nested": {"preserved_in_full_report": True},
+            }],
+        }
+        semantic, validation = rugcheck_logger.validate_report_identity(
+            report, "score-mint"
+        )
+        self.assertEqual(semantic, "valid")
+        self.assertEqual(
+            validation["score_semantics"]["status"],
+            "provider_reported_unverified_semantics",
+        )
+        self.assertEqual(validation["score_semantics"]["direction"], "undocumented")
+        self.assertEqual(
+            validation["score_semantics"]["rating"],
+            "not documented as a full-report field",
+        )
+        values = rugcheck_logger.report_values(report)
+        risks = json.loads(values["risks_json"])
+        self.assertEqual(risks[0]["description"], "fixture claim")
+        self.assertEqual(risks[0]["score"], 25)
+        self.assertNotIn("unknown_nested", risks[0])
+
+        malformed = {**report, "score_normalised": 81.5}
+        status, malformed_validation = rugcheck_logger.validate_report_identity(
+            malformed, "score-mint"
+        )
+        self.assertEqual(status, "partial")
+        self.assertIn("score_normalised", malformed_validation["invalid_fields"])
+        self.assertIsNone(rugcheck_logger.report_values(malformed)["score_normalised"])
+
+    def test_analysis_score_values_are_unverified_and_do_not_turn_them_into_rules(self):
+        report = {
+            "score": 700, "score_normalised": 70,
+            "totalHolders": 125, "risks": [],
+        }
+        mint, snapshot_id, _ = self._snapshot(
+            http_status=200, parse_status="valid", report=report,
+            values=rugcheck_logger.report_values(report),
+        )
+        analysis = load_token_analysis(self.connection, mint, snapshot_id=snapshot_id)
+        security = analysis["security_observation"]
+        self.assertEqual(security["score"], 700)
+        self.assertEqual(
+            security["score_evidence"]["status"],
+            "provider_reported_unverified_semantics",
+        )
+        self.assertEqual(
+            security["score_evidence"]["fields"]["score"]["unit_or_scale"],
+            "undocumented",
+        )
+        self.assertIsNone(security["score_evidence"]["safety_verdict"])
+
+    def test_provider_authority_legacy_values_are_tristate_and_identity_scoped(self):
+        from app.mint_authority import _base58_encode
+
+        address = _base58_encode(bytes(range(32)))
+        exact = {"mint": "authority-mint", "mintAuthority": address,
+                 "freezeAuthority": None}
+        values = rugcheck_logger.report_values(exact)
+        candidate = {
+            "mint": "authority-mint", "snapshot_id": 1, "ts": self.now,
+            "liquidity_usd": 1, "mcap": 1,
+        }
+        row = rugcheck_logger.make_check_row(candidate, 200, values, exact, "valid")
+        self.assertEqual(row["mint_authority_active"], 1)
+        self.assertIsNone(row["freeze_authority_active"])
+
+        # A null claim is unknown, but does not erase a separate valid address.
+        self.assertEqual(
+            rugcheck_logger.rugcheck_authority_evidence(
+                exact, candidate["mint"], None, self.now
+            )["freeze_authority"]["status"],
+            "unknown",
+        )
+
+        malformed = {**exact, "mintAuthority": {"unexpected": "shape"}}
+        malformed_values = rugcheck_logger.report_values(malformed)
+        malformed_row = rugcheck_logger.make_check_row(
+            candidate, 200, malformed_values, malformed, "valid"
+        )
+        self.assertIsNone(malformed_row["mint_authority_active"])
+
+        missing = {"mint": "authority-mint", "score": 3}
+        missing_row = rugcheck_logger.make_check_row(
+            candidate, 200, rugcheck_logger.report_values(missing), missing, "valid"
+        )
+        self.assertIsNone(missing_row["mint_authority_active"])
+        self.assertIsNone(missing_row["freeze_authority_active"])
+
+        mismatch = {**exact, "mint": "other-mint"}
+        mismatch_row = rugcheck_logger.make_check_row(
+            candidate, 200, rugcheck_logger.report_values(mismatch), mismatch, "valid"
+        )
+        self.assertIsNone(mismatch_row["mint_authority_active"])
+        self.assertIsNone(mismatch_row["freeze_authority_active"])
+
+    def test_token_analysis_requires_valid_parse_status_and_decoded_report(self):
+        valid = {"totalHolders": 125, "updatedAt": self.now}
+        valid_values = rugcheck_logger.report_values(valid)
+        valid_mint, valid_snapshot, _ = self._snapshot(
+            http_status=200,
+            parse_status="valid",
+            report=valid,
+            values=valid_values,
+        )
+        invalid_mint, invalid_snapshot, _ = self._snapshot(
+            http_status=200,
+            parse_status="invalid_payload",
+            report={"unknown": True},
+        )
+        invalid_json_mint, invalid_json_snapshot, _ = self._snapshot(
+            http_status=200,
+            parse_status="invalid_json",
+            report=None,
+        )
+        legacy_mint, legacy_snapshot, _ = self._snapshot(
+            http_status=200,
+            parse_status=None,
+            report=valid,
+            values=valid_values,
+        )
+
+        for mint, snapshot_id, expected in (
+            (valid_mint, valid_snapshot, "observed"),
+            (invalid_mint, invalid_snapshot, "invalid_response"),
+            (invalid_json_mint, invalid_json_snapshot, "invalid_response"),
+            (legacy_mint, legacy_snapshot, "unknown"),
+        ):
+            with self.subTest(status=expected):
+                analysis = load_token_analysis(
+                    self.connection, mint, snapshot_id=snapshot_id
+                )
+                self.assertEqual(
+                    analysis["coverage"]["security_observation_status"],
+                    expected,
+                )
+        valid_analysis = load_token_analysis(
+            self.connection, valid_mint, snapshot_id=valid_snapshot
+        )
+        self.assertEqual(
+            valid_analysis["security_observation"]["total_holders"], 125
+        )
+        self.assertEqual(
+            valid_analysis["coverage"]["security_observation_freshness_status"],
+            "timestamped_unbounded",
+        )
+        self.assertIsNone(
+            load_token_analysis(
+                self.connection, legacy_mint, snapshot_id=legacy_snapshot
+            )["security_observation"]["total_holders"]
+        )
+
+    def test_mismatched_and_future_reports_are_not_exposed_as_current_evidence(self):
+        mismatch_mint, mismatch_snapshot, _ = self._snapshot(
+            http_status=200,
+            parse_status="valid",
+            report={"mint": "other-mint", "totalHolders": 500},
+            values={"total_holders": 500},
+        )
+        future = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+        future_mint, future_snapshot, _ = self._snapshot(
+            http_status=200,
+            parse_status="valid",
+            report={"totalHolders": 500, "updatedAt": future},
+            values={"total_holders": 500},
+        )
+        mismatch_analysis = load_token_analysis(
+            self.connection, mismatch_mint, snapshot_id=mismatch_snapshot
+        )
+        self.assertEqual(
+            mismatch_analysis["coverage"]["security_observation_status"],
+            "identity_mismatch",
+        )
+        self.assertIsNone(
+            mismatch_analysis["security_observation"]["total_holders"]
+        )
+        future_analysis = load_token_analysis(
+            self.connection, future_mint, snapshot_id=future_snapshot
+        )
+        self.assertEqual(
+            future_analysis["coverage"]["security_observation_status"],
+            "invalid_timestamp",
+        )
+        self.assertEqual(
+            future_analysis["coverage"]["security_observation_freshness_status"],
+            "future",
+        )
+        self.assertIsNone(
+            future_analysis["security_observation"]["total_holders"]
+        )
+        self.assertEqual(
+            future_analysis["security_observation"]["score_evidence"]["fields"]["score"]["state"],
+            "unavailable_due_to_observation_status",
+        )
+
+    def test_partial_report_keeps_only_fields_that_pass_validation(self):
+        report = {"totalHolders": 125, "score": "bad"}
+        mint, snapshot_id, _ = self._snapshot(
+            http_status=200,
+            parse_status="valid",
+            report=report,
+            values=rugcheck_logger.report_values(report),
+        )
+        analysis = load_token_analysis(
+            self.connection, mint, snapshot_id=snapshot_id
+        )
+        self.assertEqual(
+            analysis["coverage"]["security_observation_status"], "partial"
+        )
+        self.assertEqual(
+            analysis["security_observation"]["total_holders"], 125
+        )
+        self.assertIsNone(analysis["security_observation"]["score"])
+
+    def test_current_migrated_callout_profile_does_not_add_holder_gate(self):
+        base = {
+            "profile_security_snapshot_id": 1,
+            "profile_total_holders": 1000,
+            "profile_http_status": 200,
+            "profile_report_json_present": 1,
+            "profile_source_timestamp": self.now,
+            "profile_observed_at": self.now,
+            "profile_report_parse_status": "invalid_payload",
+            "profile_launchpad": None,
+        }
+        snapshot = {"ts": self.now, "market_cap_usd": 3000, "dex_id": "raydium",
+                    "txns_h24": 100, "has_social": 1, "raw_json": None}
+        observation = _filter_profile_observation(base, snapshot)
+        self.assertNotIn("total_holders", observation)
+
+    def test_legacy_report_separates_http_200_from_valid_parse(self):
+        valid = {"totalHolders": 125, "updatedAt": self.now}
+        valid_values = rugcheck_logger.report_values(valid)
+        self._snapshot(
+            http_status=200,
+            parse_status="valid",
+            report=valid,
+            values=valid_values,
+        )
+        invalid_mint, _invalid_snapshot, _ = self._snapshot(
+            http_status=200,
+            parse_status="invalid_payload",
+            report={"unknown": True},
+        )
+        self.connection.execute(
+            "UPDATE token_checks SET danger_risk_count=99,rugged=1,"
+            "top1_nonpool_pct=99 WHERE mint=?",
+            (invalid_mint,),
+        )
+        self._snapshot(
+            http_status=503,
+            parse_status="not_attempted",
+            report=None,
+        )
+
+        result = rugcheck_report(self.connection)
+        self.assertEqual(result[2], 2)  # HTTP 200 is transport status only.
+        self.assertEqual(result[3], 1)  # One linked, successfully parsed report.
+        self.assertIsNone(result[5])  # Missing risk data is not a zero-risk result.
+        self.assertEqual(result[6], 0)
+        self.assertEqual(result[7], 0)
+        self.assertIsNone(result[8])
+        self.assertEqual(result[9], 0)
+
+    def test_legacy_report_does_not_infer_validity_without_parse_history(self):
+        connection = sqlite3.connect(":memory:")
+        try:
+            connection.execute(
+                """CREATE TABLE token_checks (
+                    mint TEXT, snapshot_id INTEGER, checked_at TEXT,
+                    http_status INTEGER, danger_risk_count INTEGER,
+                    rugged INTEGER, top1_nonpool_pct REAL
+                )"""
+            )
+            connection.execute(
+                """INSERT INTO token_checks
+                VALUES ('legacy', 1, ?, 200, NULL, NULL, NULL)""",
+                (self.now,),
+            )
+            result = rugcheck_report(connection)
+            self.assertEqual(result[2], 1)
+            self.assertIsNone(result[3])
+            self.assertEqual(result[5:], (None, None, None, None, None))
+        finally:
+            connection.close()
+
+    def test_failed_refresh_preserves_prior_success_and_its_timestamps(self):
+        report = {"totalHolders": 125, "updatedAt": self.now}
+        valid_values = rugcheck_logger.report_values(report)
+        mint, _analysis_snapshot_id, _row = self._snapshot(
+            http_status=200,
+            parse_status="valid",
+            report=report,
+            values=valid_values,
+        )
+        previous = self.connection.execute(
+            "SELECT snapshot_id,observed_at,source_timestamp,report_json "
+            "FROM security_observations WHERE mint=? ORDER BY id LIMIT 1",
+            (mint,),
+        ).fetchone()
+        old_values = tuple(previous)
+
+        pair = {
+            "chainId": "solana",
+            "baseToken": {"address": mint},
+            "quoteToken": {"address": "quote-mint"},
+            "pairAddress": "refresh-pair",
+            "liquidity": {"usd": 5000},
+        }
+        snapshot_id, _, _ = collector.write_snapshot(
+            self.connection, mint, datetime.now(timezone.utc).isoformat(), [pair]
+        )
+        failed_row = rugcheck_logger.make_check_row(
+            {
+                "mint": mint,
+                "snapshot_id": snapshot_id,
+                "ts": datetime.now(timezone.utc).isoformat(),
+                "liquidity_usd": 5000,
+                "mcap": 10000,
+            },
+            503,
+            None,
+            None,
+            "not_attempted",
+        )
+        self.connection.execute(
+            rugcheck_logger.INSERT_SECURITY_OBSERVATION, failed_row
+        )
+        self.connection.commit()
+
+        retained = self.connection.execute(
+            "SELECT snapshot_id,observed_at,source_timestamp,report_json "
+            "FROM security_observations WHERE mint=? ORDER BY id LIMIT 1",
+            (mint,),
+        ).fetchone()
+        self.assertEqual(tuple(retained), old_values)
+        self.assertEqual(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM security_observations WHERE mint=?", (mint,)
+            ).fetchone()[0],
+            2,
+        )
+        analysis_snapshot_id, _, _ = collector.write_snapshot(
+            self.connection, mint, datetime.now(timezone.utc).isoformat(),
+            [{
+                "chainId": "solana",
+                "baseToken": {"address": mint},
+                "quoteToken": {"address": "quote-mint"},
+                "pairAddress": "analysis-after-failure",
+                "liquidity": {"usd": 5000},
+            }],
+        )
+        self.connection.commit()
+        analysis = load_token_analysis(
+            self.connection, mint, analysis_snapshot_id
+        )
+        self.assertEqual(
+            analysis["coverage"]["security_observation_status"], "failed"
+        )
+        self.assertIsNone(
+            analysis["security_observation"]["total_holders"]
+        )
+        report_summary = rugcheck_report(self.connection)
+        self.assertEqual(report_summary[2], 1)  # Legacy token_checks is one row per mint.
+        self.assertEqual(report_summary[3], 1)  # Only the valid parse counts.
+
+    def test_failed_attempt_error_details_persist_safely_without_replacing_success(self):
+        report = {"mint": "fixture", "totalHolders": 125}
+        good = self._snapshot(
+            http_status=200,
+            parse_status="valid",
+            report=report,
+            values=rugcheck_logger.report_values(report),
+        )
+        mint = good[0]
+        response = _Response(
+            403,
+            {"error": "denied", "api_key": "do-not-persist-this"},
+            headers={"content-type": "application/json", "authorization": "Bearer secret"},
+        )
+        with patch("app.rugcheck_logger.pace_request", return_value=1.0), patch(
+            "app.rugcheck_logger.append_error"
+        ):
+            result = rugcheck_logger.fetch_report(
+                _Client(response), mint, None
+            )
+        status, values, succeeded, _rate_limits, _request_at, decoded, parse_status, error_info = result
+        self.assertEqual(status, 403)
+        self.assertIsNone(values)
+        self.assertFalse(succeeded)
+        self.assertIsNone(decoded)  # Error body is not retained as a report.
+        self.assertEqual(parse_status, "not_attempted")
+        row = rugcheck_logger.make_check_row(
+            {
+                "mint": mint,
+                "snapshot_id": 999,
+                "ts": self.now,
+                "liquidity_usd": 5000,
+                "mcap": 10000,
+            },
+            status,
+            values,
+            decoded,
+            parse_status,
+            error_info,
+        )
+        self.connection.execute(rugcheck_logger.INSERT_SECURITY_OBSERVATION, row)
+        stored = self.connection.execute(
+            "SELECT error_category,error_details,report_json FROM "
+            "security_observations WHERE snapshot_id=999"
+        ).fetchone()
+        self.assertEqual(stored["error_category"], "http_error")
+        details = json.loads(stored["error_details"])
+        self.assertEqual(details["http_status"], 403)
+        self.assertEqual(details["reason_phrase"], "Forbidden")
+        self.assertNotIn("authorization", details)
+        self.assertNotIn("secret", stored["error_details"])
+        self.assertNotIn("do-not-persist-this", stored["error_details"])
+        self.assertIsNone(stored["report_json"])
+        prior = self.connection.execute(
+            "SELECT report_json FROM security_observations WHERE mint=? "
+            "AND snapshot_id<>999 ORDER BY observed_at DESC LIMIT 1", (mint,)
+        ).fetchone()
+        self.assertIsNotNone(prior[0])
+
+    def test_transport_timeout_and_invalid_json_are_classified_without_messages(self):
+        class RaisingClient:
+            def __init__(self, error):
+                self.error = error
+
+            def get(self, *_args, **_kwargs):
+                raise self.error
+
+        with patch("app.rugcheck_logger.pace_request", return_value=1.0), patch(
+            "app.rugcheck_logger.append_error"
+        ):
+            timeout_result = rugcheck_logger.fetch_report(
+                RaisingClient(__import__("httpx").TimeoutException(
+                    "api_key=secret-value"
+                )), "fixture-mint", None
+            )
+            connection_result = rugcheck_logger.fetch_report(
+                RaisingClient(__import__("httpx").ConnectError(
+                    "connection failed"
+                )), "fixture-mint", None
+            )
+            unexpected_result = rugcheck_logger.fetch_report(
+                RaisingClient(RuntimeError("authorization: Bearer private")),
+                "fixture-mint", None,
+            )
+            invalid_result = rugcheck_logger.fetch_report(
+                _Client(_Response(200, error=ValueError("Bearer hidden-value"))),
+                "fixture-mint",
+                None,
+            )
+        self.assertEqual(timeout_result[0], 0)
+        self.assertEqual(timeout_result[7]["category"], "timeout")
+        self.assertEqual(
+            timeout_result[7]["details"]["exception_type"], "TimeoutException"
+        )
+        self.assertEqual(connection_result[7]["category"], "connection_error")
+        self.assertEqual(unexpected_result[7]["category"], "request_exception")
+        self.assertEqual(invalid_result[7]["category"], "invalid_json")
+        invalid_row = rugcheck_logger.make_check_row(
+            {"mint": "fixture-mint", "snapshot_id": 1001,
+             "ts": self.now, "liquidity_usd": None, "mcap": None},
+            *(
+                invalid_result[0], invalid_result[1], invalid_result[5],
+                invalid_result[6], invalid_result[7],
+            ),
+        )
+        # Persisted details contain only the exception class, never its message.
+        self.assertNotIn("hidden-value", str(timeout_result[7]))
+        self.assertEqual(invalid_row["error_category"], "invalid_json")
+        self.assertNotIn("hidden-value", invalid_row["error_details"])
+        self.connection.execute(
+            rugcheck_logger.INSERT_SECURITY_OBSERVATION, invalid_row
+        )
+        stored = self.connection.execute(
+            "SELECT error_category,error_details FROM security_observations "
+            "WHERE snapshot_id=1001"
+        ).fetchone()
+        self.assertEqual(stored["error_category"], "invalid_json")
+        self.assertEqual(
+            json.loads(stored["error_details"])["exception_type"], "ValueError"
+        )
+        self.assertNotIn(
+            "secret-value",
+            rugcheck_logger._sanitize_error_text(
+                'authorization: Bearer abc; api_key=secret-value; '
+                '"token":"private-token"'
+            ),
+        )
+        self.assertNotIn(
+            "abc",
+            rugcheck_logger._sanitize_error_text("authorization: Bearer abc"),
+        )
+        self.assertNotIn(
+            "private-token",
+            rugcheck_logger._sanitize_error_text('"token":"private-token"'),
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
