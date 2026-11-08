@@ -1,4 +1,5 @@
 ﻿import json
+import sqlite3
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -15,7 +16,9 @@ class SourceObservationStatusTests(unittest.TestCase):
     def setUp(self):
         self.tempdir = tempfile.TemporaryDirectory()
         self.path = Path(self.tempdir.name) / "source-status.db"
-        self.connection = db.connect(self.path)
+        initialized = db.connect(self.path)
+        initialized.close()
+        self.connection = sqlite3.connect(self.path)
         self.connection.row_factory = collector.sqlite3.Row
         self.now = datetime.now(timezone.utc)
         self.mint = "StatusMint"
@@ -47,7 +50,7 @@ class SourceObservationStatusTests(unittest.TestCase):
         self.connection.execute(
             "INSERT OR REPLACE INTO candidates "
             "(mint,first_seen_at,last_pool_seen_at) VALUES (?,?,?)",
-            (mint, (self.now - timedelta(hours=1)).isoformat(), seen),
+            (mint, (self.now - timedelta(minutes=30)).isoformat(), seen),
         )
         self.connection.commit()
 

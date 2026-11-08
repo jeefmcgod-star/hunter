@@ -1,15 +1,40 @@
 import ctypes
+import logging
 import os
 import signal
 import sys
 from threading import Event
 from pathlib import Path
+from logging.handlers import RotatingFileHandler
+
+from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+load_dotenv(ROOT / ".env", override=False)
+
+from app.db import DB_PATH
+from app.runtime_lock import (
+    ProcessAlreadyRunningError,
+    ProcessLock,
+    record_runtime_process,
+    runtime_lock_path,
+)
 
 
 def main():
+    log_directory = ROOT / "logs"
+    log_directory.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+        handlers=[RotatingFileHandler(
+            log_directory / "collector_runtime.log",
+            maxBytes=10 * 1024 * 1024,
+            backupCount=3,
+            encoding="utf-8",
+        )],
+    )
     stop_event = Event()
     handled_signals = [signal.SIGINT]
     if hasattr(signal, "SIGBREAK"):
@@ -22,7 +47,20 @@ def main():
         signum: signal.getsignal(signum) for signum in handled_signals
     }
     keep_awake = os.name == "nt"
+    lock_path = runtime_lock_path(ROOT, "collector")
+    process_lock = ProcessLock(lock_path)
     try:
+        try:
+            process_lock.acquire()
+        except ProcessAlreadyRunningError as error:
+            record_runtime_process(
+                ROOT, "collector", DB_PATH, lock_path, "rejected",
+                error=error,
+            )
+            raise
+        record_runtime_process(
+            ROOT, "collector", DB_PATH, lock_path, "acquired"
+        )
         for signum in handled_signals:
             signal.signal(signum, request_shutdown)
         if keep_awake:
@@ -36,6 +74,7 @@ def main():
             ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)
         for signum, handler in previous_handlers.items():
             signal.signal(signum, handler)
+        process_lock.close()
 
 
 if __name__ == "__main__":

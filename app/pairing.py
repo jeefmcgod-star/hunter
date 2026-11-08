@@ -37,7 +37,7 @@ def build_pairing_context(mint, pair):
     )
     return {
         "pairing_status": "verified_exact_mint",
-        "pairing_source": "dexscreener",
+        "pairing_source": pair.get("_provider", "dexscreener"),
         "target_token_mint": mint,
         "pair_address": pair_address,
         "dex_id": _text(pair.get("dexId")),

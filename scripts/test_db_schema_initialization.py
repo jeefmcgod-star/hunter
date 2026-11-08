@@ -9,7 +9,125 @@ from unittest.mock import patch
 from app import db
 
 
+def reinitialize_schema(connection):
+    with db.coordinate_database_writes(
+        connection,
+        component="test_schema",
+        operation="reinitialize_schema",
+    ):
+        db._initialize_connection_schema(connection)
+
+
 class DatabaseSchemaInitializationTests(unittest.TestCase):
+    def test_groq_quota_runtime_migration_preserves_legacy_rows_unattributed(self):
+        connection = sqlite3.connect(":memory:")
+        try:
+            connection.executescript("""
+                CREATE TABLE groq_model_request_budget (
+                    request_id TEXT PRIMARY KEY,model TEXT NOT NULL,
+                    reserved_tokens INTEGER NOT NULL,actual_tokens INTEGER,
+                    request_status TEXT NOT NULL,created_at TEXT NOT NULL);
+                CREATE TABLE groq_key_health (
+                    key_id TEXT PRIMARY KEY,cooldown_until TEXT,
+                    failure_count INTEGER NOT NULL DEFAULT 0,last_status INTEGER,
+                    last_error_type TEXT,updated_at TEXT NOT NULL);
+                CREATE TABLE groq_model_rate_limit_state (
+                    model TEXT PRIMARY KEY,cooldown_until TEXT NOT NULL,
+                    updated_at TEXT NOT NULL);
+                INSERT INTO groq_model_request_budget VALUES (
+                    'legacy-row','model-a',777,777,'completed',
+                    '2026-10-20T00:00:00+00:00');
+            """)
+            from app.groq_key_manager import ensure_quota_schema, key_id
+            ensure_quota_schema(connection)
+            self.assertEqual(
+                connection.execute(
+                    "SELECT key_id,organization_id,reserved_tokens "
+                    "FROM groq_model_request_budget WHERE request_id='legacy-row'"
+                ).fetchone(),
+                (None, None, 777),
+            )
+            from app.groq_key_manager import _model_budget_retry_at
+            with patch.dict("os.environ", {
+                "GROQ_RPM_LIMIT": "100",
+                "GROQ_TPM_LIMIT": "1000",
+                "GROQ_RPD_LIMIT": "100",
+                "GROQ_TPD_LIMIT": "1000",
+            }):
+                self.assertIsNone(
+                    _model_budget_retry_at(
+                        connection, "model-a", 500, "new-key"
+                    )
+                )
+            self.assertEqual(key_id("new-key").__len__(), 20)
+        finally:
+            connection.close()
+
+    def test_callout_thesis_recovery_column_is_added_idempotently(self):
+        connection = sqlite3.connect(":memory:")
+        try:
+            db.initialize_callout_schema(connection)
+            connection.execute(
+                "ALTER TABLE callout_thesis_jobs DROP COLUMN recovery_count"
+            )
+            connection.commit()
+            db.initialize_callout_schema(connection)
+            columns = {
+                row[1]
+                for row in connection.execute(
+                    "PRAGMA table_info(callout_thesis_jobs)"
+                )
+            }
+            self.assertIn("recovery_count", columns)
+            db.initialize_callout_schema(connection)
+            self.assertEqual(
+                sum(
+                    row[1] == "recovery_count"
+                    for row in connection.execute(
+                        "PRAGMA table_info(callout_thesis_jobs)"
+                    )
+                ),
+                1,
+            )
+        finally:
+            connection.close()
+
+    def test_legacy_candidate_exclusions_remain_permanent_after_migration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database_path = Path(directory) / "legacy-exclusions.db"
+            legacy = sqlite3.connect(database_path)
+            try:
+                legacy.execute("""CREATE TABLE candidate_tracking_exclusions (
+                    mint TEXT PRIMARY KEY, excluded_at TEXT NOT NULL,
+                    snapshot_id INTEGER NOT NULL,
+                    failed_criteria_json TEXT NOT NULL
+                )""")
+                legacy.execute(
+                    """INSERT INTO candidate_tracking_exclusions
+                    VALUES ('keep-mint','2026-01-01T00:00:00+00:00',7,'{}')"""
+                )
+                legacy.commit()
+            finally:
+                legacy.close()
+
+            connection = db.connect(database_path)
+            try:
+                row = connection.execute(
+                    """SELECT mint,snapshot_id,exclusion_type
+                    FROM candidate_tracking_exclusions"""
+                ).fetchone()
+                self.assertEqual(tuple(row), ("keep-mint", 7, "permanent"))
+                reinitialize_schema(connection)
+                self.assertEqual(
+                    connection.execute(
+                        """SELECT COUNT(*) FROM candidate_tracking_exclusions
+                        WHERE exclusion_type='permanent'"""
+                    ).fetchone()[0],
+                    1,
+                )
+            finally:
+                connection.close()
+
     def test_security_evidence_columns_are_added_idempotently_without_rewriting_rows(self):
         with tempfile.TemporaryDirectory() as directory:
             database_path = Path(directory) / "legacy-security.db"
@@ -50,7 +168,7 @@ class DatabaseSchemaInitializationTests(unittest.TestCase):
                 self.assertEqual(
                     tuple(row), (7, "KeepMint", "observed", '{"keep":true}')
                 )
-                db._initialize_connection_schema(connection)
+                reinitialize_schema(connection)
                 repeated_columns = {
                     row[1]
                     for row in connection.execute(
@@ -119,13 +237,68 @@ class DatabaseSchemaInitializationTests(unittest.TestCase):
                 self.assertNotIn("mobula_observations", tables)
                 self.assertNotIn("mobula_fields", tables)
                 self.assertNotIn("lp_verification_observations", tables)
-                self.assertNotIn("ml_candidate_outcomes", tables)
+                self.assertIn("ml_candidate_evaluations", tables)
+                self.assertIn("ml_candidate_outcomes", tables)
+                self.assertIn("ml_model_runs", tables)
+                self.assertIn("ml_shadow_predictions", tables)
+                self.assertIn("ml_pipeline_state", tables)
                 self.assertNotIn("helius_transactions", tables)
                 self.assertNotIn("wallet_features", tables)
                 self.assertNotIn("migration_observations", tables)
                 self.assertIn("pumpportal_migration_event_inbox", tables)
                 self.assertIn("pumpportal_connection_events", tables)
                 self.assertIn("solana_tracker_token_info_observations", tables)
+                columns = {
+                    row[1] for row in connection.execute(
+                        "PRAGMA table_info(solana_tracker_token_info_observations)"
+                    )
+                }
+                self.assertIn("token_profile_json", columns)
+            finally:
+                connection.close()
+
+    def test_legacy_token_info_table_adds_profile_column_without_rewriting_rows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database_path = Path(directory) / "legacy-token-info.db"
+            legacy = sqlite3.connect(database_path)
+            try:
+                legacy.execute("""CREATE TABLE
+                    solana_tracker_token_info_observations (
+                        id INTEGER PRIMARY KEY,
+                        mint TEXT NOT NULL,
+                        snapshot_id INTEGER,
+                        observed_at TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        risk_fee_total REAL,
+                        risk_fees_json TEXT,
+                        error TEXT
+                    )""")
+                legacy.execute(
+                    """INSERT INTO solana_tracker_token_info_observations
+                    VALUES (1,'KeepMint',7,'observed','success',12.5,
+                            '{"total":12.5}',NULL)"""
+                )
+                legacy.commit()
+            finally:
+                legacy.close()
+
+            connection = db.connect(database_path)
+            try:
+                columns = {
+                    row[1] for row in connection.execute(
+                        "PRAGMA table_info(solana_tracker_token_info_observations)"
+                    )
+                }
+                self.assertIn("token_profile_json", columns)
+                row = connection.execute(
+                    """SELECT mint,snapshot_id,status,risk_fee_total,
+                              risk_fees_json,token_profile_json
+                    FROM solana_tracker_token_info_observations WHERE id=1"""
+                ).fetchone()
+                self.assertEqual(
+                    tuple(row),
+                    ("KeepMint", 7, "success", 12.5, '{"total":12.5}', None),
+                )
             finally:
                 connection.close()
 
@@ -230,11 +403,16 @@ class DatabaseSchemaInitializationTests(unittest.TestCase):
                 legacy.close()
             connection = db.connect(database_path)
             try:
-                connection.execute(
-                    "INSERT INTO candidates (mint,first_seen_at) VALUES (?,?)",
-                    ("ExistingMint", "2026-01-01T00:00:00Z"),
+                db.run_write_transaction(
+                    connection,
+                    "insert_existing_candidate",
+                    lambda: connection.execute(
+                        "INSERT INTO candidates (mint,first_seen_at) VALUES (?,?)",
+                        ("ExistingMint", "2026-01-01T00:00:00Z"),
+                    ),
+                    component="test",
                 )
-                db._initialize_connection_schema(connection)
+                reinitialize_schema(connection)
                 tables = {
                     row[0] for row in connection.execute(
                         "SELECT name FROM sqlite_master WHERE type='table'"
@@ -316,6 +494,47 @@ class DatabaseSchemaInitializationTests(unittest.TestCase):
                     )
                 finally:
                     connection.close()
+
+    def test_runtime_connection_never_initializes_schema(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database_path = Path(directory) / "runtime-only.db"
+            connection = db.connect(database_path)
+            connection.close()
+
+            with patch.object(
+                db,
+                "_schema_initialization_lock",
+                side_effect=AssertionError(
+                    "A runtime connection must not initialize schema."
+                ),
+            ):
+                connection = db.connect_runtime(
+                    database_path, validate_schema=False
+                )
+                try:
+                    self.assertEqual(
+                        connection.execute("PRAGMA quick_check").fetchone()[0],
+                        "ok",
+                    )
+                finally:
+                    connection.close()
+
+    def test_runtime_connection_requires_groq_quota_schema(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database_path = Path(directory) / "missing-quota-schema.db"
+            connection = db.connect(database_path)
+            connection.close()
+            connection = sqlite3.connect(database_path)
+            try:
+                connection.execute("DROP TABLE groq_quota_reservations")
+                connection.commit()
+            finally:
+                connection.close()
+
+            with self.assertRaisesRegex(
+                RuntimeError, "groq_quota_reservations"
+            ):
+                db.connect_runtime(database_path)
 
     def test_concurrent_processes_initialize_the_same_database(self):
         project_root = Path(__file__).resolve().parents[1]

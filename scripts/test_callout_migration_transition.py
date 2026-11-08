@@ -46,6 +46,38 @@ class VerifiedMigrationCalloutTests(unittest.TestCase):
     def test_verified_migration_does_not_require_prior_active_observation(self):
         self.assertEqual(callouts._stage(self.snapshot), "post-migration")
 
+    def test_verified_exact_pumpswap_pair_recovers_a_missed_stream_event(self):
+        observed_at = self.snapshot["lifecycle_observed_at"]
+        candidate = {
+            **self.snapshot,
+            "lifecycle_source": "dexscreener_pumpswap",
+            "lifecycle_migration_signature": None,
+            "lifecycle_destination_pool": "verified-pool",
+            "pair_address": "verified-pool",
+            "pairing_status": "verified_exact_mint",
+            "target_token_mint": "TrackedMint",
+            "market_source_ts": observed_at,
+            "lifecycle_evidence_json": json.dumps({
+                "pumpportal_migration_event": False,
+                "migration_market_recovery": True,
+                "provider": "dexscreener",
+                "dex_id": "pumpswap",
+                "pair_address": "verified-pool",
+                "market_source_ts": observed_at,
+                "pairing_context": {
+                    "pairing_status": "verified_exact_mint",
+                    "target_token_mint": "TrackedMint",
+                    "pair_address": "verified-pool",
+                    "dex_id": "pumpswap",
+                },
+            }),
+        }
+        self.assertEqual(callouts._stage(candidate), "post-migration")
+        self.assertIsNone(callouts._stage({
+            **candidate,
+            "pair_address": "different-pool",
+        }))
+
     def test_incomplete_or_missing_migration_evidence_is_ineligible(self):
         base = json.loads(self.snapshot["lifecycle_evidence_json"])
         cases = (

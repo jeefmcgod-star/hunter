@@ -5,6 +5,8 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
+from app.db import DB_PATH, is_same_database_file
+
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SOCIAL_DB_PATH = ROOT / "data" / "social_evidence.db"
@@ -29,10 +31,18 @@ def _normalize_timestamp(value):
     return parsed.astimezone(timezone.utc).isoformat()
 
 
-def connect_social_store(path=None, *, read_only=False, timeout=30):
+def connect_social_store(
+    path=None, *, read_only=False, timeout=30, hunter_database_path=None
+):
     if path is None:
         path = os.getenv("SOCIAL_EVIDENCE_DB", str(DEFAULT_SOCIAL_DB_PATH))
     path = Path(path).expanduser()
+    hunter_database_path = hunter_database_path or DB_PATH
+    if not read_only and is_same_database_file(path, hunter_database_path):
+        raise ValueError(
+            "The social evidence store must use a separate file from the "
+            "Hunter database."
+        )
     if read_only:
         if not path.is_file():
             return None

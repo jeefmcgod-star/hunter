@@ -1,12 +1,21 @@
+import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parents[1]
+load_dotenv(ROOT / ".env", override=False)
 
-
-DB_URI = f"{(ROOT / 'data' / 'hunter.db').as_uri()}?mode=ro"
+configured_db_path = os.getenv("HUNTER_DB_PATH", "").strip()
+DB_PATH = (
+    Path(configured_db_path).expanduser()
+    if configured_db_path else ROOT / "data" / "hunter.db"
+)
+if not DB_PATH.is_absolute():
+    DB_PATH = ROOT / DB_PATH
+DB_URI = f"{DB_PATH.resolve().as_uri()}?mode=ro"
 
 
 def parse_timestamp(value):
@@ -51,14 +60,41 @@ def heartbeat_report(connection, now):
             largest_gap = max(largest_gap, gap)
 
     counters = [0, 0, 0, 0]
-    recent_counters = [0, 0, 0]
+    recent_counters = [0, 0]
+    has_batch_observations = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' "
+        "AND name='dexscreener_batch_observations'"
+    ).fetchone() is not None
     for timestamp, row in timestamped_rows:
         if cutoff <= timestamp <= now:
-            for index, column_index in enumerate((1, 2, 3, 4)):
-                counters[index] += row[column_index] or 0
+            if not has_batch_observations:
+                for index, column_index in enumerate((1, 2, 3)):
+                    counters[index] += row[column_index] or 0
+            counters[3] += row[4] or 0
         if cutoff_hour <= timestamp <= now:
-            for index, column_index in enumerate((3, 1, 4)):
-                recent_counters[index] += row[column_index] or 0
+            if not has_batch_observations:
+                recent_counters[0] += row[1] or 0
+            recent_counters[1] += row[4] or 0
+
+    if has_batch_observations:
+        batch_rows = connection.execute(
+            "SELECT fetched_at,http_status,outcome "
+            "FROM dexscreener_batch_observations "
+            "WHERE datetime(fetched_at)>=datetime(?) "
+            "AND datetime(fetched_at)<=datetime(?)",
+            (cutoff.isoformat(), now.isoformat()),
+        ).fetchall()
+        for fetched_at, status, outcome in batch_rows:
+            timestamp = parse_timestamp(fetched_at)
+            if cutoff <= timestamp <= now:
+                if status == 429:
+                    counters[0] += 1
+                elif outcome in {"request_failure", "invalid_response"}:
+                    counters[1] += 1
+                elif outcome == "success_empty":
+                    counters[2] += 1
+            if cutoff_hour <= timestamp <= now and status == 429:
+                recent_counters[0] += 1
     return {
         "newest": max(timestamps).isoformat() if timestamps else None,
         "recorded_hours": recorded_seconds / 3600,
@@ -183,7 +219,7 @@ def main():
             f"lost={heartbeat['lost_hours']:.2f}h, "
             f"largest_gap={heartbeat['largest_gap']:.0f}s, "
             f"dex_429={dex_429}, dex_errors={dex_errors}, "
-            f"dex_empty_batches={empty_batches}, http_429={http_429}"
+            f"dex_empty_successes={empty_batches}, http_429={http_429}"
         )
         print(f"  snapshots last hour: found=0 {found_zero}, found=1 {found_one}")
 
@@ -240,9 +276,7 @@ def main():
             reasons.append(
                 "no snapshot" if snapshot_age is None else f"snapshot age {snapshot_age:.0f}s"
             )
-        recent_empty, recent_dex_429, recent_http_429 = heartbeat["recent_counters"]
-        if recent_empty:
-            reasons.append(f"empty batches={recent_empty} in last hour")
+        recent_dex_429, recent_http_429 = heartbeat["recent_counters"]
         if recent_dex_429:
             reasons.append(f"Dex 429s={recent_dex_429} in last hour")
         if recent_http_429:

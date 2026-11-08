@@ -3,3 +3,6 @@ websockets>=12,<18
 python-dotenv
 discord.py>=2.3,<3
 groq>=0.13,<2
+beautifulsoup4>=4.12,<5
+numpy>=1.26
+pymongo>=4.6,<5

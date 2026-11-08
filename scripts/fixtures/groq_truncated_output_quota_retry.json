@@ -1,0 +1,31 @@
+{
+  "fixture_type": "synthetic_regression_case",
+  "scenario": "The callout gate receives a truncated JSON response, then the corrective request cannot reserve quota.",
+  "request_stage": "pre-callout final gate",
+  "model": "openai/gpt-oss-20b",
+  "initial_response": {
+    "http_status": 200,
+    "finish_reason": "length",
+    "max_output_tokens": 300,
+    "prompt_tokens": 4072,
+    "completion_tokens": 300,
+    "content": "{\"decision\":\"approve\",\"reason\":\"The supplied snapshot shows sustained buying and a sharp rise in volume"
+  },
+  "correction_reservation": {
+    "error_type": "quota_capacity_unavailable",
+    "local_failure_type": "quota_reservation",
+    "retry_at": "2026-10-21T00:05:00+00:00",
+    "key_slots_selected": ["GROQ_API_KEY"]
+  },
+  "expected_diagnostics": {
+    "error_type": "JSONDecodeError",
+    "local_failure_type": "json_parse",
+    "finish_reason": "length",
+    "correction_blocked": {
+      "error_type": "quota_capacity_unavailable",
+      "local_failure_type": "quota_reservation",
+      "retry_at": "2026-10-21T00:05:00+00:00",
+      "key_slots_selected": ["GROQ_API_KEY"]
+    }
+  }
+}

@@ -1,4 +1,5 @@
 import math
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,7 +15,9 @@ class MarketCapTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.database_path = Path(self.temp_dir.name) / "market-cap-test.db"
-        self.connection = connect(self.database_path)
+        initialized = connect(self.database_path)
+        initialized.close()
+        self.connection = sqlite3.connect(self.database_path)
         self.connection.row_factory = collector.sqlite3.Row
 
     def tearDown(self):

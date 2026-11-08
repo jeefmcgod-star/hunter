@@ -1,26 +1,64 @@
 import argparse
+import logging
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
+from threading import Event, Thread
 import time
 from pathlib import Path
+from logging.handlers import RotatingFileHandler
 
 from dotenv import load_dotenv
 
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+load_dotenv(ROOT / ".env", override=False)
+
+from app.runtime_lock import (
+    ProcessAlreadyRunningError,
+    ProcessLock,
+    record_runtime_process,
+    runtime_lock_path,
+)
+
+_BOOTSTRAP_SUPERVISOR_LOCK = None
+if __name__ == "__main__":
+    _bootstrap_lock_path = runtime_lock_path(ROOT, "supervisor")
+    _BOOTSTRAP_SUPERVISOR_LOCK = ProcessLock(_bootstrap_lock_path)
+    try:
+        _BOOTSTRAP_SUPERVISOR_LOCK.acquire()
+    except ProcessAlreadyRunningError as error:
+        record_runtime_process(
+            ROOT,
+            "supervisor",
+            os.getenv("HUNTER_DB_PATH") or ROOT / "data" / "hunter.db",
+            _bootstrap_lock_path,
+            "rejected",
+            error=error,
+        )
+        print(f"Hunter is already running: {error}", file=sys.stderr, flush=True)
+        raise SystemExit(2)
 
 from app import db, rugcheck_logger
 from app.callouts import (
     callout_digest,
+    get_callout_thesis_result,
     get_queued_callouts,
     initialize_callouts,
+    CALLOUT_THESIS_TIMEOUT_SECONDS,
     mark_callout_console_printed,
+    process_next_callout_thesis_job,
     scan_new_snapshots,
 )
 
+LOGGER = logging.getLogger(__name__)
+DISCORD_TRANSIENT_STARTUP_EXIT = 75
+DISCORD_RESTART_BASE_SECONDS = 5
+DISCORD_RESTART_MAX_SECONDS = 60
+_CONSOLE_CALLOUT_PREVIEWS = set()
 
 SERVICES = (
     ("Discord bot", ROOT / "scripts" / "run_discord_bot.py"),
@@ -98,6 +136,37 @@ def _service_command(script):
     return [sys.executable, str(script)]
 
 
+def _start_service(script):
+    child_environment = os.environ.copy()
+    child_environment["HUNTER_SUPERVISED"] = "1"
+    child_environment[db.SCHEMA_BOOTSTRAPPED_ENV] = "1"
+    return subprocess.Popen(
+        _service_command(script),
+        cwd=ROOT,
+        env=child_environment,
+        creationflags=(
+            subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+        ),
+    )
+
+
+def _configure_runtime_logging():
+    log_directory = ROOT / "logs"
+    log_directory.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+        handlers=[
+            RotatingFileHandler(
+                log_directory / "hunter_runtime.log",
+                maxBytes=10 * 1024 * 1024,
+                backupCount=3,
+                encoding="utf-8",
+            ),
+        ],
+    )
+
+
 def _positive_seconds(value):
     try:
         seconds = int(value)
@@ -112,11 +181,18 @@ def _positive_seconds(value):
     return seconds
 
 
-def _scan_and_print_console_callouts():
+def _scan_and_print_console_callouts(*, consume_queue=True):
     try:
-        scan_new_snapshots()
+        # When Discord is running, its dispatcher owns queued delivery. The
+        # console option is only a read-only preview; marking the row sent here
+        # would race Discord and suppress the actual message.
+        if consume_queue:
+            scan_new_snapshots()
         queued = get_queued_callouts()
         for callout in queued:
+            callout_id = callout.get("id")
+            if not consume_queue and callout_id in _CONSOLE_CALLOUT_PREVIEWS:
+                continue
             mint = callout.get("mint", "unknown")
             stage = callout.get("stage", "unknown")
             entry_mcap = callout.get("entry_mcap")
@@ -127,14 +203,17 @@ def _scan_and_print_console_callouts():
                 f"\n[CALLOUT] Token CA: {mint} | Stage: {stage} | Market Called At: Mcap {mcap_str}, Price {price_str}\n",
                 flush=True,
             )
-            mark_callout_console_printed(callout["id"])
+            if consume_queue:
+                mark_callout_console_printed(callout_id)
+            else:
+                _CONSOLE_CALLOUT_PREVIEWS.add(callout_id)
     except Exception as error:
         print(f"Error during console callout scan: {error}", flush=True)
 
 
 def _print_callout_scorecard():
     try:
-        recent, best, outcome_stats, all_callouts = callout_digest()
+        recent, _best, outcome_stats, all_callouts = callout_digest()
         print("\n" + "=" * 65, flush=True)
         print("HUNTER CALLOUT SCORECARD (LIVE TEST)", flush=True)
         print("=" * 65, flush=True)
@@ -145,27 +224,10 @@ def _print_callout_scorecard():
             price = r.get("entry_price")
             mcap_str = f"${mcap:,.2f}" if isinstance(mcap, (int, float)) else "n/a"
             price_str = f"${price:.8f}" if isinstance(price, (int, float)) else "n/a"
-            peak_m = r.get("peak_mcap")
-            peak_str = f"${peak_m:,.2f}" if isinstance(peak_m, (int, float)) else "n/a"
-            print(f" • Token: `{mint}` | Called At: {mcap_str} ({price_str}) | Highest Peak So Far: {peak_str}", flush=True)
-
-        if best:
-            perf, basis, record = best
-            mint = record.get("mint", "unknown")
-            print(f"\nHighest Peak Observed (24h resolved): {perf:+.2f}% by {basis} (`{mint}`)", flush=True)
-        else:
-            highest_so_far = None
-            for r in all_callouts:
-                entry = r.get("entry_mcap") or r.get("entry_price")
-                peak = r.get("peak_mcap") or r.get("peak_price")
-                if entry and peak and entry > 0:
-                    pct = (peak / entry - 1) * 100
-                    if highest_so_far is None or pct > highest_so_far[0]:
-                        highest_so_far = (pct, r.get("mint"))
-            if highest_so_far:
-                print(f"\nHighest Peak So Far (window open): {highest_so_far[0]:+.2f}% (`{highest_so_far[1]}`)", flush=True)
-            else:
-                print("\nHighest Peak Observed: n/a (insufficient subsequent market observations)", flush=True)
+            print(
+                f" ? Token: `{mint}` | Callout mcap: {mcap_str} ({price_str})",
+                flush=True,
+            )
 
         win_rate = outcome_stats.get("win_rate_pct")
         if win_rate is not None:
@@ -173,29 +235,126 @@ def _print_callout_scorecard():
         else:
             print(f"Win Rate: Pending ({outcome_stats.get('pending', len(all_callouts))} callouts currently in 24h observation window)", flush=True)
 
-        avg_return = outcome_stats.get("average_peak_return_pct")
+        avg_return = outcome_stats.get("average_24h_outcome_return_pct")
         if avg_return is not None:
-            print(f"Average Return Rate: {avg_return:+.2f}%", flush=True)
+            print(f"Average 24h Outcome Return: {avg_return:+.2f}%", flush=True)
         else:
-            print("Average Return Rate: Pending (waiting for 24h outcome window)", flush=True)
+            print("Average 24h Outcome Return: Pending (waiting for 24h outcomes)", flush=True)
         print("=" * 65 + "\n", flush=True)
     except Exception as error:
         print(f"Error preparing callout scorecard: {error}", flush=True)
 
 
-def main():
+def _console_thesis_worker(stop_event):
+    while True:
+        try:
+            callout_id = process_next_callout_thesis_job()
+            if callout_id:
+                result = get_callout_thesis_result(callout_id)
+                mint = (
+                    result.get("callout_mint", "unknown")
+                    if isinstance(result, dict) else "unknown"
+                )
+                if isinstance(result, dict) and result.get("status") == "generated":
+                    analysis = result.get("analysis", {})
+                    confidence = analysis.get("confidence", {})
+                    confidence_level = str(
+                        confidence.get("level", "unavailable")
+                    ).upper()
+                    if confidence_level == "MODERATE":
+                        confidence_level = "MEDIUM"
+                    positive_points = analysis.get("positive_points")
+                    if isinstance(positive_points, list) and positive_points:
+                        thesis_text = "\n".join(
+                            f"• {item.get('text')}"
+                            for item in positive_points[:4]
+                            if isinstance(item, dict) and item.get("text")
+                        )
+                        downside = analysis.get("downside")
+                        if isinstance(downside, dict) and downside.get("text"):
+                            thesis_text += f"\n• {downside['text']}"
+                    else:
+                        core_thesis = analysis.get(
+                            "core_thesis", "Thesis unavailable"
+                        )
+                        thesis_text = (
+                            core_thesis.get("text")
+                            if isinstance(core_thesis, dict) else core_thesis
+                        )
+                    print(
+                        f"\n[THESIS] Mint: {mint} | "
+                        f"Callout {callout_id}\n"
+                        f"{thesis_text}\n"
+                        "Evidence confidence (thesis support, not price/profit odds): "
+                        f"{confidence.get('level', 'unavailable')} — "
+                        f"{confidence.get('basis', 'No basis returned.')}",
+                        flush=True,
+                    )
+                    bear_cases = analysis.get("bear_case", [])
+                    if isinstance(bear_cases, list) and bear_cases:
+                        downside = (
+                            bear_cases[0].get("text")
+                            if isinstance(bear_cases[0], dict) else None
+                        )
+                        if downside:
+                            print(
+                                f"Evidence-backed downside: {downside}",
+                                flush=True,
+                            )
+                elif isinstance(result, dict) and result.get("status") == "pending":
+                    print(
+                        f"\n[THESIS] Mint: {mint} | Entry Mcap: {mcap_str} | "
+                        f"Callout {callout_id}: retry queued.",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"\n[THESIS] Mint: {mint} | Entry Mcap: {mcap_str} | "
+                        f"Callout {callout_id}: "
+                        "unavailable; check the local Hunter log and job status.",
+                        flush=True,
+                    )
+        except Exception as error:
+            details = type(error).__name__
+            if isinstance(error, sqlite3.Error):
+                details = (
+                    f"{type(error).__name__}: {error} "
+                    f"(sqlite_errorcode={getattr(error, 'sqlite_errorcode', None)}, "
+                    f"sqlite_errorname={getattr(error, 'sqlite_errorname', None)})"
+                )
+                LOGGER.exception("Post-callout thesis worker database error")
+            else:
+                LOGGER.error(
+                    "Post-callout thesis worker error_type=%s",
+                    type(error).__name__,
+                )
+            print(
+                "Post-callout thesis worker error: "
+                f"{details}.",
+                flush=True,
+            )
+            callout_id = None
+        if stop_event.is_set() and not callout_id:
+            return
+        stop_event.wait(10 if callout_id else 5)
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Run Hunter's coordinated service set."
     )
     parser.add_argument(
         "--no-discord",
         action="store_true",
-        help="Do not start the Discord bot or its automatic callout delivery task.",
+        help=(
+            "Do not start Discord. The collector and RugCheck logger still "
+            "run unless separately disabled."
+        ),
     )
     parser.add_argument(
         "--no-rugcheck",
         action="store_true",
-        help="Do not start the RugCheck polling worker.",
+        help="Do not start the RugCheck logger child process.",
     )
     parser.add_argument(
         "--console-callouts",
@@ -207,44 +366,114 @@ def main():
         type=_positive_seconds,
         help="Stop the supervised services after this many seconds.",
     )
-    options = parser.parse_args()
+    options = parser.parse_args(argv)
+    lock_path = runtime_lock_path(ROOT, "supervisor")
+    lock = _BOOTSTRAP_SUPERVISOR_LOCK
+    if lock is None:
+        lock = ProcessLock(lock_path)
+        try:
+            lock.acquire()
+        except ProcessAlreadyRunningError as error:
+            record_runtime_process(
+                ROOT, "supervisor", db.DB_PATH, lock_path, "rejected",
+                error=error,
+            )
+            print(f"Hunter is already running: {error}", file=sys.stderr, flush=True)
+            return 2
+    record_runtime_process(
+        ROOT, "supervisor", db.DB_PATH, lock_path, "acquired"
+    )
+    try:
+        _run_services(options)
+    finally:
+        lock.close()
+    return 0
+
+
+def _run_services(options):
+    _configure_runtime_logging()
     include_discord = not options.no_discord
     _validate_configuration(require_discord=include_discord)
     os.environ.pop(db.SCHEMA_BOOTSTRAPPED_ENV, None)
     _initialize_runtime_schemas(include_callouts=True)
     children = []
+    thesis_worker_stop = None
+    thesis_worker = None
     deadline = (
         time.monotonic() + options.duration_seconds
         if options.duration_seconds is not None else None
     )
     last_scan_at = 0.0
+    discord_restart_attempts = 0
+    service_scripts = dict(_services_for_run(
+        include_discord,
+        include_rugcheck=not options.no_rugcheck,
+    ))
     try:
-        for name, script in _services_for_run(
-            include_discord, include_rugcheck=not options.no_rugcheck
-        ):
-            child_environment = os.environ.copy()
-            child_environment["HUNTER_SUPERVISED"] = "1"
-            child_environment[db.SCHEMA_BOOTSTRAPPED_ENV] = "1"
-            process = subprocess.Popen(
-                _service_command(script),
-                cwd=ROOT,
-                env=child_environment,
-                creationflags=(
-                    subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-                ),
-            )
+        for name, script in service_scripts.items():
+            process = _start_service(script)
             children.append((name, process))
             print(f"Started {name} (PID {process.pid}).", flush=True)
 
+        if options.console_callouts and not include_discord:
+            thesis_worker_stop = Event()
+            thesis_worker = Thread(
+                target=_console_thesis_worker,
+                args=(thesis_worker_stop,),
+                name="hunter-console-thesis",
+                daemon=True,
+            )
+            thesis_worker.start()
+
         while deadline is None or time.monotonic() < deadline:
-            for name, process in children:
+            for child_index, (name, process) in enumerate(tuple(children)):
                 return_code = process.poll()
                 if return_code is not None:
+                    if (
+                        name == "Discord bot"
+                        and return_code == DISCORD_TRANSIENT_STARTUP_EXIT
+                    ):
+                        discord_restart_attempts += 1
+                        delay = min(
+                            DISCORD_RESTART_MAX_SECONDS,
+                            DISCORD_RESTART_BASE_SECONDS
+                            * (2 ** min(discord_restart_attempts - 1, 4)),
+                        )
+                        if (
+                            deadline is not None
+                            and time.monotonic() + delay >= deadline
+                        ):
+                            remaining = max(0, deadline - time.monotonic())
+                            print(
+                                "Discord DNS startup retry postponed until "
+                                "the next run; other services remain active.",
+                                flush=True,
+                            )
+                            time.sleep(remaining)
+                            break
+                        print(
+                            "Discord startup hit a transient DNS failure; "
+                            f"retrying in {delay}s (attempt "
+                            f"{discord_restart_attempts}).",
+                            flush=True,
+                        )
+                        time.sleep(delay)
+                        restarted = _start_service(
+                            service_scripts["Discord bot"]
+                        )
+                        children[child_index] = (name, restarted)
+                        print(
+                            f"Restarted Discord bot (PID {restarted.pid}).",
+                            flush=True,
+                        )
+                        continue
                     raise RuntimeError(
                         f"{name} exited unexpectedly with status {return_code}."
                     )
             if options.console_callouts and time.monotonic() - last_scan_at >= 15:
-                _scan_and_print_console_callouts()
+                _scan_and_print_console_callouts(
+                    consume_queue=not include_discord
+                )
                 last_scan_at = time.monotonic()
             time.sleep(min(1, max(0, deadline - time.monotonic()))
                        if deadline is not None else 1)
@@ -255,7 +484,16 @@ def main():
     finally:
         _stop_children(children)
         if options.console_callouts:
-            _scan_and_print_console_callouts()
+            _scan_and_print_console_callouts(
+                consume_queue=not include_discord
+            )
+        if thesis_worker_stop is not None:
+            thesis_worker_stop.set()
+        if thesis_worker is not None:
+            thesis_worker.join(
+                timeout=CALLOUT_THESIS_TIMEOUT_SECONDS + 5
+            )
+        if options.console_callouts:
             _print_callout_scorecard()
 
 

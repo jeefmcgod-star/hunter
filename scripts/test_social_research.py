@@ -1,6 +1,7 @@
 import json
 import io
 import os
+from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
@@ -9,16 +10,19 @@ import urllib.error
 from datetime import datetime, timedelta, timezone
 from email.message import Message
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from app.social_evidence import (
     connect_social_store,
     get_checkpoint,
+    initialize_social_store,
     save_fetch_coverage,
     set_catalyst_status,
     upsert_post,
 )
 from app.social_research import (
+    DEFAULT_GROQ_EXTRACTION_MODEL,
+    DEFAULT_GROQ_REASONING_MODEL,
     SocialAnalysisError,
     _validate_result,
     _call_groq,
@@ -27,9 +31,11 @@ from app.social_research import (
     _generate_narratives_from_persisted_analyses,
     _token_thesis_context,
     _interpret_attention_with_groq,
+    _batch_posts,
     _request_groq_json,
     analyze_unprocessed_posts,
     calculate_attention,
+    configured_groq_models,
     load_token_social_analysis,
     verify_groq_models,
 )
@@ -166,6 +172,18 @@ class FakeGroq:
         self.last_request = kwargs
         request = json.loads(kwargs["messages"][1]["content"])
         self.request_history.append(request)
+        if "previous_response" in request:
+            result = request["previous_response"]
+            return type(
+                "Completion",
+                (),
+                {"choices": [type(
+                    "Choice", (),
+                    {"message": type(
+                        "Message", (), {"content": json.dumps(result)}
+                    )()},
+                )()]},
+            )()
         if "saved_post_analyses" in request:
             posts = [
                 {
@@ -238,9 +256,57 @@ class SocialResearchTests(unittest.TestCase):
         self.connection.close()
         self.tempdir.cleanup()
 
+    def test_social_store_cannot_write_to_hunter_database(self):
+        with self.assertRaisesRegex(
+            ValueError, "separate file from the Hunter database"
+        ):
+            connect_social_store(
+                self.path, hunter_database_path=self.path
+            )
+
     def _insert(self, post, query_key="token:mint-test"):
         upsert_post(self.connection, post, query_key)
         self.connection.commit()
+
+    def test_legacy_discovery_rows_are_preserved_but_not_used(self):
+        self.connection.execute(
+            """CREATE TABLE social_discovery_observations (
+                mint TEXT, context_hash TEXT, model TEXT, searched_at TEXT,
+                result_json TEXT, PRIMARY KEY(mint,context_hash,model)
+            )"""
+        )
+        self.connection.execute(
+            "INSERT INTO social_discovery_observations VALUES(?,?,?,?,?)",
+            (
+                "mint-test", "legacy", "old-model", self.AS_OF.isoformat(),
+                json.dumps({"preserve": "legacy record"}),
+            ),
+        )
+        initialize_social_store(self.connection)
+        self.connection.commit()
+
+        row = self.connection.execute(
+            "SELECT result_json FROM social_discovery_observations "
+            "WHERE mint='mint-test'"
+        ).fetchone()
+        result = load_token_social_analysis(
+            "mint-test", self.AS_OF.isoformat(), store_path=self.path
+        )
+
+        self.assertEqual(json.loads(row[0]), {"preserve": "legacy record"})
+        self.assertNotIn("social_discovery", result)
+
+    def test_analysis_batch_can_be_limited_to_one_exact_mint(self):
+        self._insert(_post(
+            "mint-match", "mint-test social post", "2026-01-02T10:00:00Z"
+        ), "token:mint-test:bluesky")
+        self._insert(_post(
+            "other-mint", "another token social post", "2026-01-02T10:01:00Z"
+        ), "token:other-mint:bluesky")
+
+        batch = _batch_posts(self.connection, 10, mint="mint-test")
+
+        self.assertEqual([post["post_id"] for post in batch], ["mint-match"])
 
 
 
@@ -270,6 +336,20 @@ class SocialResearchTests(unittest.TestCase):
         self.assertTrue(result["extraction_available"])
         self.assertEqual(result["reasoning_model"], "fixture/reasoning")
         self.assertTrue(result["reasoning_available"])
+
+    def test_default_models_use_verified_groq_model(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(
+                configured_groq_models(),
+                (
+                    DEFAULT_GROQ_EXTRACTION_MODEL,
+                    DEFAULT_GROQ_REASONING_MODEL,
+                ),
+            )
+            self.assertEqual(
+                configured_groq_models(),
+                ("openai/gpt-oss-20b", "openai/gpt-oss-20b"),
+            )
 
     def test_extraction_and_reasoning_models_are_routed_separately(self):
         self._insert(_post(
@@ -319,7 +399,6 @@ class SocialResearchTests(unittest.TestCase):
             pages=1,
             new_posts=1,
             next_page_pending=True,
-            details={"endpoints": ["https://api.bsky.app/xrpc/searchPosts"]},
         )
         self.connection.execute(
             """INSERT INTO social_narratives
@@ -432,8 +511,12 @@ class SocialResearchTests(unittest.TestCase):
         ))
         client = FakeGroq()
 
-        result = analyze_unprocessed_posts(self.connection, client=client)
-        repeated = analyze_unprocessed_posts(self.connection, client=client)
+        result = analyze_unprocessed_posts(
+            self.connection, client=client, batch_size=2
+        )
+        repeated = analyze_unprocessed_posts(
+            self.connection, client=client, batch_size=2
+        )
 
         self.assertEqual(result["posts_analyzed"], 2)
         self.assertEqual(repeated["posts_analyzed"], 0)
@@ -605,7 +688,7 @@ class SocialResearchTests(unittest.TestCase):
             self._insert(post, "discovery:0")
         client = FakeGroq()
         analyze_unprocessed_posts(
-            self.connection, client=client, max_batches=1
+            self.connection, client=client, batch_size=6, max_batches=1
         )
         attention_inputs, inconclusive_count = _attention_inputs(
             self.connection, self.AS_OF
@@ -896,6 +979,230 @@ class SocialResearchTests(unittest.TestCase):
         self.assertNotIn("do-not-print-cookie", rendered)
         self.assertNotIn("set-cookie", rendered.casefold())
 
+    def test_json_validation_failure_uses_one_prompt_only_fallback(self):
+        calls = []
+
+        class ProviderError(RuntimeError):
+            status_code = 400
+            body = {
+                "error": {
+                    "code": "json_validate_failed",
+                    "message": "Failed to validate JSON.",
+                }
+            }
+
+        class Completions:
+            def create(self, **kwargs):
+                calls.append(kwargs)
+                if len(calls) == 1:
+                    raise ProviderError("JSON validation failed")
+                return SimpleNamespace(choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(content='{"decision":"approve"}')
+                    )
+                ])
+
+        client = SimpleNamespace(
+            chat=SimpleNamespace(completions=Completions())
+        )
+        result = _request_groq_json(
+            client,
+            "fixture/extraction-model",
+            "Return one JSON object.",
+            {"task": "fixture"},
+            64,
+            request_stage="callout gate",
+            max_attempts=1,
+        )
+
+        self.assertEqual(result, {"decision": "approve"})
+        self.assertEqual(calls[0]["response_format"], {"type": "json_object"})
+        self.assertNotIn("response_format", calls[1])
+
+    def test_thesis_truncation_records_limit_and_uses_low_reasoning_effort(self):
+        calls = []
+
+        class Completions:
+            def create(self, **kwargs):
+                calls.append(kwargs)
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(
+                        finish_reason="length",
+                        message=SimpleNamespace(content='{"thesis":'),
+                    )],
+                    usage=SimpleNamespace(
+                        prompt_tokens=25, completion_tokens=64,
+                    ),
+                )
+
+        client = SimpleNamespace(chat=SimpleNamespace(completions=Completions()))
+        with self.assertRaises(SocialAnalysisError) as raised:
+            _request_groq_json(
+                client, "openai/gpt-oss-20b", "system", {"task": "thesis"},
+                64, request_stage="token metrics thesis", max_attempts=1,
+                max_key_failovers=0,
+            )
+
+        self.assertEqual(calls[0]["reasoning_effort"], "low")
+        diagnostics = raised.exception.diagnostics
+        self.assertEqual(diagnostics["output_token_limit"], 64)
+        self.assertEqual(diagnostics["completion_tokens"], 64)
+        self.assertTrue(diagnostics["token_limit_reached"])
+
+    def test_429_is_not_retried_inside_request_wrapper(self):
+        calls = []
+
+        class ProviderError(RuntimeError):
+            status_code = 429
+            response = type("Response", (), {"headers": {"retry-after": "30"}})()
+
+        class Completions:
+            def create(self, **kwargs):
+                calls.append(kwargs)
+                raise ProviderError("rate limited")
+
+        client = SimpleNamespace(chat=SimpleNamespace(completions=Completions()))
+        observer = Mock()
+        with self.assertRaises(SocialAnalysisError) as raised:
+            with patch.dict("os.environ", {}, clear=True):
+                _request_groq_json(
+                    client, "fixture/model", "system", {"task": "fixture"}, 10,
+                    max_attempts=3, retry_observer=observer,
+                )
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(raised.exception.diagnostics["retryable"])
+        observer.assert_called_once()
+
+    def test_local_key_budget_exhaustion_fails_over_before_deferring(self):
+        retry_at = "2026-10-21T18:00:00+00:00"
+        completion = SimpleNamespace(choices=[
+            SimpleNamespace(message=SimpleNamespace(content='{"ok":true}'))
+        ])
+        client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(
+            create=lambda **_kwargs: completion
+        )))
+        reservations = [(None, retry_at), ("reservation-key-2", None)]
+
+        with (
+            patch.dict(os.environ, {
+                "GROQ_API_KEY": "fixture-key-1",
+                "GROQ_API_KEY_2": "fixture-key-2",
+            }, clear=True),
+            patch(
+                "app.db.run_write_transaction",
+                side_effect=lambda _connection, _operation, callback, **_kwargs:
+                    (callback(), None),
+            ),
+            patch(
+                "app.groq_key_manager.reserve_model_capacity",
+                side_effect=reservations,
+            ) as reserve_mock,
+            patch(
+                "app.social_research._managed_select_key",
+                return_value="fixture-key-2",
+            ),
+            patch(
+                "app.groq_key_manager.model_budget_retry_at",
+                side_effect=[retry_at, None],
+            ),
+            patch("app.groq_key_manager.shared_cooldown_until", return_value=None),
+            patch("app.groq_key_manager.record_model_request_result"),
+            patch("app.groq_key_manager.release_model_capacity"),
+        ):
+            result = _request_groq_json(
+                client,
+                "fixture/model",
+                "Return one JSON object.",
+                {"task": "fixture"},
+                64,
+                api_key="fixture-key-1",
+                quota_connection=object(),
+                client_factory=lambda _api_key: client,
+                max_attempts=1,
+            )
+
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(reserve_mock.call_count, 2)
+
+    def test_truncated_output_quota_failure_fixture_preserves_both_failures(self):
+        fixture_path = (
+            Path(__file__).parent / "fixtures"
+            / "groq_truncated_output_quota_retry.json"
+        )
+        fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+        initial = fixture["initial_response"]
+        completion = SimpleNamespace(
+            choices=[SimpleNamespace(
+                message=SimpleNamespace(content=initial["content"]),
+                finish_reason=initial["finish_reason"],
+            )],
+            usage=SimpleNamespace(
+                prompt_tokens=initial["prompt_tokens"],
+                completion_tokens=initial["completion_tokens"],
+                total_tokens=(
+                    initial["prompt_tokens"] + initial["completion_tokens"]
+                ),
+            ),
+        )
+        client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(
+            create=lambda **_kwargs: completion
+        )))
+        capacity_failures = [
+            ("fixture-initial-reservation", None),
+            (None, fixture["correction_reservation"]["retry_at"]),
+        ]
+
+        with (
+            patch.dict(os.environ, {"GROQ_API_KEY": "fixture-key"}, clear=True),
+            patch(
+                "app.db.run_write_transaction",
+                side_effect=lambda _connection, _operation, callback, **_kwargs:
+                    (callback(), None),
+            ),
+            patch(
+                "app.groq_key_manager.reserve_model_capacity",
+                side_effect=capacity_failures,
+            ),
+            patch("app.groq_key_manager.record_model_request_result"),
+            patch("app.groq_key_manager.release_model_capacity"),
+            patch("app.groq_key_manager.shared_cooldown_until", return_value=None),
+            patch("app.groq_key_manager.model_budget_retry_at", return_value=None),
+            patch("app.social_research._managed_select_key", return_value=None),
+        ):
+            with self.assertRaises(SocialAnalysisError) as raised:
+                _request_groq_json(
+                    client,
+                    fixture["model"],
+                    "Return one valid JSON object.",
+                    {"task": fixture["scenario"]},
+                    initial["max_output_tokens"],
+                    request_stage=fixture["request_stage"],
+                    max_attempts=1,
+                    correction_attempts=1,
+                    api_key="fixture-key",
+                    quota_connection=object(),
+                )
+
+        diagnostics = raised.exception.diagnostics
+        expected = fixture["expected_diagnostics"]
+        self.assertEqual(diagnostics["error_type"], expected["error_type"])
+        self.assertEqual(
+            diagnostics["local_failure_type"], expected["local_failure_type"]
+        )
+        self.assertEqual(diagnostics["finish_reason"], expected["finish_reason"])
+        self.assertEqual(
+            diagnostics["correction_blocked"]["error_type"],
+            expected["correction_blocked"]["error_type"],
+        )
+        self.assertEqual(
+            diagnostics["correction_blocked"]["local_failure_type"],
+            expected["correction_blocked"]["local_failure_type"],
+        )
+        self.assertEqual(
+            diagnostics["correction_blocked"]["retry_at"],
+            expected["correction_blocked"]["retry_at"],
+        )
+
 
 
     def test_analysis_preserves_bluesky_at_uri_ids_through_prompt_and_validation(self):
@@ -978,7 +1285,7 @@ class SocialResearchTests(unittest.TestCase):
         client = FakeGroq()
         client.result_factory = lambda _posts: response
         with self.assertRaisesRegex(
-            SocialAnalysisError, "Analysis batch validation failed"
+            SocialAnalysisError, "structured JSON that failed local validation"
         ) as raised:
             analyze_unprocessed_posts(
                 self.connection,

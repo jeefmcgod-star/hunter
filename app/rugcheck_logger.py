@@ -1,12 +1,16 @@
 import json
+import logging
 import math
 import re
 import sqlite3
+import socket
+import threading
 import time
 import traceback
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 from app.mint_authority import rugcheck_authority_evidence
@@ -17,10 +21,20 @@ from app.rugcheck_evidence import (
 from app.token_creation import is_solana_public_key
 from app.db import (
     DB_PATH,
+    SQLITE_BUSY_TIMEOUT_MS,
+    SQLITE_RUNTIME_BUSY_TIMEOUT_MS,
     _schema_initialization_lock,
+    connect_runtime,
+    coordinate_database_writes,
     initialize_candidate_tracking_exclusion_schema,
     run_write_transaction,
     runtime_schema_is_bootstrapped,
+)
+from app.callout_rechecks import enqueue_latest_callout_recheck
+from app.migration_enrichment import (
+    MAX_MIGRATION_HOLDER_ATTEMPTS,
+    record_stage_request,
+    stage_retry_at,
 )
 
 
@@ -29,12 +43,22 @@ RULE_PATH = ROOT / "config" / "frozen_rule_b.json"
 COLLECTION_CONFIG_PATH = ROOT / "config" / "collection.json"
 ERROR_LOG_PATH = ROOT / "logs" / "rugcheck_errors.log"
 RUGCHECK_URL = "https://api.rugcheck.xyz/v1/tokens/{}/report"
-CHECK_INTERVAL_SECONDS = 20
+RUGCHECK_DNS_MAX_ATTEMPTS = 3
+RUGCHECK_DNS_RETRY_BASE_SECONDS = 0.5
+RUGCHECK_DNS_RETRY_MAX_SECONDS = 2.0
+RUGCHECK_DNS_BACKOFF_BASE_SECONDS = 30.0
+RUGCHECK_DNS_BACKOFF_MAX_SECONDS = 300.0
+CHECK_INTERVAL_SECONDS = 2
 REQUEST_INTERVAL_SECONDS = 3
 MAX_MINTS_PER_PASS = 6
+MIGRATION_ENRICHMENT_MAX_AGE = timedelta(minutes=60)
 RECENT_SNAPSHOT_WINDOW = timedelta(minutes=3)
 HEADERS = {"Accept": "application/json"}
 _SCHEMA_READY_PATHS = set()
+LOGGER = logging.getLogger(__name__)
+_DNS_BACKOFF_LOCK = threading.Lock()
+_DNS_BACKOFF_FAILURES = 0
+_DNS_BACKOFF_UNTIL = 0.0
 TOKEN_CHECKS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS token_checks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -69,6 +93,8 @@ CREATE TABLE IF NOT EXISTS token_checks (
     top_holders_json TEXT
 )
 """
+
+
 INSERT_TOKEN_CHECK = """
 INSERT OR IGNORE INTO token_checks (
     mint, snapshot_id, checked_at, seconds_since_snapshot, http_status,
@@ -197,7 +223,8 @@ def _persistable_error(error_info):
         return None, None
     allowed = {
         "http_status", "reason_phrase", "exception_type", "content_type",
-        "semantic_status", "validation_reason",
+        "semantic_status", "validation_reason", "hostname", "attempt",
+        "retry_after_seconds", "dns_errno",
     }
     safe = {}
     for key, value in details.items():
@@ -207,18 +234,34 @@ def _persistable_error(error_info):
             if isinstance(value, int) and not isinstance(value, bool):
                 safe[key] = value
         elif key in {"reason_phrase", "exception_type", "content_type",
-                     "semantic_status", "validation_reason"}:
+                     "semantic_status", "validation_reason", "hostname"}:
             if isinstance(value, str) and len(value) <= 120 and re.fullmatch(
-                r"[A-Za-z0-9_./+ -]*", value
+                r"[A-Za-z0-9_.-]*" if key == "hostname"
+                else r"[A-Za-z0-9_./+ -]*", value
             ):
                 safe[key] = value
+        elif key in {"attempt", "dns_errno"}:
+            if isinstance(value, int) and not isinstance(value, bool):
+                safe[key] = value
+        elif key == "retry_after_seconds":
+            if (
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and math.isfinite(value)
+                and 0 <= value <= RUGCHECK_DNS_BACKOFF_MAX_SECONDS
+            ):
+                safe[key] = round(float(value), 3)
     encoded = json.dumps(safe, ensure_ascii=True, separators=(",", ":"))
     return category, encoded[:512]
 
 
 def _initialize_database_schema(connection):
-    with _schema_initialization_lock(DB_PATH):
-        connection.execute("PRAGMA busy_timeout = 60000")
+    with _schema_initialization_lock(DB_PATH), coordinate_database_writes(
+        connection,
+        component="rugcheck_schema",
+        operation="initialize_rugcheck_schema",
+    ):
+        connection.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
         connection.execute(TOKEN_CHECKS_SCHEMA)
         connection.execute(
             """CREATE TABLE IF NOT EXISTS security_observations (
@@ -295,7 +338,9 @@ def _initialize_database_schema(connection):
 
 
 def initialize_schema():
-    connection = sqlite3.connect(DB_PATH, timeout=60)
+    connection = connect_runtime(
+        DB_PATH, validate_schema=runtime_schema_is_bootstrapped()
+    )
     try:
         _initialize_database_schema(connection)
     finally:
@@ -346,17 +391,20 @@ def _validate_database_schema(connection):
 
 
 def open_database():
-    connection = sqlite3.connect(DB_PATH, timeout=60)
+    connection = connect_runtime(
+        DB_PATH, validate_schema=runtime_schema_is_bootstrapped()
+    )
     try:
-        connection.execute("PRAGMA busy_timeout = 60000")
         path_key = str(Path(DB_PATH).resolve())
-        if runtime_schema_is_bootstrapped():
-            if path_key not in _SCHEMA_READY_PATHS:
-                _validate_database_schema(connection)
-                _SCHEMA_READY_PATHS.add(path_key)
-        elif path_key not in _SCHEMA_READY_PATHS:
-            _initialize_database_schema(connection)
+        if path_key not in _SCHEMA_READY_PATHS:
+            _validate_database_schema(connection)
             _SCHEMA_READY_PATHS.add(path_key)
+        connection.execute(
+            f"PRAGMA busy_timeout = {SQLITE_RUNTIME_BUSY_TIMEOUT_MS}"
+        )
+        # Migration candidate selection uses named row access and dict(row).
+        # Keep normal tuple iteration available to the legacy candidate query.
+        connection.row_factory = sqlite3.Row
         return connection
     except Exception:
         connection.close()
@@ -403,6 +451,12 @@ def select_candidates(
     conditions,
     minimum_interval_minutes=10,
 ):
+    lifecycle_table = connection.execute(
+        """SELECT 1 FROM sqlite_master
+        WHERE type='table' AND name='token_lifecycle_observations'"""
+    ).fetchone()
+    if lifecycle_table is None:
+        return []
     cutoff = (utc_now() - RECENT_SNAPSHOT_WINDOW).isoformat()
     observation_cutoff = (
         utc_now() - timedelta(minutes=minimum_interval_minutes)
@@ -416,8 +470,67 @@ def select_candidates(
             FROM snapshots
             WHERE ts >= ?
               AND found = 1
+              AND market_source = 'solana_tracker'
+              AND market_cap_usd BETWEEN 20000 AND 100000
+              AND pairing_status = 'verified_exact_mint'
+              AND target_token_mint = mint
               AND liquidity_usd IS NOT NULL
               AND mint IS NOT NULL
+              AND EXISTS (
+                  SELECT 1 FROM token_lifecycle_observations lifecycle
+                  WHERE lifecycle.snapshot_id=snapshots.id
+                    AND lifecycle.mint=snapshots.mint
+                    AND lifecycle.launchpad='pump.fun'
+                    AND lifecycle.status='MIGRATED_CONFIRMED'
+                    AND lifecycle.destination_pool=snapshots.pair_address
+                    AND json_valid(lifecycle.evidence_json)
+                    AND (
+                      (lifecycle.source='pumpportal'
+                       AND lifecycle.migration_signature IS NOT NULL
+                       AND json_type(lifecycle.evidence_json,
+                            '$.pumpportal_migration_event')='true'
+                       AND json_extract(lifecycle.evidence_json,
+                            '$.event.txType')='migrate'
+                       AND json_extract(lifecycle.evidence_json,
+                            '$.event.mint')=snapshots.mint
+                       AND json_extract(lifecycle.evidence_json,
+                            '$.event.signature')=lifecycle.migration_signature
+                       AND json_extract(lifecycle.evidence_json,
+                            '$.event.pool')=lifecycle.destination_pool
+                       AND json_extract(lifecycle.evidence_json,
+                            '$.received_at')=lifecycle.observed_at
+                       AND datetime(lifecycle.observed_at)<=datetime(snapshots.ts))
+                      OR
+                      (lifecycle.source='dexscreener_pumpswap'
+                       AND json_type(lifecycle.evidence_json,
+                            '$.migration_market_recovery')='true'
+                       AND json_extract(lifecycle.evidence_json,
+                            '$.provider')='dexscreener'
+                       AND json_extract(lifecycle.evidence_json,
+                            '$.pumpportal_migration_event')='false'
+                       AND json_extract(lifecycle.evidence_json,
+                            '$.dex_id') IN ('pumpswap','pump-amm','pump_amm')
+                       AND json_extract(lifecycle.evidence_json,
+                            '$.pairing_context.pairing_status')
+                            ='verified_exact_mint'
+                       AND json_extract(lifecycle.evidence_json,
+                            '$.pairing_context.target_token_mint')=snapshots.mint
+                       AND json_extract(lifecycle.evidence_json,
+                            '$.pairing_context.pair_address')=snapshots.pair_address
+                       AND lower(json_extract(lifecycle.evidence_json,
+                            '$.pairing_context.dex_id'))
+                            =lower(json_extract(lifecycle.evidence_json,
+                            '$.dex_id'))
+                       AND json_extract(lifecycle.evidence_json,
+                            '$.pair_address')=snapshots.pair_address
+                       AND json_extract(lifecycle.evidence_json,
+                            '$.market_source_ts')=lifecycle.observed_at
+                       AND datetime(lifecycle.observed_at)<=datetime(snapshots.ts)
+                       AND datetime(snapshots.market_source_ts)
+                            BETWEEN datetime(lifecycle.observed_at)
+                                AND datetime(snapshots.ts))
+                    )
+              )
               AND NOT EXISTS (
                   SELECT 1 FROM candidate_tracking_exclusions x
                   WHERE x.mint=snapshots.mint
@@ -486,6 +599,72 @@ def select_candidates(
                     ),
                 }
             )
+    return candidates
+
+
+def select_migration_candidates(connection, now=None, limit=MAX_MINTS_PER_PASS):
+    """Prioritize RugCheck on received migrations, independent of pool rules."""
+    now = now or utc_now()
+    now_text = now.isoformat()
+    rows = connection.execute(
+        """SELECT j.event_id,j.mint,j.event_received_at,
+                  j.holder_attempt_count,
+                  (SELECT s.id FROM snapshots s WHERE s.mint=j.mint
+                   ORDER BY datetime(s.ts) DESC,s.id DESC LIMIT 1) AS snapshot_id,
+                  (SELECT s.ts FROM snapshots s WHERE s.mint=j.mint
+                   ORDER BY datetime(s.ts) DESC,s.id DESC LIMIT 1) AS snapshot_ts,
+                  (SELECT s.liquidity_usd FROM snapshots s WHERE s.mint=j.mint
+                     AND s.found=1 ORDER BY datetime(s.ts) DESC,s.id DESC LIMIT 1)
+                     AS liquidity_usd,
+                  (SELECT s.market_cap_usd FROM snapshots s WHERE s.mint=j.mint
+                     AND s.found=1 ORDER BY datetime(s.ts) DESC,s.id DESC LIMIT 1)
+                     AS mcap,
+                  (SELECT s.buys_h24 FROM snapshots s WHERE s.mint=j.mint
+                     AND s.found=1 ORDER BY datetime(s.ts) DESC,s.id DESC LIMIT 1)
+                     AS buys_h24,
+                  (SELECT s.sells_h24 FROM snapshots s WHERE s.mint=j.mint
+                     AND s.found=1 ORDER BY datetime(s.ts) DESC,s.id DESC LIMIT 1)
+                     AS sells_h24
+           FROM migration_enrichment_jobs j
+           WHERE j.holder_status='pending'
+             AND j.holder_attempt_count<?
+             AND (j.holder_next_attempt_at IS NULL
+                  OR datetime(j.holder_next_attempt_at)<=datetime(?))
+             AND datetime(j.event_received_at)>=datetime(?,'-60 minutes')
+           ORDER BY datetime(j.event_received_at) DESC,j.event_id
+           LIMIT ?""",
+        (MAX_MIGRATION_HOLDER_ATTEMPTS, now_text, now_text,
+         max(1, int(limit))),
+    ).fetchall()
+    candidates = []
+    for row in rows:
+        item = dict(row)
+        if item.get("snapshot_id") is None or item.get("snapshot_ts") is None:
+            continue
+        if item.get("mcap") is not None and item["mcap"] >= 100_000:
+            continue
+        try:
+            event_at = datetime.fromisoformat(
+                item["event_received_at"].replace("Z", "+00:00")
+            )
+            if event_at.tzinfo is None:
+                event_at = event_at.replace(tzinfo=timezone.utc)
+        except (AttributeError, ValueError):
+            continue
+        if (now - event_at).total_seconds() >= MIGRATION_ENRICHMENT_MAX_AGE.total_seconds():
+            continue
+        buys = item.get("buys_h24")
+        sells = item.get("sells_h24")
+        txns = buys + sells if buys is not None and sells is not None else 0
+        item.update({
+            "ts": item["snapshot_ts"],
+            "known_pool_addresses": known_pool_addresses_for_mint(
+                connection, item["mint"]
+            ),
+            "migration_enrichment_event_id": item["event_id"],
+            "buy_ratio_h24": buys / txns if txns > 0 else None,
+        })
+        candidates.append(item)
     return candidates
 
 
@@ -851,6 +1030,16 @@ def pool_holders_data(report):
     normalized_holders = []
     for holder in holders:
         if not isinstance(holder, dict):
+            # Keep an explicit placeholder so downstream mandatory
+            # concentration checks know the provider's holder list was
+            # incomplete instead of silently treating it as full coverage.
+            normalized_holders.append({
+                "pct": None,
+                "owner": None,
+                "insider": None,
+                "pool": False,
+                "coverage_status": "invalid_holder_record",
+            })
             continue
         address = holder.get("address")
         owner = holder.get("owner")
@@ -869,17 +1058,31 @@ def pool_holders_data(report):
         for holder in normalized_holders
         if holder["pool"] and holder["pct"] is not None
     ]
-    nonpool_pct_values = [
-        holder["pct"]
-        for holder in normalized_holders
-        if not holder["pool"] and holder["pct"] is not None
-    ]
+    nonpool_owner_percentages = {}
+    concentration_coverage_complete = holders_valid
+    for holder in normalized_holders:
+        if holder["pool"]:
+            continue
+        owner = holder.get("owner")
+        pct = holder.get("pct")
+        if (
+            not isinstance(owner, str) or not owner.strip()
+            or pct is None or pct < 0 or pct > 100
+        ):
+            concentration_coverage_complete = False
+            continue
+        owner = owner.strip()
+        nonpool_owner_percentages[owner] = (
+            nonpool_owner_percentages.get(owner, 0.0) + pct
+        )
+    nonpool_pct_values = sorted(
+        nonpool_owner_percentages.values(), reverse=True
+    )
     insider_count = sum(holder["insider"] is True for holder in normalized_holders)
 
     def sum_first(values, count):
         return sum(values[:count]) if values else None
 
-    top10 = normalized_holders[:10]
     return {
         "insider_holders_in_top20": (
             insider_count
@@ -890,11 +1093,23 @@ def pool_holders_data(report):
             else None
         ),
         "pool_held_pct": sum(pool_pct_values) if pool_pct_values else None,
-        "top1_nonpool_pct": sum_first(nonpool_pct_values, 1),
-        "top5_nonpool_pct": sum_first(nonpool_pct_values, 5),
-        "top10_nonpool_pct": sum_first(nonpool_pct_values, 10),
+        "top1_nonpool_pct": (
+            sum_first(nonpool_pct_values, 1)
+            if concentration_coverage_complete and len(nonpool_pct_values) >= 1
+            else None
+        ),
+        "top5_nonpool_pct": (
+            sum_first(nonpool_pct_values, 5)
+            if concentration_coverage_complete and len(nonpool_pct_values) >= 5
+            else None
+        ),
+        "top10_nonpool_pct": (
+            sum_first(nonpool_pct_values, 10)
+            if concentration_coverage_complete and len(nonpool_pct_values) >= 10
+            else None
+        ),
         "top_holders_json": json.dumps(
-            top10, ensure_ascii=False, separators=(",", ":")
+            normalized_holders, ensure_ascii=False, separators=(",", ":")
         ),
     }
 
@@ -996,13 +1211,131 @@ def pace_request(last_request_at):
     return time.monotonic()
 
 
+def _find_gaierror(error):
+    """Find the OS resolver error wrapped inside an HTTPX exception."""
+    pending = [error]
+    seen = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, socket.gaierror):
+            return current
+        for nested in (getattr(current, "__cause__", None),
+                       getattr(current, "__context__", None)):
+            if isinstance(nested, BaseException):
+                pending.append(nested)
+        for argument in getattr(current, "args", ()):
+            if isinstance(argument, BaseException):
+                pending.append(argument)
+    return None
+
+
+def _dns_error_is_temporary(error):
+    temporary_codes = {getattr(socket, "EAI_AGAIN", object())}
+    # Windows WSA_TRY_AGAIN; EAI_AGAIN may be platform-specific.
+    temporary_codes.add(11002)
+    return error.errno in temporary_codes
+
+
+def _dns_backoff_remaining(now=None):
+    with _DNS_BACKOFF_LOCK:
+        remaining = _DNS_BACKOFF_UNTIL - (time.monotonic() if now is None else now)
+        return max(0.0, remaining)
+
+
+def _record_dns_failure():
+    global _DNS_BACKOFF_FAILURES, _DNS_BACKOFF_UNTIL
+    with _DNS_BACKOFF_LOCK:
+        _DNS_BACKOFF_FAILURES += 1
+        delay = min(
+            RUGCHECK_DNS_BACKOFF_BASE_SECONDS * (2 ** (_DNS_BACKOFF_FAILURES - 1)),
+            RUGCHECK_DNS_BACKOFF_MAX_SECONDS,
+        )
+        _DNS_BACKOFF_UNTIL = time.monotonic() + delay
+        return delay
+
+
+def _reset_dns_backoff():
+    global _DNS_BACKOFF_FAILURES, _DNS_BACKOFF_UNTIL
+    with _DNS_BACKOFF_LOCK:
+        _DNS_BACKOFF_FAILURES = 0
+        _DNS_BACKOFF_UNTIL = 0.0
+
+
+def _dns_failure_result(last_request_at, *, attempt, hostname, error=None):
+    retry_after = _record_dns_failure()
+    dns_errno = error.errno if error is not None else None
+    details = {
+        "hostname": hostname,
+        "attempt": attempt,
+        "retry_after_seconds": retry_after,
+    }
+    if isinstance(dns_errno, int):
+        details["dns_errno"] = dns_errno
+    category = "dns_resolution_failed"
+    error_info = _error_observation(category, exception=error)
+    error_info["details"].update(details)
+    LOGGER.error(
+        "rugcheck_dns_final hostname=%s attempt=%s max_attempts=%s "
+        "dns_errno=%s retry_after_seconds=%.3f outcome=unknown_observation",
+        hostname, attempt, RUGCHECK_DNS_MAX_ATTEMPTS,
+        dns_errno if dns_errno is not None else "unknown", retry_after,
+    )
+    return (
+        0, None, False, 0, last_request_at, None, "not_received", error_info,
+    )
+
+
 def fetch_report(client, mint, last_request_at):
+    hostname = urlsplit(RUGCHECK_URL).hostname or "unknown"
+    cooldown_remaining = _dns_backoff_remaining()
+    if cooldown_remaining:
+        error_info = _error_observation("dns_unavailable")
+        error_info["details"].update({
+            "hostname": hostname,
+            "attempt": 0,
+            "retry_after_seconds": cooldown_remaining,
+        })
+        LOGGER.warning(
+            "rugcheck_dns_final hostname=%s attempt=0 max_attempts=%s "
+            "retry_after_seconds=%.3f outcome=deferred_unknown",
+            hostname, RUGCHECK_DNS_MAX_ATTEMPTS, cooldown_remaining,
+        )
+        return (
+            0, None, False, 0, last_request_at, None,
+            "not_received", error_info,
+        )
     rate_limits = 0
-    for attempt in range(2):
+    for attempt in range(RUGCHECK_DNS_MAX_ATTEMPTS):
         last_request_at = pace_request(last_request_at)
         try:
             response = client.get(RUGCHECK_URL.format(mint), headers=HEADERS)
+            _reset_dns_backoff()
         except Exception as error:
+            resolver_error = _find_gaierror(error)
+            if resolver_error is not None:
+                temporary = _dns_error_is_temporary(resolver_error)
+                if temporary and attempt + 1 < RUGCHECK_DNS_MAX_ATTEMPTS:
+                    delay = min(
+                        RUGCHECK_DNS_RETRY_BASE_SECONDS * (2 ** attempt),
+                        RUGCHECK_DNS_RETRY_MAX_SECONDS,
+                    )
+                    LOGGER.warning(
+                        "rugcheck_dns_retry hostname=%s attempt=%s/%s "
+                        "dns_errno=%s retry_delay_seconds=%.3f outcome=retrying",
+                        hostname, attempt + 1, RUGCHECK_DNS_MAX_ATTEMPTS,
+                        resolver_error.errno, delay,
+                    )
+                    time.sleep(delay)
+                    continue
+                return _dns_failure_result(
+                    last_request_at,
+                    attempt=attempt + 1,
+                    hostname=hostname,
+                    error=resolver_error,
+                )
             append_error()
             if isinstance(error, httpx.TimeoutException):
                 category = "timeout"
@@ -1022,9 +1355,6 @@ def fetch_report(client, mint, last_request_at):
         content_type = _response_content_type(response)
         if status == 429:
             rate_limits += 1
-            if attempt == 0:
-                time.sleep(120)
-                continue
             error_info = _error_observation(
                 "rate_limited", status=status, content_type=content_type
             )
@@ -1255,6 +1585,78 @@ def make_check_row(
     return snapshot
 
 
+def persist_rugcheck_observation(connection, check_row):
+    """Atomically persist the RugCheck check and security observation rows."""
+    def persist():
+        migration_event_id = check_row.get("migration_enrichment_event_id")
+        holder_data_available = bool(
+            check_row.get("migration_holder_success")
+        )
+        report_valid = (
+            check_row.get("report_semantic_status") in {"valid", "partial"}
+            and check_row.get("report_freshness_status") not in {"invalid", "future"}
+        )
+        if migration_event_id and holder_data_available:
+            # Earlier unavailable reports may have occupied this snapshot's
+            # unique key. Replace that row only when verified holder data lands.
+            connection.execute(
+                """DELETE FROM security_observations
+                WHERE snapshot_id=? AND mint=?""",
+                (check_row["snapshot_id"], check_row["mint"]),
+            )
+        connection.execute(INSERT_TOKEN_CHECK, check_row)
+        connection.execute(INSERT_SECURITY_OBSERVATION, check_row)
+        if migration_event_id:
+            checked_at = check_row["observed_at"]
+            connection.execute(
+                """UPDATE migration_enrichment_jobs
+                SET holder_first_request_at=COALESCE(
+                        holder_first_request_at,?
+                    ),
+                    holder_status=?,
+                    holder_data_received_at=CASE WHEN ?=1
+                        THEN COALESCE(holder_data_received_at,?)
+                        ELSE holder_data_received_at END,
+                    holder_next_attempt_at=?,holder_last_error=?,updated_at=?
+                WHERE event_id=?""",
+                (
+                    check_row["migration_holder_request_started_at"],
+                    "complete" if holder_data_available else
+                    "failed" if check_row.get(
+                        "migration_holder_attempts_exhausted"
+                    ) else "pending",
+                    int(holder_data_available), checked_at,
+                    None if (
+                        holder_data_available
+                        or check_row.get("migration_holder_attempts_exhausted")
+                    ) else
+                    check_row["migration_holder_next_attempt_at"],
+                    None if holder_data_available else (
+                        "RugCheck holder request budget exhausted; security data "
+                        "remains unknown."
+                        if check_row.get("migration_holder_attempts_exhausted")
+                        else check_row.get("error_details")
+                        or f"rugcheck_report_{check_row.get('report_parse_status', 'unavailable')}_or_no_holder_count"
+                    ),
+                    checked_at, migration_event_id,
+                ),
+            )
+            if report_valid:
+                enqueue_latest_callout_recheck(
+                    connection,
+                    check_row["mint"],
+                    checked_at,
+                    reason="rugcheck_holder_evidence",
+                )
+
+    return run_write_transaction(
+        connection,
+        "persist_rugcheck_observation",
+        persist,
+        component="rugcheck",
+    )
+
+
 def pending_count(connection, conditions, minimum_interval_minutes=10):
     return len(
         select_candidates(
@@ -1280,14 +1682,48 @@ def run_forever():
                         conditions = load_rule()["conditions"]
                     if connection is None:
                         connection = open_database()
-                    candidates = select_candidates(
-                        connection,
-                        conditions,
-                        minimum_interval_minutes,
-                    )[
-                        :MAX_MINTS_PER_PASS
-                    ]
+                    migration_candidates = select_migration_candidates(
+                        connection, utc_now(), MAX_MINTS_PER_PASS
+                    )
+                    migration_mints = {
+                        candidate["mint"] for candidate in migration_candidates
+                    }
+                    now_text = utc_now().isoformat()
+                    exhausted_migration_mints = {
+                        row[0] for row in connection.execute(
+                            """SELECT DISTINCT mint
+                            FROM migration_enrichment_jobs
+                            WHERE holder_status='failed'
+                              AND holder_attempt_count>=?
+                              AND datetime(event_received_at)>=datetime(?,'-60 minutes')""",
+                            (MAX_MIGRATION_HOLDER_ATTEMPTS, now_text),
+                        )
+                    }
+                    ordinary_candidates = select_candidates(
+                        connection, conditions, minimum_interval_minutes
+                    )
+                    candidates = migration_candidates + [
+                        candidate for candidate in ordinary_candidates
+                        if candidate["mint"] not in migration_mints
+                        and candidate["mint"] not in exhausted_migration_mints
+                    ][:max(0, MAX_MINTS_PER_PASS-len(migration_candidates))]
                     for candidate in candidates:
+                        request_started_at = utc_now().isoformat()
+                        migration_event_id = candidate.get(
+                            "migration_enrichment_event_id"
+                        )
+                        if migration_event_id:
+                            record_stage_request(
+                                connection, candidate["mint"], "holder",
+                                request_started_at,
+                                event_id=migration_event_id,
+                            )
+                            if int(candidate.get("holder_attempt_count") or 0) == 0:
+                                LOGGER.info(
+                                    "Migration holder request started provider=rugcheck "
+                                    "mint=%s event_id=%s",
+                                    candidate["mint"], migration_event_id,
+                                )
                         (
                             status,
                             values,
@@ -1311,16 +1747,49 @@ def run_forever():
                             report_parse_status,
                             error_info,
                         )
-                        def persist_check():
-                            connection.execute(INSERT_TOKEN_CHECK, check_row)
-                            connection.execute(
-                                INSERT_SECURITY_OBSERVATION, check_row
+                        if migration_event_id:
+                            check_row["migration_enrichment_event_id"] = (
+                                migration_event_id
                             )
-
-                        run_write_transaction(
-                            connection, "persist_rugcheck_observation",
-                            persist_check, component="rugcheck",
-                        )
+                            check_row["migration_holder_request_started_at"] = (
+                                request_started_at
+                            )
+                            check_row["migration_holder_success"] = int(
+                                check_row.get("total_holders") is not None
+                                and check_row.get("report_semantic_status")
+                                in {"valid", "partial"}
+                                and check_row.get("report_freshness_status")
+                                not in {"invalid", "future"}
+                            )
+                            attempt = int(
+                                candidate.get("holder_attempt_count") or 0
+                            ) + 1
+                            holder_attempts_exhausted = (
+                                not check_row["migration_holder_success"]
+                                and attempt >= MAX_MIGRATION_HOLDER_ATTEMPTS
+                            )
+                            check_row["migration_holder_attempts_exhausted"] = int(
+                                holder_attempts_exhausted
+                            )
+                            check_row["migration_holder_next_attempt_at"] = (
+                                None if (
+                                    check_row["migration_holder_success"]
+                                    or holder_attempts_exhausted
+                                )
+                                else stage_retry_at(
+                                    attempt,
+                                    base_seconds=(120 if status == 429 else 15),
+                                    maximum_seconds=(300 if status == 429 else 60),
+                                )
+                            )
+                            if holder_attempts_exhausted:
+                                LOGGER.warning(
+                                    "Migration holder request budget exhausted "
+                                    "provider=rugcheck mint=%s event_id=%s attempts=%s; "
+                                    "security data remains unknown.",
+                                    candidate["mint"], migration_event_id, attempt,
+                                )
+                        persist_rugcheck_observation(connection, check_row)
                         checked += 1
 
                     pending = pending_count(

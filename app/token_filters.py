@@ -127,6 +127,7 @@ _ALMOST_BONDED["protocols"] = {
     ],
 }
 _ALMOST_BONDED["bounds"]["marketCap"]["min"] = 20_000
+_ALMOST_BONDED["bounds"]["marketCap"]["max"] = 100_000
 _ALMOST_BONDED["bounds"]["holders"]["min"] = 100
 _ALMOST_BONDED["bounds"]["fees"]["min"] = 4
 _ALMOST_BONDED["bounds"]["transactions"]["min"] = 100
@@ -134,7 +135,8 @@ _ALMOST_BONDED["bounds"]["transactions"]["min"] = 100
 _POST_BOND = _common_settings(social_required=False, tab="migrated")
 _POST_BOND["atLeastOneSocial"] = True
 _POST_BOND["bounds"]["marketCap"]["min"] = 20_000
-_POST_BOND["bounds"]["fees"]["min"] = 5
+_POST_BOND["bounds"]["marketCap"]["max"] = 100_000
+_POST_BOND["bounds"]["fees"]["min"] = 3
 _POST_BOND["required_disabled_authorities"] = (
     "mint_authority",
     "freeze_authority",
@@ -148,7 +150,7 @@ _PROFILES = {
 _RANGE_FIELDS = {
     "marketCap": (
         "market_cap_usd",
-        "DexScreener.marketCap (USD) -> market_cap_usd",
+        "exact-mint market snapshot market_cap_usd (USD)",
         "number",
     ),
     "holders": (
@@ -158,7 +160,7 @@ _RANGE_FIELDS = {
     ),
     "transactions": (
         "transactions_h24",
-        "DexScreener.txns.h24.buys + sells -> txns_h24 (rolling 24 hours)",
+        "exact-mint market snapshot h24 buys + sells (rolling 24 hours)",
         "integer",
     ),
     "fees": (
@@ -341,7 +343,7 @@ def _evaluate_social(
     required: bool,
     observation: dict[str, Any],
 ) -> CriterionResult:
-    source = "DexScreener pair.info.socials/websites -> has_social"
+    source = "Solana Tracker exact-mint token.strictSocials"
     if not required:
         return CriterionResult(
             False, observation.get("has_social"), source,

@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+import sqlite3
 from pathlib import Path
 
 from app import collector, db
@@ -36,8 +37,10 @@ class _Client:
 class _DiscoveryWorker:
     def __init__(self, result):
         self.result = result
+        self.calls = 0
 
     def discover_if_due(self):
+        self.calls += 1
         return self.result
 
 
@@ -61,7 +64,7 @@ class DexScreenerProfileTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIsNone(error)
 
-    def test_run_cycle_records_solana_tracker_discovery_metrics(self):
+    def test_run_cycle_leaves_discovery_to_background_worker(self):
         worker = _DiscoveryWorker(
             {
                 "status": "partial",
@@ -76,18 +79,44 @@ class DexScreenerProfileTests(unittest.TestCase):
         result = collector.run_cycle(
             self.connection,
             object(),
+            snapshot_metrics={
+                "scheduled_migrations": 4,
+                "scheduled_callout_watches": 3,
+                "callout_watch_skipped_due_to_cap": 2,
+                "scheduled_priority_candidates": 2,
+                "scheduled_regular_candidates": 1,
+                "skipped_migrations_capacity": 6,
+                "skipped_priority_capacity": 5,
+                "skipped_regular_capacity": 4,
+                "dormant_below_market_cap": 8,
+                "snapshots_pruned": 9,
+            },
             solana_tracker_worker=worker,
         )
 
-        self.assertEqual(result[:5], (1, 1, 0, 1, "partial"))
+        self.assertEqual(result, (0, 0, 0, 0, "disabled", None, 0))
+        self.assertEqual(worker.calls, 0)
         heartbeat = self.connection.execute(
             """SELECT dex_profile_returned,dex_profile_new,dex_profile_overlap,
                       dex_profile_status,dex_profile_requests
             FROM heartbeats"""
         ).fetchone()
-        self.assertEqual(heartbeat, (1, 1, 0, "partial", 1))
+        self.assertEqual(heartbeat, (0, 0, 0, "disabled", 0))
+        self.assertEqual(
+            self.connection.execute(
+                """SELECT scheduled_migrations,scheduled_callout_watches,
+                          skipped_callout_watches_capacity,
+                          scheduled_priority_candidates,
+                          scheduled_regular_candidates,
+                          skipped_migrations_capacity,
+                          skipped_priority_capacity,skipped_regular_capacity,
+                          dormant_below_market_cap,snapshots_pruned
+                FROM heartbeats"""
+            ).fetchone(),
+            (4, 3, 2, 2, 1, 6, 5, 4, 8, 9),
+        )
 
-    def test_run_cycle_records_solana_tracker_rate_limit_in_heartbeat(self):
+    def test_run_cycle_does_not_count_background_worker_errors_as_requests(self):
         worker = _DiscoveryWorker(
             {
                 "status": "failed",
@@ -105,12 +134,34 @@ class DexScreenerProfileTests(unittest.TestCase):
             solana_tracker_worker=worker,
         )
 
-        self.assertEqual(result[1:], (0, 0, 1, "failed", worker.result["error"], 1))
+        self.assertEqual(result, (0, 0, 0, 0, "disabled", None, 0))
+        self.assertEqual(worker.calls, 0)
         self.assertEqual(
             self.connection.execute(
                 "SELECT dex_profile_429_count,http_429_count FROM heartbeats"
             ).fetchone(),
-            (1, 1),
+            (0, 0),
+        )
+
+    def test_run_cycle_does_not_run_synchronous_discovery_worker(self):
+        class LockedDiscovery:
+            called = False
+
+            def discover_if_due(self):
+                self.called = True
+                raise sqlite3.OperationalError("database is locked")
+
+        worker = LockedDiscovery()
+        result = collector.run_cycle(
+            self.connection, object(), solana_tracker_worker=worker
+        )
+        self.assertEqual(result, (0, 0, 0, 0, "disabled", None, 0))
+        self.assertFalse(worker.called)
+        self.assertEqual(
+            self.connection.execute(
+                "SELECT dex_profile_status FROM heartbeats"
+            ).fetchone()[0],
+            "disabled",
         )
 
     def test_run_cycle_without_tracker_worker_does_not_call_dex_profile_feed(self):

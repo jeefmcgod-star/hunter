@@ -1,14 +1,18 @@
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
+
+import httpx
 
 from app import collector
 from app.callouts import _assessment, _snapshot_features
 from app.db import connect
 
-from app.sources import dexscreener_lookup
+from app.sources import _dexscreener_get, dexscreener_lookup
 from app.token_analysis import load_token_analysis
 
 
@@ -35,7 +39,10 @@ def _pair(address, base, quote, *, chain="solana", liquidity=100, **extras):
 class DexScreenerPairMatchingTests(unittest.TestCase):
     def setUp(self):
         self.tempdir = tempfile.TemporaryDirectory()
-        self.connection = connect(Path(self.tempdir.name) / "pairs.db")
+        database_path = Path(self.tempdir.name) / "pairs.db"
+        initialized = connect(database_path)
+        initialized.close()
+        self.connection = sqlite3.connect(database_path)
         self.connection.row_factory = collector.sqlite3.Row
 
     def tearDown(self):
@@ -74,6 +81,46 @@ class DexScreenerPairMatchingTests(unittest.TestCase):
         pairs, status, error = dexscreener_lookup(Client(), ["Mint"])
         self.assertEqual((pairs, status, error), (expected, 200, None))
 
+    def test_dexscreener_request_clock_accepts_an_empty_mutable_list(self):
+        response = SimpleNamespace(status_code=200)
+
+        class Client:
+            @staticmethod
+            def get(_url, **_kwargs):
+                return response
+
+        last_call = []
+        with patch("app.sources.time.monotonic", return_value=123.0):
+            result = _dexscreener_get(
+                Client(), "https://example.invalid", last_call=last_call
+            )
+        self.assertIs(result, response)
+        self.assertEqual(last_call, [123.0])
+
+    def test_dexscreener_retry_updates_empty_clock_list_after_transport_error(self):
+        response = SimpleNamespace(status_code=200)
+
+        class Client:
+            calls = 0
+
+            def get(self, _url, **_kwargs):
+                self.calls += 1
+                if self.calls == 1:
+                    request = httpx.Request("GET", "https://example.invalid")
+                    raise httpx.ConnectError("offline", request=request)
+                return response
+
+        last_call = []
+        with (
+            patch("app.sources.time.monotonic", side_effect=[1.0, 1.2, 2.0]),
+            patch("app.sources.time.sleep"),
+        ):
+            result = _dexscreener_get(
+                Client(), "https://example.invalid", last_call=last_call
+            )
+        self.assertIs(result, response)
+        self.assertEqual(last_call, [2.0])
+
     def test_snapshot_selects_highest_liquidity_valid_matching_pair(self):
         candidate = "TargetMint"
         wrong = _pair("unrelated-high", "Other", "Other2", liquidity=999999)
@@ -96,20 +143,21 @@ class DexScreenerPairMatchingTests(unittest.TestCase):
             (snapshot_id,mint,launchpad,status,observed_at,source,migration_signature,
              destination_pool,evidence_json)
             VALUES (1,?,'pump.fun','MIGRATED_CONFIRMED',?,'pumpportal','verified-signature',
-                    'migration-destination',?)""",
+                    'pump-amm',?)""",
             (
                 mint,
                 observed_at,
                 '{"pumpportal_migration_event":true,"event":{"txType":"migrate",'
                 '"mint":"MigratedMint","signature":"verified-signature",'
-                '"pool":"migration-destination"}}',
+                '"pool":"pump-amm"}}',
             ),
         )
         high_liquidity = _pair(
             "other-high-liquidity", mint, "QuoteMint", liquidity=500_000
         )
         migrated_pool = _pair(
-            "migration-destination", mint, "QuoteMint", liquidity=100
+            "migration-destination", mint, "QuoteMint", liquidity=100,
+            dexId="pumpswap",
         )
         snapshot_id, pair_address, _ = collector.write_snapshot(
             self.connection,
@@ -127,9 +175,9 @@ class DexScreenerPairMatchingTests(unittest.TestCase):
         )
         self.assertEqual(
             coverage["pair_selection"]["basis"],
-            "verified_migration_destination",
+            "verified_migration_destination_protocol",
         )
-        self.assertTrue(
+        self.assertIsNone(
             coverage["pair_selection"][
                 "selected_pair_matches_migration_destination"
             ]
@@ -236,6 +284,33 @@ class DexScreenerPairMatchingTests(unittest.TestCase):
         self.assertEqual((row[0], row[1], row[2]), (2.5, 25000, 30000))
         self.assertEqual(json.loads(row[3]), original)
         self.assertEqual(json.loads(row[4])["target_token_side"], "base")
+
+    def test_numeric_string_price_is_normalized_in_snapshot_and_coverage(self):
+        pair = _pair(
+            "numeric-string-price",
+            "TargetMint",
+            "QuoteMint",
+            priceUsd="0.00002381",
+        )
+        snapshot_id, _, _ = collector.write_snapshot(
+            self.connection, "TargetMint", "ignored", [pair]
+        )
+        row = self.connection.execute(
+            """SELECT price_usd,market_data_status,market_coverage_json
+            FROM snapshots WHERE id=?""",
+            (snapshot_id,),
+        ).fetchone()
+
+        coverage = json.loads(row[2])
+        self.assertEqual(row[0], 0.00002381)
+        self.assertEqual(row[1], "complete")
+        self.assertIn("price_usd", coverage["present_fields"])
+        self.assertNotIn("price_usd", coverage["missing_fields"])
+        self.assertEqual(json.loads(
+            self.connection.execute(
+                "SELECT raw_json FROM snapshots WHERE id=?", (snapshot_id,)
+            ).fetchone()[0]
+        )["priceUsd"], "0.00002381")
 
     def test_missing_or_malformed_fields_are_skipped_without_cross_mint_match(self):
         malformed = [None, {"chainId": "solana", "baseToken": "bad"},

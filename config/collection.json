@@ -1,4 +1,5 @@
 {
+  "market_data_provider": "solana_tracker",
   "market_features": {
     "abnormal_price_jump_5m_threshold_pct": 50.0,
     "flat_window_minutes": 15.0,
@@ -10,6 +11,49 @@
       "h6": 30.0,
       "h24": 120.0
     }
+  },
+  "callout_timing": {
+    "enabled": true,
+    "max_market_data_age_seconds": 180,
+    "downtrend_m5_pct": -12.0,
+    "downtrend_h1_pct": -15.0,
+    "downtrend_h6_pct": -25.0,
+    "sharp_decline_m5_pct": -8.0,
+    "sharp_decline_h1_pct": -25.0,
+    "sharp_decline_h6_pct": -40.0,
+    "weak_rebound_m5_max_pct": 5.0,
+    "recovery_m5_min_pct": 0.0,
+    "recovery_h1_min_pct": 0.0,
+    "recovery_liquidity_change_h1_min_pct": -10.0,
+    "near_eligibility_market_cap_ratio": 0.75,
+    "volatile_m5_price_change_pct": 10.0,
+    "accelerated_observation_interval_seconds": 15,
+    "pre_pool_observation_interval_seconds": 15,
+    "pre_pool_observation_window_seconds": 3600,
+    "timing_hold_max_minutes": 30,
+    "timing_hold_observation_interval_seconds": 15,
+    "maximum_per_pass": 1500,
+    "below_market_cap_dormancy": {
+      "enabled": true,
+      "market_cap_usd": 20000,
+      "freshness_seconds": 180
+    },
+    "snapshot_retention": {
+      "enabled": true,
+      "retain_days": 30,
+      "batch_size": 100
+    }
+  },
+  "pumpportal_curve_tracking": {
+    "enabled": false,
+    "maximum_token_age_minutes": 60,
+    "near_bonded_min_progress_pct": 85.0,
+    "default_initial_virtual_sol_reserves": 30.0,
+    "estimated_graduation_virtual_sol_reserves": 115.0,
+    "flush_interval_seconds": 1.0
+  },
+  "kol_wallet_tracker": {
+    "enabled": false
   },
   "security": {
     "minimum_observation_interval_minutes": 10

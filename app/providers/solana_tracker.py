@@ -1,7 +1,7 @@
 import os
 import hashlib
+import logging
 import math
-import random
 import sqlite3
 import threading
 import time
@@ -12,30 +12,50 @@ from pathlib import Path
 import httpx
 from dotenv import load_dotenv
 
-from app.db import _schema_initialization_lock, run_write_transaction
+from app.db import (
+    DB_PATH,
+    _schema_initialization_lock,
+    is_same_database_file,
+    run_write_transaction,
+)
 
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_BASE_URL = "https://data.solanatracker.io"
 DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_CONFIGURED_RESPONSE_BYTES = 64 * 1024 * 1024
-DEFAULT_MONTHLY_REQUEST_BUDGET = 7_500
+DEFAULT_MONTHLY_REQUEST_BUDGET = None
 DEFAULT_MONTHLY_REQUEST_BUDGET_PER_KEY = 2_500
 DEFAULT_REQUEST_INTERVAL_SECONDS = 1.0
+DEFAULT_429_COOLDOWN_SECONDS = 1.0
 MAX_RETRY_AFTER_SECONDS = 24 * 60 * 60
-MAX_RETRIES = 3
-INITIAL_BACKOFF_SECONDS = 1.0
-MAX_BACKOFF_SECONDS = 30.0
+# Every Solana Tracker logical request makes exactly one HTTP attempt.
+FORBIDDEN_KEY_QUARANTINE_SECONDS = 24 * 60 * 60
 _USAGE_SCHEMA_READY = set()
+LOGGER = logging.getLogger(__name__)
 
 
 class SolanaTrackerError(RuntimeError):
     def __init__(
-        self, message, *, http_status=None, retry_after_seconds=None
+        self, message, *, http_status=None, retry_after_seconds=None,
+        quota_exhausted=False, provider_blocked=False, provider_message=None,
     ):
         super().__init__(message)
         self.http_status = http_status
         self.retry_after_seconds = retry_after_seconds
+        self.quota_exhausted = bool(quota_exhausted)
+        self.provider_blocked = bool(provider_blocked)
+        self.provider_message = provider_message
+
+
+def _seconds_until_monthly_budget_reset(now=None):
+    """Return the delay until this client's UTC calendar-month reset."""
+    now = now or datetime.now(timezone.utc)
+    if now.month == 12:
+        reset_at = datetime(now.year + 1, 1, 1, tzinfo=timezone.utc)
+    else:
+        reset_at = datetime(now.year, now.month + 1, 1, tzinfo=timezone.utc)
+    return max(1.0, (reset_at - now).total_seconds())
 
 
 def _parse_retry_after(value, *, now=None):
@@ -67,22 +87,13 @@ def _endpoint_name(path):
     return "other"
 
 
-def _retry_backoff_seconds(retry_number):
-    ceiling = min(
-        MAX_BACKOFF_SECONDS,
-        INITIAL_BACKOFF_SECONDS * (2 ** max(0, retry_number)),
-    )
-    return random.uniform(ceiling / 2, ceiling)
-
-
 def configured_solana_tracker_api_keys():
     load_dotenv(ROOT / ".env", override=False)
     keys = []
-    for name in (
-        "SOLANA_TRACKER_API_KEY",
-        "SOLANA_TRACKER_API_KEY_2",
-        "SOLANA_TRACKER_API_KEY_3",
-    ):
+    # Slots are explicitly enabled here so credentials in Heroku Config Vars
+    # are only used after the operator opts them into the runtime.
+    for slot in (9, 10, 11, 12):
+        name = f"SOLANA_TRACKER_API_KEY_{slot}"
         value = os.getenv(name, "").strip()
         if value and value not in keys:
             keys.append(value)
@@ -102,7 +113,7 @@ class SolanaTrackerClient:
         monthly_request_budget=DEFAULT_MONTHLY_REQUEST_BUDGET,
         monthly_request_budget_per_key=DEFAULT_MONTHLY_REQUEST_BUDGET_PER_KEY,
         request_interval_seconds=None,
-        max_retries=MAX_RETRIES,
+        requests_per_minute=None,
         usage_db_path=None,
     ):
         self.api_keys = tuple(
@@ -119,7 +130,7 @@ class SolanaTrackerClient:
         if not self.api_keys:
             raise SolanaTrackerError(
                 "No Solana Tracker API key is configured; set "
-                "SOLANA_TRACKER_API_KEY and optional numbered keys."
+                "SOLANA_TRACKER_API_KEY_9 or SOLANA_TRACKER_API_KEY_10."
             )
         if (
             not isinstance(max_response_bytes, int)
@@ -151,6 +162,11 @@ class SolanaTrackerClient:
         self.usage_db_path = Path(
             usage_db_path or ROOT / "data" / "solana_tracker_usage.db"
         )
+        if is_same_database_file(self.usage_db_path, DB_PATH):
+            raise ValueError(
+                "The Solana Tracker usage database must use a separate file "
+                "from the Hunter database."
+            )
         if request_interval_seconds is None:
             configured_rate = os.getenv(
                 "SOLANA_TRACKER_REQUESTS_PER_SECOND", ""
@@ -183,14 +199,34 @@ class SolanaTrackerClient:
             raise ValueError(
                 "request_interval_seconds must be a finite, non-negative number."
             )
-        if (
-            isinstance(max_retries, bool)
-            or not isinstance(max_retries, int)
-            or not 0 <= max_retries <= 10
-        ):
-            raise ValueError("max_retries must be an integer from 0 to 10.")
         self.request_interval_seconds = float(request_interval_seconds)
-        self.max_retries = max_retries
+        if requests_per_minute is None:
+            configured_minute_limit = os.getenv(
+                "SOLANA_TRACKER_REQUESTS_PER_MINUTE", ""
+            ).strip()
+            if configured_minute_limit:
+                try:
+                    requests_per_minute = int(configured_minute_limit)
+                except ValueError as error:
+                    raise ValueError(
+                        "SOLANA_TRACKER_REQUESTS_PER_MINUTE must be a "
+                        "positive integer."
+                    ) from error
+            else:
+                requests_per_minute = max(
+                    1,
+                    math.floor(60.0 / self.request_interval_seconds)
+                    if self.request_interval_seconds > 0 else 60,
+                )
+        if (
+            isinstance(requests_per_minute, bool)
+            or not isinstance(requests_per_minute, int)
+            or requests_per_minute < 1
+        ):
+            raise ValueError(
+                "requests_per_minute must be a positive integer."
+            )
+        self.requests_per_minute = requests_per_minute
         self._next_key_index = 0
         self._key_lock = threading.Lock()
         self._owns_client = client is None
@@ -203,6 +239,52 @@ class SolanaTrackerClient:
                 self._next_key_index + 1
             ) % len(self.api_keys)
         return key
+
+    def _key_blocked_until(self, api_key):
+        fingerprint = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+        connection = self._open_usage_database()
+        try:
+            row = connection.execute(
+                "SELECT blocked_until FROM provider_key_health "
+                "WHERE key_fingerprint=?",
+                (fingerprint,),
+            ).fetchone()
+            blocked_until = float(row[0]) if row is not None else 0.0
+            return blocked_until if blocked_until > time.time() else None
+        finally:
+            connection.close()
+
+    def _record_forbidden_key(self, api_key, endpoint, response):
+        fingerprint = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+        provider_message = (response.text or "")[:300]
+        provider_message = provider_message.replace(api_key, "[redacted]")
+        blocked_until = time.time() + FORBIDDEN_KEY_QUARANTINE_SECONDS
+        observed_at = datetime.now(timezone.utc).isoformat()
+        connection = self._open_usage_database()
+        try:
+            self._write(
+                connection,
+                "quarantine_forbidden_api_key",
+                lambda: connection.execute(
+                    """INSERT INTO provider_key_health
+                    (key_fingerprint,endpoint,last_http_status,provider_message,
+                     blocked_until,updated_at)
+                    VALUES (?,?,403,?,?,?)
+                    ON CONFLICT(key_fingerprint) DO UPDATE SET
+                        endpoint=excluded.endpoint,
+                        last_http_status=excluded.last_http_status,
+                        provider_message=excluded.provider_message,
+                        blocked_until=excluded.blocked_until,
+                        updated_at=excluded.updated_at""",
+                    (
+                        fingerprint, endpoint, provider_message,
+                        blocked_until, observed_at,
+                    ),
+                ),
+            )
+        finally:
+            connection.close()
+        return blocked_until, provider_message
 
     def _open_usage_database(self):
         self.usage_db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -222,6 +304,15 @@ class SolanaTrackerClient:
                     connection.execute(
                         """INSERT OR IGNORE INTO provider_request_throttle
                         (id,next_request_at,cooldown_until) VALUES (1,0,0)"""
+                    )
+                    connection.execute(
+                        """CREATE TABLE IF NOT EXISTS provider_request_slots (
+                            request_at REAL PRIMARY KEY
+                        )"""
+                    )
+                    connection.execute(
+                        """CREATE INDEX IF NOT EXISTS idx_provider_request_slots_at
+                        ON provider_request_slots(request_at)"""
                     )
                     connection.execute(
                         """CREATE TABLE IF NOT EXISTS provider_endpoint_metrics (
@@ -252,6 +343,16 @@ class SolanaTrackerClient:
                             PRIMARY KEY (month,key_fingerprint)
                         )"""
                     )
+                    connection.execute(
+                        """CREATE TABLE IF NOT EXISTS provider_key_health (
+                            key_fingerprint TEXT PRIMARY KEY,
+                            endpoint TEXT,
+                            last_http_status INTEGER,
+                            provider_message TEXT,
+                            blocked_until REAL NOT NULL,
+                            updated_at TEXT NOT NULL
+                        )"""
+                    )
                     connection.commit()
                     _USAGE_SCHEMA_READY.add(path_key)
         return connection
@@ -277,6 +378,32 @@ class SolanaTrackerClient:
                         FROM provider_request_throttle WHERE id=1"""
                     ).fetchone()
                     slot = max(now, row[0], row[1])
+                    while True:
+                        window_start = slot - 60.0
+                        connection.execute(
+                            "DELETE FROM provider_request_slots "
+                            "WHERE request_at<=?",
+                            (window_start,),
+                        )
+                        requests_in_window = connection.execute(
+                            """SELECT COUNT(*) FROM provider_request_slots
+                            WHERE request_at>? AND request_at<=?""",
+                            (window_start, slot),
+                        ).fetchone()[0]
+                        if requests_in_window < self.requests_per_minute:
+                            break
+                        oldest = connection.execute(
+                            """SELECT MIN(request_at)
+                            FROM provider_request_slots
+                            WHERE request_at>? AND request_at<=?""",
+                            (window_start, slot),
+                        ).fetchone()[0]
+                        slot = max(slot, oldest + 60.0)
+                    connection.execute(
+                        "INSERT OR IGNORE INTO provider_request_slots "
+                        "(request_at) VALUES (?)",
+                        (slot,),
+                    )
                     connection.execute(
                         """UPDATE provider_request_throttle
                         SET next_request_at=? WHERE id=1""",
@@ -392,7 +519,10 @@ class SolanaTrackerClient:
         key_fingerprint = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
         connection = self._open_usage_database()
         try:
+            budget_error = None
+
             def reserve():
+                nonlocal budget_error
                 connection.execute(
                 "INSERT OR IGNORE INTO monthly_usage(month,request_count) "
                 "VALUES (?,0)",
@@ -406,9 +536,10 @@ class SolanaTrackerClient:
                 self.monthly_request_budget is not None
                 and current >= self.monthly_request_budget
                 ):
-                    raise SolanaTrackerError(
+                    budget_error = (
                         "Solana Tracker monthly request budget has been reached."
                     )
+                    return
                 connection.execute(
                 """INSERT OR IGNORE INTO monthly_key_usage
                 (month,key_fingerprint,request_count) VALUES (?,?,0)""",
@@ -423,10 +554,11 @@ class SolanaTrackerClient:
                 self.monthly_request_budget_per_key is not None
                 and key_current >= self.monthly_request_budget_per_key
                 ):
-                    raise SolanaTrackerError(
+                    budget_error = (
                         "Solana Tracker monthly request budget for an API key "
                         "has been reached."
                     )
+                    return
                 connection.execute(
                 "UPDATE monthly_usage SET request_count=request_count+1 "
                 "WHERE month=?",
@@ -439,6 +571,12 @@ class SolanaTrackerClient:
                 )
 
             self._write(connection, "reserve_monthly_request", reserve)
+            if budget_error is not None:
+                raise SolanaTrackerError(
+                    budget_error,
+                    retry_after_seconds=_seconds_until_monthly_budget_reset(),
+                    quota_exhausted=True,
+                )
         finally:
             connection.close()
 
@@ -447,122 +585,134 @@ class SolanaTrackerClient:
             raise ValueError("Solana Tracker API path must start with '/'.")
         api_key = None
         budget_errors = []
+        blocked_keys = []
         for _ in self.api_keys:
             candidate = self._next_api_key()
+            blocked_until = self._key_blocked_until(candidate)
+            if blocked_until is not None:
+                blocked_keys.append(blocked_until)
+                continue
             try:
                 self._reserve_monthly_request(candidate)
             except SolanaTrackerError as error:
-                if "budget" not in str(error).lower():
+                if not error.quota_exhausted:
                     raise
                 budget_errors.append(error)
                 continue
             api_key = candidate
             break
         if api_key is None:
+            retry_delays = [
+                error.retry_after_seconds for error in budget_errors
+                if error.retry_after_seconds is not None
+            ]
+            retry_delays.extend(
+                max(1.0, blocked_until - time.time())
+                for blocked_until in blocked_keys
+            )
+            if blocked_keys:
+                raise SolanaTrackerError(
+                    "Solana Tracker API keys are quarantined after HTTP 403; "
+                    "check API-key access and provider entitlement.",
+                    retry_after_seconds=(
+                        min(retry_delays) if retry_delays
+                        else FORBIDDEN_KEY_QUARANTINE_SECONDS
+                    ),
+                    quota_exhausted=bool(budget_errors),
+                    provider_blocked=True,
+                )
             raise SolanaTrackerError(
                 "Solana Tracker monthly request budget is exhausted for all "
-                "configured API keys."
+                "configured API keys.",
+                retry_after_seconds=max(
+                    error.retry_after_seconds or 1.0
+                    for error in budget_errors
+                ) if budget_errors else None,
+                quota_exhausted=bool(budget_errors),
             ) from (budget_errors[-1] if budget_errors else None)
         endpoint = _endpoint_name(path)
-        saw_rate_limit = False
-        last_status = None
-        for attempt_number in range(self.max_retries + 1):
-            if attempt_number:
-                try:
-                    self._reserve_monthly_request(api_key)
-                except SolanaTrackerError:
-                    self._record_endpoint_outcome(
-                        endpoint, failed_after_429=saw_rate_limit
-                    )
-                    raise
-            self._wait_for_request_slot()
-            try:
-                response = self.client.get(
-                    f"{self.base_url}{path}",
-                    params=params,
-                    headers={"x-api-key": api_key},
-                )
-            except httpx.HTTPError as error:
-                self._record_endpoint_attempt(
-                    endpoint,
-                    attempt_number=attempt_number,
-                    http_status=None,
-                )
-                self._record_endpoint_outcome(
-                    endpoint, failed_after_429=saw_rate_limit
-                )
-                raise SolanaTrackerError(
-                    "Solana Tracker request failed "
-                    f"({type(error).__name__})."
-                ) from None
+        self._wait_for_request_slot()
+        try:
+            response = self.client.get(
+                f"{self.base_url}{path}",
+                params=params,
+                headers={"x-api-key": api_key},
+            )
+        except httpx.HTTPError as error:
+            self._record_endpoint_attempt(
+                endpoint, attempt_number=0, http_status=None,
+            )
+            self._record_endpoint_outcome(endpoint)
+            raise SolanaTrackerError(
+                "Solana Tracker request failed "
+                f"({type(error).__name__})."
+            ) from None
 
-            last_status = response.status_code
+        self._record_endpoint_attempt(
+            endpoint, attempt_number=0, http_status=response.status_code,
+        )
+        if response.status_code == 429:
             retry_after = _parse_retry_after(
                 response.headers.get("Retry-After")
             )
-            self._record_endpoint_attempt(
-                endpoint,
-                attempt_number=attempt_number,
+            self._defer_provider_requests(
+                retry_after
+                if retry_after is not None
+                else DEFAULT_429_COOLDOWN_SECONDS
+            )
+            self._record_endpoint_outcome(endpoint, failed_after_429=True)
+            raise SolanaTrackerError(
+                "Solana Tracker request failed (HTTP 429); no retry was made.",
+                http_status=429,
+                retry_after_seconds=retry_after,
+            )
+        if not 200 <= response.status_code < 300:
+            blocked_until = None
+            provider_message = None
+            if response.status_code == 403:
+                blocked_until, provider_message = self._record_forbidden_key(
+                    api_key, endpoint, response
+                )
+                LOGGER.error(
+                    "Solana Tracker API key quarantined after HTTP 403 "
+                    "key_fingerprint=%s endpoint=%s retry_at=%s "
+                    "provider_message=%s",
+                    hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16],
+                    endpoint,
+                    datetime.fromtimestamp(
+                        blocked_until, timezone.utc
+                    ).isoformat(),
+                    provider_message or "unavailable",
+                )
+            self._record_endpoint_outcome(endpoint)
+            raise SolanaTrackerError(
+                "Solana Tracker request failed "
+                f"(HTTP {response.status_code}).",
+                http_status=response.status_code,
+                retry_after_seconds=(
+                    max(1.0, blocked_until - time.time())
+                    if blocked_until is not None else None
+                ),
+                provider_blocked=response.status_code == 403,
+                provider_message=provider_message,
+            )
+        if len(response.content) > self.max_response_bytes:
+            self._record_endpoint_outcome(endpoint)
+            raise SolanaTrackerError(
+                "Solana Tracker response exceeded the configured "
+                f"{self.max_response_bytes}-byte limit.",
                 http_status=response.status_code,
             )
-            if response.status_code == 429:
-                saw_rate_limit = True
-                delay = (
-                    retry_after
-                    if retry_after is not None
-                    else _retry_backoff_seconds(attempt_number)
-                )
-                self._defer_provider_requests(delay)
-                if attempt_number < self.max_retries:
-                    continue
-                self._record_endpoint_outcome(
-                    endpoint, failed_after_429=True
-                )
-                raise SolanaTrackerError(
-                    "Solana Tracker request failed (HTTP 429) after "
-                    f"{self.max_retries} retries.",
-                    http_status=429,
-                    retry_after_seconds=retry_after,
-                )
-            if not 200 <= response.status_code < 300:
-                self._record_endpoint_outcome(
-                    endpoint, failed_after_429=saw_rate_limit
-                )
-                raise SolanaTrackerError(
-                    "Solana Tracker request failed "
-                    f"(HTTP {response.status_code}).",
-                    http_status=response.status_code,
-                )
-            if len(response.content) > self.max_response_bytes:
-                self._record_endpoint_outcome(
-                    endpoint, failed_after_429=saw_rate_limit
-                )
-                raise SolanaTrackerError(
-                    "Solana Tracker response exceeded the configured "
-                    f"{self.max_response_bytes}-byte limit.",
-                    http_status=response.status_code,
-                )
-            try:
-                payload = response.json()
-            except ValueError:
-                self._record_endpoint_outcome(
-                    endpoint, failed_after_429=saw_rate_limit
-                )
-                raise SolanaTrackerError(
-                    "Solana Tracker returned invalid JSON.",
-                    http_status=response.status_code,
-                ) from None
-            self._record_endpoint_outcome(
-                endpoint, recovered_after_429=saw_rate_limit
-            )
-            return payload
-
-        raise SolanaTrackerError(
-            "Solana Tracker request failed."
-            if last_status is None
-            else f"Solana Tracker request failed (HTTP {last_status}).",
-            http_status=last_status,
-        )
+        try:
+            payload = response.json()
+        except ValueError:
+            self._record_endpoint_outcome(endpoint)
+            raise SolanaTrackerError(
+                "Solana Tracker returned invalid JSON.",
+                http_status=response.status_code,
+            ) from None
+        self._record_endpoint_outcome(endpoint)
+        return payload
 
     def get_latest_tokens(self, page=1):
         if isinstance(page, bool) or not isinstance(page, int) or not 1 <= page <= 10:
@@ -581,6 +731,19 @@ class SolanaTrackerClient:
         if not isinstance(payload, dict):
             raise SolanaTrackerError(
                 "Solana Tracker token-info response was not an object."
+            )
+        return payload
+
+    def get_pool_stats(self, token, pool):
+        """Return the provider's rolling statistics for one exact token pool."""
+        if not isinstance(token, str) or not token:
+            raise ValueError("Solana Tracker token address must be non-empty.")
+        if not isinstance(pool, str) or not pool:
+            raise ValueError("Solana Tracker pool address must be non-empty.")
+        payload = self.get_json(f"/stats/{token}/{pool}")
+        if not isinstance(payload, dict):
+            raise SolanaTrackerError(
+                "Solana Tracker pool-stats response was not an object."
             )
         return payload
 

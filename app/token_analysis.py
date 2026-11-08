@@ -1,6 +1,7 @@
 import json
+import math
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from app.mint_authority import (
     compare_authority_evidence,
@@ -13,6 +14,22 @@ from app.token_creation import is_solana_public_key
 
 
 SOLANA_TRACKER_AUTHORITY_MAX_AGE = timedelta(hours=25)
+KOL_HIGH_CONFIDENCE_MIN_BUYERS = 6
+KOL_NORMAL_CONFIDENCE_MIN_BUYERS = 2
+
+
+def kol_wallet_confidence_band(buyer_count):
+    if (
+        isinstance(buyer_count, bool)
+        or not isinstance(buyer_count, int)
+        or buyer_count < 0
+    ):
+        return "unavailable"
+    if buyer_count >= KOL_HIGH_CONFIDENCE_MIN_BUYERS:
+        return "high"
+    if buyer_count >= KOL_NORMAL_CONFIDENCE_MIN_BUYERS:
+        return "normal"
+    return "low"
 
 
 def _parse_timestamp(value):
@@ -22,6 +39,56 @@ def _parse_timestamp(value):
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed
+
+
+def _solana_tracker_fee_observation(connection, mint, as_of):
+    unavailable = {
+        "source": "solana_tracker_token_info",
+        "status": "not_observed",
+        "risk_fee_total": None,
+        "observed_at": None,
+        "freshness": "unknown",
+    }
+    table = "solana_tracker_token_info_observations"
+    if not _table_exists(connection, table):
+        return unavailable
+    columns = _columns(connection, table)
+    required = {"mint", "observed_at", "status", "risk_fee_total"}
+    if not required.issubset(columns):
+        return {**unavailable, "status": "invalid_schema"}
+    row = connection.execute(
+        f"""SELECT status,risk_fee_total,observed_at
+        FROM {table}
+        WHERE mint=? AND datetime(observed_at)<=datetime(?)
+        ORDER BY datetime(observed_at) DESC,id DESC LIMIT 1""",
+        (mint, as_of),
+    ).fetchone()
+    if row is None:
+        return unavailable
+    status, value, observed_at = row[0], row[1], row[2]
+    observed = _parse_timestamp(observed_at)
+    cutoff = _parse_timestamp(as_of)
+    freshness = (
+        "invalid" if observed is None or cutoff is None
+        else "future" if observed > cutoff
+        else "fresh"
+        if cutoff - observed <= SOLANA_TRACKER_AUTHORITY_MAX_AGE
+        else "stale"
+    )
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0
+    ):
+        value = None
+    return {
+        "source": "solana_tracker_token_info",
+        "status": status,
+        "risk_fee_total": value,
+        "observed_at": observed_at,
+        "freshness": freshness,
+    }
 
 
 def _security_observation_status(
@@ -141,6 +208,147 @@ def _authority_resolution(connection, mint, as_of, provider_fallback=None):
         if isinstance(evidence, dict) else [],
     }
     return resolved
+
+
+def _solana_tracker_token_profile(connection, mint, as_of):
+    table = "solana_tracker_token_info_observations"
+    if not _table_exists(connection, table):
+        return {
+            "status": "not_collected",
+            "mint": mint,
+            "social_links": [],
+            "social_links_status": "unknown",
+            "source": "solana_tracker_token_info",
+            "observed_at": None,
+            "freshness": "unknown",
+        }
+    columns = _columns(connection, table)
+    if not {"id", "mint", "observed_at", "token_profile_json"}.issubset(
+        columns
+    ):
+        return {
+            "status": "not_collected",
+            "mint": mint,
+            "social_links": [],
+            "social_links_status": "unknown",
+            "source": "solana_tracker_token_info",
+            "observed_at": None,
+            "freshness": "unknown",
+        }
+    row = connection.execute(
+        f"""SELECT observed_at,token_profile_json
+        FROM {table}
+        WHERE mint=? AND token_profile_json IS NOT NULL
+          AND datetime(observed_at)<=datetime(?)
+        ORDER BY datetime(observed_at) DESC,id DESC LIMIT 1""",
+        (mint, as_of),
+    ).fetchone()
+    if row is None:
+        return {
+            "status": "not_observed",
+            "mint": mint,
+            "social_links": [],
+            "social_links_status": "unknown",
+            "source": "solana_tracker_token_info",
+            "observed_at": None,
+            "freshness": "unknown",
+        }
+    observed_at, profile_json = row
+    try:
+        profile = json.loads(profile_json) if profile_json else None
+    except (TypeError, json.JSONDecodeError):
+        profile = None
+    if (
+        not isinstance(profile, dict)
+        or profile.get("mint") != mint
+        or profile.get("status") not in {
+            "available", "empty", "unavailable", "identity_mismatch",
+        }
+    ):
+        return {
+            "status": "invalid",
+            "mint": mint,
+            "social_links": [],
+            "social_links_status": "unknown",
+            "source": "solana_tracker_token_info",
+            "observed_at": observed_at,
+            "freshness": "invalid",
+        }
+    sanitized = {
+        "status": profile["status"],
+        "mint": mint,
+        "name": (
+            profile.get("name")[:120]
+            if isinstance(profile.get("name"), str) else None
+        ),
+        "symbol": (
+            profile.get("symbol")[:40]
+            if isinstance(profile.get("symbol"), str) else None
+        ),
+        "description": (
+            profile.get("description")[:1200]
+            if isinstance(profile.get("description"), str) else None
+        ),
+        "image_url": (
+            profile.get("image_url")[:1000]
+            if isinstance(profile.get("image_url"), str)
+            and profile.get("image_url").startswith("https://")
+            else None
+        ),
+        "social_links": [],
+        "social_links_status": (
+            profile.get("social_links_status")
+            if profile.get("social_links_status") in {
+                "available", "unavailable", "unknown",
+            } else "unknown"
+        ),
+        "source": "solana_tracker_token_info",
+        "observed_at": observed_at,
+    }
+    raw_links = profile.get("social_links")
+    if isinstance(raw_links, list):
+        for link in raw_links[:8]:
+            if not isinstance(link, dict):
+                continue
+            platform = link.get("platform")
+            url = link.get("url")
+            if not isinstance(platform, str) or not isinstance(url, str):
+                continue
+            try:
+                parsed = urlsplit(url)
+                if (
+                    parsed.scheme != "https"
+                    or not parsed.hostname
+                    or parsed.username is not None
+                    or parsed.password is not None
+                ):
+                    continue
+            except ValueError:
+                continue
+            sanitized["social_links"].append({
+                "platform": platform[:40],
+                "url": urlunsplit((
+                    "https", parsed.netloc, parsed.path, "", ""
+                ))[:500],
+            })
+    try:
+        observed_time = _parse_timestamp(observed_at)
+        as_of_time = _parse_timestamp(as_of)
+        if observed_time > as_of_time:
+            freshness = "future"
+            sanitized["status"] = "invalid"
+        else:
+            freshness = (
+                "fresh"
+                if as_of_time - observed_time
+                <= SOLANA_TRACKER_AUTHORITY_MAX_AGE
+                else "stale"
+            )
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        freshness = "invalid"
+        sanitized["status"] = "invalid"
+    sanitized["freshness"] = freshness
+    return sanitized
 
 
 METRIC_GROUPS = {
@@ -472,11 +680,22 @@ def _status_for_group(group, metrics, market_status):
     }
 
 
-def load_token_analysis(connection, mint, snapshot_id=None):
+def load_token_analysis(connection, mint, snapshot_id=None, evidence_as_of=None):
     """Load latest found snapshot analysis without modifying Hunter's database."""
     snapshot_columns = _columns(connection, "snapshots")
-    if not {"id", "mint", "ts", "found"}.issubset(snapshot_columns):
-        raise RuntimeError("The snapshots table is missing required columns.")
+    required_snapshot_columns = {"id", "mint", "ts", "found"}
+    if not required_snapshot_columns.issubset(snapshot_columns):
+        if snapshot_columns:
+            raise RuntimeError(
+                "The snapshots table is missing required columns: "
+                + ", ".join(sorted(required_snapshot_columns - snapshot_columns))
+            )
+        return {
+            "mint": mint,
+            "status": "no_snapshot_table",
+            "metrics": {},
+            "coverage": {},
+        }
     requested = ["id", "mint", "ts", "found", "raw_json", *SNAPSHOT_FIELDS]
     selected = [field for field in dict.fromkeys(requested) if field in snapshot_columns]
     snapshot_sql = f"""SELECT {", ".join(f'"{field}"' for field in selected)}
@@ -497,6 +716,7 @@ def load_token_analysis(connection, mint, snapshot_id=None):
         }
     snapshot_data = dict(zip(selected, snapshot))
     snapshot_id = snapshot_data["id"]
+    evidence_as_of = evidence_as_of or snapshot_data["ts"]
     pairing = _pairing_context(snapshot_data, mint)
     identity = _snapshot_identity(
         snapshot_data.get("raw_json"),
@@ -612,6 +832,9 @@ def load_token_analysis(connection, mint, snapshot_id=None):
             "holding_status": "unknown_not_fetched",
             "source": None,
         }
+    kol_observation["confidence_band"] = kol_wallet_confidence_band(
+        kol_observation["distinct_buyer_count"]
+    )
     bundler_observation = {
         "status": "unavailable",
         "count": None,
@@ -684,12 +907,12 @@ def load_token_analysis(connection, mint, snapshot_id=None):
                           {report_json_presence}
                 FROM security_observations AS so
                 JOIN snapshots AS s ON s.id = so.snapshot_id
-                WHERE so.mint = ? AND s.mint = ? AND s.found = 1
+                WHERE s.mint = ?
                   AND datetime(s.ts) <= datetime(?)
                   AND datetime(so.observed_at) <= datetime(?)""",
-                (mint, mint, snapshot_data["ts"], snapshot_data["ts"]),
+                (mint, evidence_as_of, evidence_as_of),
             ).fetchall()
-            analysis_time = _parse_timestamp(snapshot_data["ts"])
+            analysis_time = _parse_timestamp(evidence_as_of)
             eligible = []
             for row in rows:
                 observation_id, snapshot_ts, *values = row
@@ -716,7 +939,7 @@ def load_token_analysis(connection, mint, snapshot_id=None):
     ):
         provider_fallback = None
     resolved = _authority_resolution(
-        connection, mint, snapshot_data["ts"], provider_fallback
+        connection, mint, evidence_as_of, provider_fallback
     )
     security["authority_evidence"] = resolved
     security["authority_history"] = {
@@ -813,10 +1036,12 @@ def load_token_analysis(connection, mint, snapshot_id=None):
                 """SELECT observed_at, source, launchpad, status,
                           migration_signature, destination_pool, evidence_json
                 FROM token_lifecycle_observations
-                WHERE snapshot_id=? AND mint=? AND source='pumpportal'
+                WHERE snapshot_id=? AND mint=?
+                  AND source IN ('pumpportal','dexscreener_pumpswap')
                   AND launchpad='pump.fun'
                   AND status='MIGRATED_CONFIRMED'
-                  AND migration_signature IS NOT NULL
+                  AND (migration_signature IS NOT NULL
+                       OR source='dexscreener_pumpswap')
                   AND destination_pool IS NOT NULL""",
                 (snapshot_id, mint),
             ).fetchone()
@@ -868,8 +1093,16 @@ def load_token_analysis(connection, mint, snapshot_id=None):
         "pro_buyer_observation": pro_buyer_observation,
         "kol_wallet_observation": kol_observation,
         "bundler_observation": bundler_observation,
+        "solana_tracker_fee_observation": (
+            _solana_tracker_fee_observation(
+                connection, mint, evidence_as_of
+            )
+        ),
         "pairing_context": pairing,
         "security_observation": security or None,
+        "token_profile": _solana_tracker_token_profile(
+            connection, mint, snapshot_data["ts"]
+        ),
         "coverage": {
             "groups": groups,
             "market": {

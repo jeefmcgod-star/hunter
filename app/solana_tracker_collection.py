@@ -3,23 +3,55 @@ import logging
 import math
 import sqlite3
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit, urlunsplit
 
-from app.db import DB_PATH, connect, run_write_transaction
+from app.db import (
+    DB_PATH,
+    connect,
+    is_sqlite_lock_error,
+    run_write_transaction,
+)
 from app.providers.solana_tracker import (
     SolanaTrackerClient,
     SolanaTrackerError,
 )
+from app.callout_rechecks import enqueue_latest_callout_recheck
+from app.migration_enrichment import record_stage_request
 from app.token_creation import is_solana_public_key
 
 
 POOL_LIMIT = 55
-TOKEN_INFO_INTERVAL_SECONDS = 24 * 60 * 60
-TOKEN_INFO_RETRY_SECONDS = 60 * 60
-REQUEST_WORKERS = 5
+MAX_MIGRATION_TOKEN_INFO_ATTEMPTS_PER_MINT = 1
+MAX_CANDIDATE_TOKEN_INFO_ATTEMPTS_PER_MINT = 1
+# Do not spend Solana Tracker requests after a callout has been sent.
+# Post-callout outcome coverage may remain incomplete as a result.
+MAX_CALLOUT_WATCH_TOKEN_INFO_ATTEMPTS_PER_MINT = 0
+MAX_CANDIDATE_POOL_STATS_FAILURES = 1
+MAX_MIGRATION_POOL_STATS_FAILURES = 1
+TOKEN_INFO_REQUEST_LEASE_SECONDS = 120
+# `solana_tracker_token_info_schedule.next_attempt_at` is NOT NULL. Use a
+# terminal timestamp when a mint exhausts its request budget so the scheduler
+# will not select it again, without violating the persisted schema.
+TOKEN_INFO_TERMINAL_SCHEDULE_AT = "9999-12-31T23:59:59+00:00"
+# Retained for the callout-watch scheduler; its request budget is zero.
+CALLOUT_WATCH_INTERVAL_SECONDS = 60 * 60
+# The provider client enforces a shared request interval across all Hunter
+# processes. Keep token-info dispatch serial so migration-priority ordering is
+# reflected in the requests sent to that shared throttle.
+REQUEST_WORKERS = 1
 DISCOVERY_INTERVAL_SECONDS = 30 * 60
+DISCOVERY_FAILURE_RETRY_BASE_SECONDS = 30
+DISCOVERY_FAILURE_RETRY_MAX_SECONDS = 5 * 60
+# Poll the durable due queue at the API client's one-request-per-second
+# throttle cadence. The client still enforces its configured RPM/RPS budget;
+# the old two-second idle wait added latency when migration jobs were queued.
+TOKEN_INFO_CHECK_INTERVAL_SECONDS = 1
 LOGGER = logging.getLogger(__name__)
+
+
+def _callout_watch_interval_seconds(watch_started_at, observed_at):
+    return CALLOUT_WATCH_INTERVAL_SECONDS
 
 
 def _utc_datetime(value):
@@ -33,6 +65,95 @@ def _json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def _safe_attempt_count(value):
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _profile_link(value):
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if not value or len(value) > 1000:
+        return None
+    try:
+        parsed = urlsplit(value)
+        if (
+            parsed.scheme != "https"
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            return None
+    except ValueError:
+        return None
+    return urlunsplit(("https", parsed.netloc, parsed.path, "", ""))[:500]
+
+
+def _token_profile_metadata(payload, mint):
+    token = payload.get("token") if isinstance(payload, dict) else None
+    if not isinstance(token, dict) or token.get("mint") != mint:
+        return {
+            "status": "identity_mismatch",
+            "mint": mint,
+            "social_links": [],
+            "social_links_status": "unknown",
+        }
+
+    links = []
+    strict_socials = token.get("strictSocials")
+    if isinstance(strict_socials, dict):
+        for platform, target in strict_socials.items():
+            if not isinstance(platform, str):
+                continue
+            candidate = target
+            if isinstance(target, dict):
+                candidate = target.get("url") or target.get("link")
+            url = _profile_link(candidate)
+            if url is None:
+                continue
+            platform = platform.strip()[:40]
+            if not platform:
+                continue
+            links.append({
+                "platform": platform,
+                "url": url,
+            })
+            if len(links) == 8:
+                break
+
+    profile = {
+        "status": "available",
+        "mint": mint,
+        "name": (
+            token.get("name", "").strip()[:120]
+            if isinstance(token.get("name"), str) else None
+        ),
+        "symbol": (
+            token.get("symbol", "").strip()[:40]
+            if isinstance(token.get("symbol"), str) else None
+        ),
+        "description": (
+            token.get("description", "").strip()[:1200]
+            if isinstance(token.get("description"), str) else None
+        ),
+        "image_url": _profile_link(
+            token.get("image") or token.get("imageUrl")
+            or token.get("image_uri") or token.get("imageUri")
+        ),
+        "social_links": links,
+        "social_links_status": "available" if links else "unavailable",
+    }
+    if not any(
+        profile.get(field)
+        for field in ("name", "symbol", "description", "social_links")
+    ):
+        profile["status"] = "empty"
+    return profile
+
+
 def _finite_number(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
@@ -41,6 +162,288 @@ def _finite_number(value):
         return normalized if math.isfinite(normalized) else None
     except (OverflowError, TypeError, ValueError):
         return None
+
+
+def _migration_market_id(pool):
+    """Map a PumpPortal migration protocol label to Solana Tracker's market."""
+    if not isinstance(pool, str):
+        return None
+    value = pool.strip().casefold().replace("_", "-")
+    if value in {"pump", "pump-amm", "pumpswap", "pumpfun-amm"}:
+        return "pumpswap"
+    if value.startswith("raydium"):
+        return "raydium"
+    if value == "meteora" or value.startswith("meteora-"):
+        return "meteora"
+    if value == "orca":
+        return "orca"
+    if value == "lifinity":
+        return "lifinity"
+    return None
+
+
+def _provider_market_matches(actual_market, expected_market):
+    actual = str(actual_market or "").strip().casefold().replace("_", "-")
+    if expected_market == "pumpswap":
+        return actual in {"pumpswap", "pump-amm", "pumpfun-amm"}
+    if expected_market in {"raydium", "meteora"}:
+        return actual == expected_market or actual.startswith(expected_market + "-")
+    return actual == expected_market
+
+
+def _solana_tracker_pool(payload, mint, migration_pool=None):
+    """Return the best exact-mint pool compatible with a migration label."""
+    if not isinstance(payload, dict):
+        return None
+    token = payload.get("token")
+    pools = payload.get("pools")
+    if (
+        not isinstance(token, dict)
+        or token.get("mint") != mint
+        or not isinstance(pools, list)
+    ):
+        return None
+    expected_market = _migration_market_id(migration_pool)
+    matching = [
+        pool for pool in pools
+        if isinstance(pool, dict)
+        and pool.get("tokenAddress") == mint
+        and is_solana_public_key(pool.get("poolId"))
+        and (
+            migration_pool is None
+            or (
+                pool.get("poolId") == migration_pool
+                if is_solana_public_key(migration_pool)
+                else expected_market is not None
+                and _provider_market_matches(pool.get("market"), expected_market)
+            )
+        )
+    ]
+    # Some provider payloads omit market on a migration pool. Only accept a
+    # unique exact-mint pool in that case; multiple candidates are ambiguous.
+    if not matching and expected_market is not None:
+        matching = [
+            pool for pool in pools
+            if isinstance(pool, dict)
+            and pool.get("tokenAddress") == mint
+            and is_solana_public_key(pool.get("poolId"))
+            and not pool.get("market")
+        ]
+        if len(matching) != 1:
+            matching = []
+    if not matching:
+        return None
+    pool = max(
+        matching,
+        key=lambda item: _finite_number(
+            (item.get("liquidity") or {}).get("usd")
+            if isinstance(item.get("liquidity"), dict) else None
+        ) or 0,
+    )
+    return pool
+
+
+def _migration_pool_stats_skip_reason(payload, mint, migration_pool):
+    """Skip the second API call when token-info already fails a hard gate."""
+    pool = _solana_tracker_pool(payload, mint, migration_pool)
+    if pool is None:
+        return None
+
+    quote_mint = pool.get("quoteToken")
+    price = _finite_number(
+        pool.get("price", {}).get("usd")
+        if isinstance(pool.get("price"), dict) else None
+    )
+    liquidity = _finite_number(
+        pool.get("liquidity", {}).get("usd")
+        if isinstance(pool.get("liquidity"), dict) else None
+    )
+    market_cap = _finite_number(
+        pool.get("marketCap", {}).get("usd")
+        if isinstance(pool.get("marketCap"), dict) else None
+    )
+    if not isinstance(quote_mint, str) or not quote_mint:
+        return "exact migration pool has no quote mint"
+    if price is None or price <= 0:
+        return "token-info lacks the price required for a complete market snapshot"
+    if liquidity is None or liquidity <= 0:
+        return "token-info lacks the liquidity required for a complete market snapshot"
+    if market_cap is None or market_cap <= 0:
+        return "token-info lacks the market cap required for a complete market snapshot"
+
+    from app.token_filters import get_profile
+
+    profile = get_profile("post_bond")
+    cap_bounds = profile["bounds"]["marketCap"]
+    if cap_bounds["min"] is not None and market_cap < cap_bounds["min"]:
+        return f"market cap {market_cap:g} is below the post-bond minimum"
+    if cap_bounds["max"] is not None and market_cap > cap_bounds["max"]:
+        return f"market cap {market_cap:g} is above the post-bond maximum"
+
+    risk = payload.get("risk") if isinstance(payload, dict) else None
+    fees = risk.get("fees") if isinstance(risk, dict) else None
+    total_fees = _finite_number(
+        fees.get("total") if isinstance(fees, dict) else None
+    )
+    fee_minimum = profile["bounds"]["fees"]["min"]
+    if total_fees is None or (
+        fee_minimum is not None and total_fees < fee_minimum
+    ):
+        return "token-info fee evidence is missing or below the post-bond minimum"
+
+    token_profile = _token_profile_metadata(payload, mint)
+    if profile.get("atLeastOneSocial") and not token_profile.get("social_links"):
+        return "token-info has no social link required by the post-bond profile"
+
+    # The frozen pool rule also has a liquidity floor. Read its current value
+    # rather than duplicating the configured threshold in this worker.
+    from app.callouts import _read_rule
+
+    for condition in _read_rule().get("conditions", []):
+        if condition.get("field") != "liquidity_usd":
+            continue
+        expected = condition.get("value")
+        operator = condition.get("op")
+        if (
+            isinstance(expected, bool)
+            or not isinstance(expected, (int, float))
+            or not math.isfinite(expected)
+        ):
+            # An invalid rule is not evidence that this token fails it. Leave
+            # the stats request available so normal eligibility validation
+            # reports the configuration problem instead of skipping evidence.
+            continue
+        if (
+            operator == ">=" and liquidity < expected
+            or operator == ">" and liquidity <= expected
+            or operator == "==" and liquidity != expected
+            or operator == "<=" and liquidity > expected
+            or operator == "<" and liquidity >= expected
+        ):
+            return "pool liquidity fails the frozen callout rule"
+    return None
+
+
+def _solana_tracker_market_pair(payload, mint, migration_pool, stats):
+    """Normalize one verified Solana Tracker pool for Hunter's snapshot writer."""
+    pool = _solana_tracker_pool(payload, mint, migration_pool)
+    if pool is None:
+        return None
+    token = payload["token"]
+    quote_mint = pool.get("quoteToken")
+    if not isinstance(quote_mint, str) or not quote_mint:
+        return None
+    price = _finite_number(
+        (pool.get("price") or {}).get("usd")
+        if isinstance(pool.get("price"), dict) else None
+    )
+    supply = _finite_number(pool.get("tokenSupply"))
+    # Use the provider's exact-mint supply and price. Preserve the provider's
+    # raw response below for audit; FDV is Hunter's explicit calculation.
+    fdv = price * supply if price is not None and supply is not None else None
+    provider_events = payload.get("events")
+    provider_events = provider_events if isinstance(provider_events, dict) else {}
+    stats = stats if isinstance(stats, dict) else {}
+
+    def stats_window(*names):
+        for name in names:
+            value = stats.get(name)
+            if isinstance(value, dict):
+                return value
+        return {}
+
+    volume = {}
+    txns = {}
+    for source_window, target_window in (
+        (("5m", "m5"), "m5"),
+        (("1h", "h1"), "h1"),
+        (("4h", "h4"), "h4"),
+        (("6h", "h6"), "h6"),
+        (("24h", "h24"), "h24"),
+    ):
+        window = stats_window(*source_window)
+        window_volume = window.get("volume")
+        if isinstance(window_volume, dict):
+            total_volume = _finite_number(window_volume.get("total"))
+            if total_volume is not None:
+                volume[target_window] = total_volume
+        buys = window.get("buys")
+        sells = window.get("sells")
+        if (
+            isinstance(buys, int) and not isinstance(buys, bool) and buys >= 0
+            and isinstance(sells, int) and not isinstance(sells, bool) and sells >= 0
+        ):
+            txns[target_window] = {
+                "buys": buys, "sells": sells, "total": buys + sells,
+            }
+
+    price_change = {}
+    for source_window, target_window in (
+        ("5m", "m5"), ("1h", "h1"), ("4h", "h4"),
+        ("6h", "h6"), ("24h", "h24"),
+    ):
+        event = provider_events.get(source_window)
+        if isinstance(event, dict):
+            change = _finite_number(event.get("priceChangePercentage"))
+            if change is not None:
+                price_change[target_window] = change
+        if target_window not in price_change:
+            change = _finite_number(
+                stats_window(source_window).get("priceChangePercentage")
+            )
+            if change is not None:
+                price_change[target_window] = change
+
+    created_at = pool.get("createdAt")
+    if isinstance(created_at, str):
+        try:
+            parsed = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+            created_at = int(parsed.timestamp() * 1000)
+        except (TypeError, ValueError, OverflowError):
+            created_at = None
+    if isinstance(created_at, (float, int)) and not isinstance(created_at, bool):
+        # The Data API's pool `createdAt` is milliseconds; tolerate seconds in
+        # older payloads without converting an already-millisecond value twice.
+        created_at = int(created_at * 1000 if created_at < 10_000_000_000 else created_at)
+    else:
+        created_at = None
+
+    return {
+        "chainId": "solana",
+        "pairAddress": pool["poolId"],
+        "dexId": pool.get("market"),
+        "baseToken": {
+            "address": mint,
+            "symbol": token.get("symbol") if isinstance(token.get("symbol"), str) else None,
+        },
+        "quoteToken": {
+            "address": quote_mint,
+            "symbol": (
+                pool.get("quoteTokenSymbol")
+                if isinstance(pool.get("quoteTokenSymbol"), str) else None
+            ),
+        },
+        "priceUsd": price,
+        "marketCap": (
+            _finite_number(pool["marketCap"].get("usd"))
+            if isinstance(pool.get("marketCap"), dict) else None
+        ),
+        "fdv": fdv,
+        "liquidity": {
+            "usd": (
+                _finite_number(pool["liquidity"].get("usd"))
+                if isinstance(pool.get("liquidity"), dict) else None
+            ),
+        },
+        "volume": volume,
+        "txns": txns,
+        "priceChange": price_change,
+        "pairCreatedAt": created_at,
+        "info": {},
+        "_provider": "solana_tracker",
+        "_provider_stats": stats,
+        "_provider_raw": payload,
+    }
 
 
 def _token_authority_evidence(payload, mint):
@@ -149,294 +552,335 @@ class SolanaTrackerCollectionWorker:
         self.discovery_interval_seconds = discovery_interval_seconds
         self._thread = None
 
-    def discover_if_due(self, *, now=None):
-        now = now or datetime.now(timezone.utc)
-        if now.tzinfo is None:
-            now = now.replace(tzinfo=timezone.utc)
-        now = now.astimezone(timezone.utc)
-        observed_at = now.isoformat()
-
+    def _connect_db(self):
         connection = connect(self.db_path)
-        try:
-            def reserve_discovery():
-                state = connection.execute(
-                    """SELECT last_attempt_at,next_attempt_at
-                    FROM solana_tracker_discovery_state WHERE id=1"""
-                ).fetchone()
-                if state is not None and state[1] is not None:
-                    if now < _utc_datetime(state[1]):
-                        return False
-                elif state is not None and state[0] is not None:
-                    if (now - _utc_datetime(state[0])).total_seconds() < self.discovery_interval_seconds:
-                        return False
-                connection.execute(
-                    """INSERT INTO solana_tracker_discovery_state
-                    (id,last_attempt_at,next_attempt_at) VALUES (1,?,?)
-                    ON CONFLICT(id) DO UPDATE SET
-                        last_attempt_at=excluded.last_attempt_at,
-                        next_attempt_at=excluded.next_attempt_at""",
-                    (
-                        observed_at,
-                        (now + timedelta(seconds=self.discovery_interval_seconds)).isoformat(),
-                    ),
-                )
-                return True
+        connection.row_factory = sqlite3.Row
+        return connection
 
-            due, _ = run_write_transaction(
-                connection, "reserve_discovery", reserve_discovery,
+    def _schedule_discovery_retry(self, now, *, retry_after_seconds=None):
+        connection = self._connect_db()
+        retry_at = None
+        consecutive_failures = None
+        try:
+            def persist_retry():
+                nonlocal retry_at, consecutive_failures
+                row = connection.execute(
+                    "SELECT consecutive_failures "
+                    "FROM solana_tracker_discovery_state WHERE id=1"
+                ).fetchone()
+                prior_failures = int(row[0] or 0) if row is not None else 0
+                if retry_after_seconds is not None:
+                    delay = max(1.0, float(retry_after_seconds))
+                    consecutive_failures = prior_failures
+                else:
+                    consecutive_failures = prior_failures + 1
+                    delay = min(
+                        DISCOVERY_FAILURE_RETRY_BASE_SECONDS
+                        * (2 ** min(consecutive_failures - 1, 10)),
+                        DISCOVERY_FAILURE_RETRY_MAX_SECONDS,
+                    )
+                retry_at = now + timedelta(seconds=delay)
+                connection.execute(
+                    """UPDATE solana_tracker_discovery_state
+                    SET next_attempt_at=?,consecutive_failures=? WHERE id=1""",
+                    (retry_at.isoformat(), consecutive_failures),
+                )
+
+            run_write_transaction(
+                connection, "defer_failed_discovery", persist_retry,
                 component="solana_tracker_collection",
+                max_attempts=5, base_delay=0.1,
             )
-            if not due:
-                return {
-                    "status": "not_due", "requests": 0,
-                    "records_returned": 0, "candidates_added": 0,
-                    "candidates_seen": 0, "malformed_records": 0,
-                }
         finally:
             connection.close()
+        return retry_at, consecutive_failures
 
-        payload = None
-        error = None
-        status = "failed"
-        try:
-            payload = self.api_client.get_latest_tokens(page=1)
-            status = (
-                "completed"
-                if isinstance(payload, list)
-                else "invalid_response"
-            )
-        except SolanaTrackerError as caught:
-            error = caught
-        if (
-            error is not None
-            and error.http_status == 429
-            and error.retry_after_seconds is not None
-        ):
-            next_attempt = now + timedelta(
-                seconds=max(1.0, error.retry_after_seconds)
-            )
-            connection = connect(self.db_path)
-            try:
-                run_write_transaction(
-                    connection, "defer_discovery_after_429",
-                    lambda: connection.execute(
-                        """UPDATE solana_tracker_discovery_state
-                        SET next_attempt_at=? WHERE id=1""",
-                        (next_attempt.isoformat(),),
-                    ),
-                    component="solana_tracker_collection",
-                )
-            finally:
-                connection.close()
-        request_count = int(
-            not (
-                error is not None
-                and "budget" in str(error).lower()
-            )
-        )
-
-        added = 0
-        seen = 0
-        malformed = 0
-        valid_count = 0
-        if isinstance(payload, list):
-            connection = connect(self.db_path)
-            try:
-                def persist_discovery_results():
-                    nonlocal added, seen, malformed, valid_count, status
-                    added = seen = malformed = valid_count = 0
-                    processed_mints = set()
-                    for item in payload:
-                        token = item.get("token") if isinstance(item, dict) else None
-                        mint = token.get("mint") if isinstance(token, dict) else None
-                        pools = item.get("pools") if isinstance(item, dict) else None
-                        if not is_solana_public_key(mint):
-                            malformed += 1
-                            continue
-                        if mint in processed_mints:
-                            continue
-                        processed_mints.add(mint)
-                        valid_count += 1
-                        if connection.execute(
-                            """SELECT 1 FROM candidate_tracking_exclusions
-                            WHERE mint=?""",
-                            (mint,),
-                        ).fetchone() is not None:
-                            seen += 1
-                            continue
-                        existed = connection.execute(
-                            "SELECT 1 FROM candidates WHERE mint=?",
-                            (mint,),
-                        ).fetchone() is not None
-                        symbol = token.get("symbol")
-                        first_mcap = None
-                        pool_entries = pools if isinstance(pools, list) else []
-                        valid_pools = []
-                        for pool in pool_entries:
-                            if not isinstance(pool, dict):
-                                malformed += 1
-                                continue
-                            address = pool.get("poolId")
-                            if not isinstance(address, str) or not address:
-                                malformed += 1
-                                continue
-                            valid_pools.append(pool)
-                            market_cap = pool.get("marketCap")
-                            if isinstance(market_cap, dict):
-                                cap = _finite_number(market_cap.get("usd"))
-                                if cap is not None:
-                                    first_mcap = max(first_mcap or cap, cap)
-                            connection.execute(
-                                """INSERT INTO pools
-                                (pool_address,mint,first_seen_at) VALUES (?,?,?)
-                                ON CONFLICT(pool_address) DO UPDATE SET
-                                    mint=excluded.mint""",
-                                (address, mint, observed_at),
-                            )
-                        cursor = connection.execute(
-                            """INSERT INTO candidates
-                            (mint,first_seen_at,symbol,first_dex_id,first_mcap,
-                             last_pool_seen_at)
-                            VALUES (?,?,?,?,?,?)
-                            ON CONFLICT(mint) DO UPDATE SET
-                                symbol=COALESCE(candidates.symbol,excluded.symbol),
-                                first_mcap=COALESCE(
-                                    candidates.first_mcap,excluded.first_mcap
-                                ),
-                                last_pool_seen_at=COALESCE(
-                                    excluded.last_pool_seen_at,
-                                    candidates.last_pool_seen_at
-                                )""",
-                            (
-                                mint,
-                                observed_at,
-                                symbol if isinstance(symbol, str) else None,
-                                None,
-                                first_mcap,
-                                observed_at if valid_pools else None,
-                            ),
-                        )
-                        added += int(not existed and cursor.rowcount > 0)
-                        seen += int(existed)
-                    if malformed and status == "completed":
-                        status = "partial"
-                    connection.execute(
-                        """INSERT INTO solana_tracker_discovery_observations
-                        (observed_at,status,records_returned,candidates_added,
-                         candidates_seen,malformed_records,response_json,error)
-                        VALUES (?,?,?,?,?,?,?,?)""",
-                        (
-                            observed_at, status, valid_count, added, seen,
-                            malformed, _json(payload), None,
-                        ),
-                    )
-
-                run_write_transaction(
-                    connection, "persist_discovery_results",
-                    persist_discovery_results,
-                    component="solana_tracker_collection",
-                )
-            finally:
-                connection.close()
-        else:
-            connection = connect(self.db_path)
-            try:
-                run_write_transaction(
-                    connection, "persist_invalid_discovery_response",
-                    lambda: connection.execute(
-                        """INSERT INTO solana_tracker_discovery_observations
-                        (observed_at,status,records_returned,candidates_added,
-                         candidates_seen,malformed_records,response_json,error)
-                        VALUES (?,?,?,?,?,?,?,?)""",
-                        (
-                            observed_at, status, 0, 0, 0, 0, None,
-                            str(error) if error is not None else
-                            "Unexpected Solana Tracker latest-token response shape.",
-                        ),
-                    ),
-                    component="solana_tracker_collection",
-                )
-            finally:
-                connection.close()
+    def discover_if_due(self, *, now=None):
+        """Keep Solana Tracker latest-token discovery disabled."""
         return {
-            "status": status,
-            "requests": request_count,
-            "records_returned": valid_count,
-            "candidates_added": added,
-            "candidates_seen": seen,
-            "malformed_records": malformed,
-            "error": str(error) if error is not None else None,
+            "status": "disabled",
+            "requests": 0,
+            "records_returned": 0,
+            "candidates_added": 0,
+            "candidates_seen": 0,
+            "malformed_records": 0,
         }
 
-
     def _eligible_tokens(self, connection, now):
-        cutoff = (now - timedelta(hours=6)).isoformat()
-        return connection.execute(
-            """WITH latest AS (
-                SELECT s.id,s.mint,s.ts,
-                       ROW_NUMBER() OVER (
-                           PARTITION BY s.mint ORDER BY s.ts DESC,s.id DESC
-                       ) AS rank
-                FROM snapshots s
-                WHERE s.found=1 AND s.ts>=?
-                  AND NOT EXISTS (
-                      SELECT 1 FROM candidate_tracking_exclusions x
-                      WHERE x.mint=s.mint
-                  )
+        # The worker may be passed a plain sqlite3 connection by tests or
+        # maintenance code. These query results are consumed by column name.
+        connection.row_factory = sqlite3.Row
+        # Only durable jobs created while persisting a validated PumpPortal
+        # migration event may trigger Solana Tracker HTTP requests.
+        enrichment_ready = connection.execute(
+            """SELECT 1 FROM sqlite_master
+            WHERE type='table' AND name='migration_enrichment_jobs'"""
+        ).fetchone() is not None
+        event_rows = connection.execute(
+            """SELECT j.event_id,j.mint,j.pool,j.fee_status,j.dex_status,
+                      j.fee_attempt_count,j.dex_attempt_count,j.dex_last_error,
+                      j.dex_pair_available_at,
+                      j.event_received_at AS migration_event_at,
+                      (SELECT s.id FROM snapshots s WHERE s.mint=j.mint
+                       ORDER BY datetime(s.ts) DESC,s.id DESC LIMIT 1) AS snapshot_id,
+                      (SELECT s.market_cap_usd FROM snapshots s WHERE s.mint=j.mint
+                       ORDER BY datetime(s.ts) DESC,s.id DESC LIMIT 1) AS market_cap_usd
+               FROM migration_enrichment_jobs j
+               JOIN pumpportal_migration_event_inbox pp
+                 ON pp.event_id=j.event_id
+                AND pp.mint=j.mint
+                AND pp.pool=j.pool
+                AND datetime(pp.received_at)=datetime(j.event_received_at)
+                AND pp.processing_status!='rejected_invalid_event'
+                AND json_valid(pp.event_json)
+                AND json_extract(pp.event_json,'$.txType')='migrate'
+                AND json_extract(pp.event_json,'$.mint')=j.mint
+                AND json_extract(pp.event_json,'$.pool')=j.pool
+                AND pp.signature IS NOT NULL
+               WHERE ((j.fee_status='pending'
+                       AND (j.fee_next_attempt_at IS NULL
+                            OR datetime(j.fee_next_attempt_at)<=datetime(?))
+                       AND j.fee_attempt_count<?)
+                      OR (j.dex_status='pending'
+                          AND (j.dex_next_attempt_at IS NULL
+                               OR datetime(j.dex_next_attempt_at)<=datetime(?))
+                          AND j.dex_attempt_count<?)
+                      )
+                 AND datetime(j.event_received_at)>=datetime(?,'-60 minutes')
+                 AND NOT EXISTS (
+                     SELECT 1 FROM automatic_callouts sent
+                     WHERE sent.mint=j.mint
+                       AND sent.delivery_status='sent'
+                 )
+               ORDER BY datetime(j.event_received_at) DESC,j.event_id
+               LIMIT ?""",
+            (
+                now.isoformat(), MAX_MIGRATION_TOKEN_INFO_ATTEMPTS_PER_MINT,
+                now.isoformat(), MAX_MIGRATION_TOKEN_INFO_ATTEMPTS_PER_MINT,
+                now.isoformat(), self.pool_limit,
+            ),
+        ).fetchall() if enrichment_ready else []
+        event_tokens = []
+        for row in event_rows:
+            item = dict(row)
+            item["migration_pending"] = int(
+                item.get("fee_status") == "pending"
+                or item.get("dex_status") == "pending"
             )
-            SELECT latest.id AS snapshot_id,latest.mint,latest.ts
-            FROM latest
-            JOIN snapshots s ON s.id=latest.id
-            JOIN token_lifecycle_observations tlo
-              ON tlo.snapshot_id=latest.id
-            WHERE latest.rank=1
-              AND s.market_cap_usd>=20000
-              AND s.has_social=1
-              AND s.pairing_status='verified_exact_mint'
-              AND s.target_token_mint=latest.mint
-              AND tlo.mint=latest.mint
-              AND tlo.source='pumpportal'
-              AND tlo.launchpad='pump.fun'
-              AND tlo.status='MIGRATED_CONFIRMED'
-              AND tlo.migration_signature IS NOT NULL
-              AND tlo.destination_pool IS NOT NULL
-              AND datetime(tlo.observed_at)<=datetime(latest.ts)
-              AND json_valid(tlo.evidence_json)
-              AND json_type(
-                    tlo.evidence_json,'$.pumpportal_migration_event'
-                  )='true'
-              AND json_extract(tlo.evidence_json,'$.event.txType')='migrate'
-              AND json_extract(tlo.evidence_json,'$.event.mint')=latest.mint
-              AND json_extract(
-                    tlo.evidence_json,'$.event.signature'
-                  )=tlo.migration_signature
-              AND json_extract(
-                    tlo.evidence_json,'$.event.pool'
-                  )=tlo.destination_pool
-              AND json_extract(
-                    tlo.evidence_json,'$.received_at'
-                  )=tlo.observed_at
-            ORDER BY latest.ts DESC,latest.id DESC
-            LIMIT ?""",
-            (cutoff, self.pool_limit),
-        ).fetchall()
+            event_tokens.append(item)
+
+        # No snapshot recovery, candidate polling, or callout outcome sampling
+        # can add a token to this request list.
+        return sorted(
+            event_tokens,
+            key=lambda item: (
+                not bool(item.get("migration_pending")),
+                item.get("migration_event_at") or "",
+                item["mint"],
+            ),
+        )[:self.pool_limit]
 
     def _request_token_info(self, tokens, now):
-        connection = connect(self.db_path)
+        tokens = [
+            dict(token) if hasattr(token, "keys") else token
+            for token in tokens
+        ]
+        # Enforce the API boundary here as well: no candidate, recovered
+        # snapshot, or post-callout token may trigger a Solana Tracker request.
+        tokens = [
+            token for token in tokens
+            if token.get("event_id") and token.get("migration_pending")
+        ]
+        # Keep one request in flight per collection tick. This lets newly
+        # arrived PumpPortal migration events be handled promptly.
+        tokens = tokens[:1]
+        connection = self._connect_db()
         try:
             due = []
             now_text = now.isoformat()
+            lease_until = (
+                now + timedelta(seconds=TOKEN_INFO_REQUEST_LEASE_SECONDS)
+            ).isoformat()
 
             def reserve_token_info_requests():
                 due.clear()
                 for token in tokens:
                     mint = token["mint"]
+                    if token.get("migration_pending"):
+                        # Require a passing, current RugCheck gate before
+                        # spending any Solana Tracker request. Unsupported
+                        # evidence waits for the RugCheck worker to refresh it.
+                        from app.callouts import _rug_risk_gate
+
+                        rugcheck = _rug_risk_gate(
+                            connection, {"mint": mint, "ts": now_text}
+                        )
+                        rug_status = rugcheck.get("status")
+                        if rug_status != "PASS":
+                            if rug_status != "FAIL":
+                                LOGGER.info(
+                                    "Solana Tracker migration requests deferred "
+                                    "until RugCheck passes mint=%s event_id=%s "
+                                    "reason=%s",
+                                    mint, token.get("event_id"),
+                                    rugcheck.get("reason", "rugcheck_not_passed"),
+                                )
+                                continue
+                            reasons = rugcheck.get("reasons") or [
+                                "rugcheck_hard_rejection"
+                            ]
+                            reason_text = ",".join(
+                                str(reason) for reason in reasons
+                            )[:500]
+                            connection.execute(
+                                """UPDATE migration_enrichment_jobs
+                                SET fee_status=CASE WHEN fee_status='pending'
+                                      THEN 'skipped_rugcheck_rejected'
+                                      ELSE fee_status END,
+                                    fee_next_attempt_at=CASE WHEN fee_status='pending'
+                                      THEN NULL ELSE fee_next_attempt_at END,
+                                    fee_last_error=CASE WHEN fee_status='pending'
+                                      THEN ? ELSE fee_last_error END,
+                                    dex_status=CASE WHEN dex_status='pending'
+                                      THEN 'skipped_rugcheck_rejected'
+                                      ELSE dex_status END,
+                                    dex_next_attempt_at=CASE WHEN dex_status='pending'
+                                      THEN NULL ELSE dex_next_attempt_at END,
+                                    dex_last_error=CASE WHEN dex_status='pending'
+                                      THEN ? ELSE dex_last_error END,
+                                    updated_at=? WHERE event_id=?""",
+                                (
+                                    f"Skipped after RugCheck hard rejection: {reason_text}",
+                                    f"Skipped after RugCheck hard rejection: {reason_text}",
+                                    now_text,
+                                    token.get("event_id"),
+                                ),
+                            )
+                            LOGGER.info(
+                                "Solana Tracker migration requests skipped "
+                                "after fresh RugCheck hard rejection "
+                                "mint=%s event_id=%s reasons=%s",
+                                mint, token.get("event_id"), reason_text,
+                            )
+                            continue
+                    attempt_since = (
+                        token.get("watch_started_at")
+                        if token.get("callout_watch")
+                        else token.get("migration_event_at")
+                    )
+                    prior_attempts = connection.execute(
+                        """SELECT COUNT(*) FROM solana_tracker_token_info_observations
+                        WHERE mint=?
+                          AND (? IS NULL OR datetime(observed_at)>=datetime(?))""",
+                        (
+                            mint,
+                            attempt_since,
+                            attempt_since,
+                        ),
+                    ).fetchone()[0]
+                    if token.get("migration_pending"):
+                        event_budget = connection.execute(
+                            """SELECT fee_attempt_count,dex_attempt_count
+                            FROM migration_enrichment_jobs WHERE event_id=?""",
+                            (token["event_id"],),
+                        ).fetchone()
+                        if event_budget is not None:
+                            # One /tokens/{mint} response serves both fee and
+                            # market enrichment. Count the request against the
+                            # event budget too, so an older migration or
+                            # duplicated event cannot evade the per-mint cap.
+                            prior_attempts = max(
+                                int(prior_attempts),
+                                int(event_budget[0] or 0),
+                                int(event_budget[1] or 0),
+                            )
+                    attempt_limit = (
+                        MAX_MIGRATION_TOKEN_INFO_ATTEMPTS_PER_MINT
+                        if token.get("migration_pending")
+                        else MAX_CALLOUT_WATCH_TOKEN_INFO_ATTEMPTS_PER_MINT
+                        if token.get("callout_watch")
+                        else MAX_CANDIDATE_TOKEN_INFO_ATTEMPTS_PER_MINT
+                    )
+                    if prior_attempts >= attempt_limit:
+                        if token.get("migration_pending"):
+                            exhausted_error = (
+                                "Solana Tracker migration token-info request "
+                                f"budget exhausted after {attempt_limit} "
+                                "requests; unavailable fields remain unknown."
+                            )
+                            connection.execute(
+                                """UPDATE migration_enrichment_jobs
+                                SET fee_status=CASE WHEN fee_status='pending'
+                                      THEN 'failed' ELSE fee_status END,
+                                    fee_next_attempt_at=CASE WHEN fee_status='pending'
+                                      THEN NULL ELSE fee_next_attempt_at END,
+                                    fee_last_error=CASE WHEN fee_status='pending'
+                                      THEN ? ELSE fee_last_error END,
+                                    dex_status=CASE WHEN dex_status='pending'
+                                      THEN 'failed' ELSE dex_status END,
+                                    dex_next_attempt_at=CASE WHEN dex_status='pending'
+                                      THEN NULL ELSE dex_next_attempt_at END,
+                                    dex_last_error=CASE WHEN dex_status='pending'
+                                      THEN ? ELSE dex_last_error END,
+                                    updated_at=? WHERE event_id=?""",
+                                (exhausted_error, exhausted_error, now_text,
+                                 token["event_id"]),
+                            )
+                        elif token.get("callout_watch"):
+                            connection.execute(
+                                """UPDATE callout_observation_watch_state
+                                SET coverage_status='attempt_limit_reached',
+                                    coverage_reason=?,next_attempt_at=NULL,
+                                    last_error=?,updated_at=? WHERE mint=?""",
+                                (
+                                    f"Callout observation request budget exhausted after {attempt_limit} requests.",
+                                    "callout_watch_request_budget_exhausted",
+                                    now_text,
+                                    mint,
+                                ),
+                            )
+                        else:
+                            # Do not keep re-fetching the same payload
+                            # after the request budget is spent. The schedule
+                            # column is NOT NULL, so park it at the terminal
+                            # timestamp instead of clearing it with NULL.
+                            connection.execute(
+                                """UPDATE solana_tracker_token_info_schedule
+                                SET next_attempt_at=?,updated_at=? WHERE mint=?""",
+                                (TOKEN_INFO_TERMINAL_SCHEDULE_AT, now_text, mint),
+                            )
+                        continue
                     schedule = connection.execute(
-                        """SELECT next_attempt_at
+                        """SELECT last_attempt_at,next_attempt_at
                         FROM solana_tracker_token_info_schedule WHERE mint=?""",
                         (mint,),
                     ).fetchone()
-                    if schedule is not None and _utc_datetime(schedule[0]) > now:
+                    migration_at = token.get("migration_event_at")
+                    migration_is_new = False
+                    if migration_at is not None:
+                        try:
+                            migration_time = _utc_datetime(migration_at)
+                            last_attempt = (
+                                _utc_datetime(schedule[0])
+                                if schedule is not None and schedule[0]
+                                else None
+                            )
+                            migration_is_new = (
+                                last_attempt is None or migration_time > last_attempt
+                            )
+                        except (TypeError, ValueError):
+                            migration_is_new = False
+                    # Outcome watches have their own per-mint schedule in
+                    # callout_observation_watch_state. The shared token-info
+                    # schedule belongs to migration/candidate enrichment and
+                    # may still carry its 24-hour lease from the migration
+                    # scan; applying it here silently starves outcome updates.
+                    if (
+                        not token.get("callout_watch")
+                        and schedule is not None
+                        and _utc_datetime(schedule[1]) > now
+                        and not migration_is_new
+                    ):
                         continue
                     due.append(token)
                     connection.execute(
@@ -447,8 +891,15 @@ class SolanaTrackerCollectionWorker:
                             last_attempt_at=excluded.last_attempt_at,
                             next_attempt_at=excluded.next_attempt_at,
                             updated_at=excluded.updated_at""",
-                        (mint, now_text, now_text, now_text),
+                        (mint, now_text, lease_until, now_text),
                     )
+                    if token.get("callout_watch"):
+                        connection.execute(
+                            """UPDATE callout_observation_watch_state
+                            SET last_requested_at=?,next_attempt_at=?,
+                                updated_at=? WHERE mint=?""",
+                            (now_text, lease_until, now_text, mint),
+                        )
 
             run_write_transaction(
                 connection, "reserve_token_info_requests",
@@ -458,31 +909,275 @@ class SolanaTrackerCollectionWorker:
         finally:
             connection.close()
 
-        def fetch(token):
+        # Dispatch in priority order. SolanaTrackerClient has a cross-process
+        # throttle and per-request round-robin key selection; serial dispatch
+        # prevents workers from reserving slots out of order and sending later
+        # ordinary work ahead of a newly observed migration.
+        results = []
+        for token in due:
+            request_started_at = datetime.now(timezone.utc).isoformat()
+            if token.get("event_id"):
+                connection = self._connect_db()
+                try:
+                    if (
+                        token.get("fee_status") == "pending"
+                        or token.get("dex_status") == "pending"
+                    ):
+                        record_stage_request(
+                            connection, token["mint"], "fee", request_started_at,
+                            event_id=token["event_id"],
+                        )
+                        # /tokens/{mint} is a single shared provider request
+                        # for fee and pool discovery. Increment each pending
+                        # stage exactly once, then start both enrichment tracks.
+                        if (
+                            token.get("dex_status") == "pending"
+                        ):
+                            record_stage_request(
+                                connection, token["mint"], "dex", request_started_at,
+                                event_id=token["event_id"],
+                            )
+                        if int(token.get("fee_attempt_count") or 0) == 0 and token.get(
+                            "fee_status"
+                        ) == "pending":
+                            LOGGER.info(
+                                "Migration fee request started provider=solana_tracker "
+                                "mint=%s event_id=%s",
+                                token["mint"], token["event_id"],
+                            )
+                        if int(token.get("dex_attempt_count") or 0) == 0 and token.get(
+                            "dex_status"
+                        ) == "pending":
+                            LOGGER.info(
+                                "Migration market request started provider=solana_tracker "
+                                "mint=%s event_id=%s protocol_label=%s",
+                                token["mint"], token["event_id"], token.get("pool"),
+                            )
+                finally:
+                    connection.close()
             try:
                 payload = self.api_client.get_token_info(token["mint"])
-                return token, payload, None
+                market_stats = None
+                market_stats_error = None
+                market_stats_status = "not_requested"
+                stats_attempts = 0
+                if (
+                    isinstance(payload, dict)
+                ):
+                    # PumpPortal supplies a migration protocol label (e.g.
+                    # "pump-amm"), while Solana Tracker requires the actual
+                    # pool account address for /stats/{mint}/{pool}.
+                    token_identity = payload.get("token")
+                    matching_pool = (
+                        _solana_tracker_pool(payload, token["mint"], token.get("pool"))
+                        if isinstance(token_identity, dict)
+                        and token_identity.get("mint") == token["mint"]
+                        else None
+                    )
+                    if matching_pool is not None and token.get("event_id"):
+                        stats_connection = self._connect_db()
+                        try:
+                            stats_attempts = stats_connection.execute(
+                                """SELECT COUNT(*) FROM
+                                solana_tracker_token_info_observations
+                                WHERE mint=? AND market_stats_status='failed'
+                                  AND market_stats_error NOT LIKE
+                                    'Solana Tracker token response did not contain%'
+                                  AND market_stats_error NOT LIKE
+                                    'Solana Tracker has not returned the exact migration pool%'
+                                  AND datetime(observed_at)>=datetime(?)""",
+                                (token["mint"], token.get("migration_event_at")),
+                            ).fetchone()[0]
+                            previous_stats_row = stats_connection.execute(
+                                """SELECT market_stats_json FROM
+                                solana_tracker_token_info_observations
+                                WHERE mint=? AND market_stats_status IN
+                                  ('success','reused')
+                                  AND datetime(observed_at)>=datetime(?)
+                                  AND datetime(observed_at)>=datetime(?,'-30 seconds')
+                                ORDER BY datetime(observed_at) DESC,id DESC
+                                LIMIT 1""",
+                                (token["mint"], token.get("migration_event_at"),
+                                 request_started_at),
+                            ).fetchone()
+                            try:
+                                previous_stats = (
+                                    json.loads(previous_stats_row[0])
+                                    if previous_stats_row is not None
+                                    and previous_stats_row[0] else None
+                                )
+                            except (TypeError, ValueError, json.JSONDecodeError):
+                                previous_stats = None
+                        finally:
+                            stats_connection.close()
+                        if isinstance(previous_stats, dict):
+                            market_stats = previous_stats
+                            market_stats_status = "reused"
+                        elif stats_attempts < MAX_MIGRATION_POOL_STATS_FAILURES:
+                            skip_reason = _migration_pool_stats_skip_reason(
+                                payload, token["mint"], token.get("pool")
+                            )
+                            if skip_reason is not None:
+                                market_stats_status = "skipped_preeligibility"
+                                market_stats_error = SolanaTrackerError(
+                                    "Skipped Solana Tracker pool stats because "
+                                    f"token-info already fails a required gate: {skip_reason}."
+                                )
+                                LOGGER.info(
+                                    "Solana Tracker pool-stats request skipped "
+                                    "after token-info precheck mint=%s event_id=%s "
+                                    "reason=%s",
+                                    token["mint"], token.get("event_id"), skip_reason,
+                                )
+                            else:
+                                try:
+                                    stats_attempts += 1
+                                    market_stats = self.api_client.get_pool_stats(
+                                        token["mint"], matching_pool["poolId"]
+                                    )
+                                    h24_stats = (
+                                        market_stats.get("24h")
+                                        or market_stats.get("h24")
+                                    )
+                                    recognized_stats = (
+                                        isinstance(h24_stats, dict)
+                                        and isinstance(h24_stats.get("buys"), int)
+                                        and not isinstance(h24_stats.get("buys"), bool)
+                                        and h24_stats.get("buys") >= 0
+                                        and isinstance(h24_stats.get("sells"), int)
+                                        and not isinstance(h24_stats.get("sells"), bool)
+                                        and h24_stats.get("sells") >= 0
+                                    )
+                                    market_stats_status = (
+                                        "success" if recognized_stats else "failed"
+                                    )
+                                    if not recognized_stats:
+                                        market_stats_error = SolanaTrackerError(
+                                            "Solana Tracker pool-stats response lacked "
+                                            "required 24h buy/sell counts."
+                                        )
+                                except SolanaTrackerError as stats_error:
+                                    market_stats_error = stats_error
+                                    market_stats_status = "failed"
+                        else:
+                            market_stats_status = "failed"
+                            market_stats_error = SolanaTrackerError(
+                                "Solana Tracker pool-stats request budget exhausted."
+                            )
+                    elif (
+                        matching_pool is None
+                        and (token.get("event_id") or token.get("migration_event_at"))
+                    ):
+                        market_stats_status = "pending_index"
+                        market_stats_error = SolanaTrackerError(
+                            "Solana Tracker has not indexed an exact-mint pool for the migration market yet."
+                        )
+                results.append((
+                    token, payload, None,
+                    request_started_at,
+                    datetime.now(timezone.utc).isoformat(),
+                    market_stats, market_stats_status, market_stats_error,
+                    stats_attempts,
+                ))
             except SolanaTrackerError as error:
-                return token, None, error
+                results.append((
+                    token, None, error,
+                    request_started_at,
+                    datetime.now(timezone.utc).isoformat(),
+                    None, "not_requested", None, 0,
+                ))
 
-        with ThreadPoolExecutor(
-            max_workers=min(self.request_workers, max(1, len(due)))
-        ) as executor:
-            futures = [executor.submit(fetch, token) for token in due]
-            results = [future.result() for future in as_completed(futures)]
-
-        observed_at = now.isoformat()
-        connection = connect(self.db_path)
+        connection = self._connect_db()
         failures = 0
         try:
             def persist_token_info_results():
                 nonlocal failures
                 failures = 0
-                for token, payload, error in results:
+                for (token, payload, error, request_started_at, observed_at,
+                     market_stats, market_stats_status, market_stats_error,
+                     stats_attempts) in results:
+                    observed_time = _utc_datetime(observed_at)
+                    dex_prior_attempts = _safe_attempt_count(
+                        token.get("dex_attempt_count")
+                    )
+                    dex_attempt_number = dex_prior_attempts + 1
                     fees = None
                     total = None
-                    status = "failed" if error else "invalid_response"
+                    quota_deferred = bool(
+                        error is not None
+                        and (
+                            getattr(error, "quota_exhausted", False)
+                            or (
+                                getattr(error, "provider_blocked", False)
+                                and error.http_status is None
+                            )
+                        )
+                    )
+                    status = (
+                        "deferred" if quota_deferred
+                        else "failed" if error else "invalid_response"
+                    )
                     error_text = str(error) if error else None
+                    if quota_deferred:
+                        # A local safety budget prevented the HTTP request.
+                        # Keep the token eligible for the next monthly reset,
+                        # but do not persist a fake provider observation or
+                        # consume this mint's bounded provider-attempt budget.
+                        retry_delay = max(
+                            1.0, float(error.retry_after_seconds or 3600)
+                        )
+                        retry_at = (
+                            observed_time + timedelta(seconds=retry_delay)
+                        ).isoformat()
+                        connection.execute(
+                            """UPDATE solana_tracker_token_info_schedule
+                            SET next_attempt_at=?,updated_at=? WHERE mint=?""",
+                            (retry_at, observed_at, token["mint"]),
+                        )
+                        if token.get("callout_watch"):
+                            connection.execute(
+                                """UPDATE callout_observation_watch_state
+                                SET next_attempt_at=?,last_error=?,updated_at=?
+                                WHERE mint=?""",
+                                (
+                                    retry_at,
+                                    "solana_tracker_request_deferred_by_quota",
+                                    observed_at,
+                                    token["mint"],
+                                ),
+                            )
+                        if token.get("event_id"):
+                            connection.execute(
+                                """UPDATE migration_enrichment_jobs
+                                SET fee_attempt_count=MAX(0,fee_attempt_count-
+                                      CASE WHEN fee_status='pending' THEN 1 ELSE 0 END),
+                                    dex_attempt_count=MAX(0,dex_attempt_count-
+                                      CASE WHEN dex_status='pending' THEN 1 ELSE 0 END),
+                                    fee_next_attempt_at=CASE
+                                      WHEN fee_status='pending' THEN ?
+                                      ELSE fee_next_attempt_at END,
+                                    dex_next_attempt_at=CASE
+                                      WHEN dex_status='pending' THEN ?
+                                      ELSE dex_next_attempt_at END,
+                                    fee_last_error=CASE
+                                      WHEN fee_status='pending' THEN ?
+                                      ELSE fee_last_error END,
+                                    dex_last_error=CASE
+                                      WHEN dex_status='pending' THEN ?
+                                      ELSE dex_last_error END,
+                                    updated_at=? WHERE event_id=?""",
+                                (
+                                    retry_at, retry_at, error_text, error_text,
+                                    observed_at, token["event_id"],
+                                ),
+                            )
+                        LOGGER.warning(
+                            "Solana Tracker request deferred by quota or key "
+                            "availability without consuming provider attempts "
+                            "mint=%s retry_at=%s.",
+                            token["mint"], retry_at,
+                        )
+                        continue
                     authority_evidence = {
                         "source": "solana_tracker_token_info",
                         "source_kind": "provider_reported",
@@ -503,7 +1198,16 @@ class SolanaTrackerCollectionWorker:
                     bundler_total_balance = None
                     bundler_total_percentage = None
                     bundlers = None
+                    token_profile = {
+                        "status": "unavailable",
+                        "mint": token["mint"],
+                        "social_links": [],
+                        "social_links_status": "unknown",
+                    }
                     if isinstance(payload, dict):
+                        token_profile = _token_profile_metadata(
+                            payload, token["mint"]
+                        )
                         authority_evidence = _token_authority_evidence(
                             payload, token["mint"]
                         )
@@ -556,17 +1260,41 @@ class SolanaTrackerCollectionWorker:
                                 "was missing, malformed, or negative."
                             )
                     failures += status != "success"
-                    connection.execute(
+                    market_pair = _solana_tracker_market_pair(
+                        payload, token["mint"], token.get("pool"), market_stats
+                    )
+                    if (
+                        token.get("event_id")
+                        and market_pair is not None
+                        and token.get("dex_pair_available_at") is None
+                    ):
+                        LOGGER.info(
+                            "Migration market data available provider=solana_tracker "
+                            "mint=%s event_id=%s pool_id=%s stats_status=%s",
+                            token["mint"], token["event_id"],
+                            market_pair.get("pairAddress"), market_stats_status,
+                        )
+                    market_error_text = (
+                        str(market_stats_error)[:500]
+                        if market_stats_error is not None else None
+                    )
+                    if market_pair is not None:
+                        market_pair["_provider_stats_status"] = market_stats_status
+                        market_pair["_provider_stats_error"] = market_error_text
+                        market_pair["_provider_response_received_at"] = observed_at
+                        market_pair["_fdv_method"] = "price_usd_times_token_supply"
+                    observation_cursor = connection.execute(
                         """INSERT INTO solana_tracker_token_info_observations
                         (mint,snapshot_id,observed_at,status,risk_fee_total,
                          risk_fees_json,authority_status,
                          authority_evidence_json,bundler_status,bundler_count,
                          bundler_total_balance,bundler_total_percentage,
-                         risk_bundlers_json,error)
-                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                         risk_bundlers_json,token_profile_json,error,
+                         market_stats_status,market_stats_json,market_stats_error)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (
                             token["mint"],
-                            token["snapshot_id"],
+                            token.get("snapshot_id"),
                             observed_at,
                             status,
                             total,
@@ -578,27 +1306,301 @@ class SolanaTrackerCollectionWorker:
                             bundler_total_balance,
                             bundler_total_percentage,
                             _json(bundlers) if isinstance(bundlers, dict) else None,
+                            _json(token_profile),
                             error_text,
+                            market_stats_status,
+                            _json(market_stats) if isinstance(market_stats, dict) else None,
+                            market_error_text,
                         ),
                     )
-                    next_attempt = (
-                        now + timedelta(seconds=TOKEN_INFO_INTERVAL_SECONDS)
-                        if status == "success"
-                        else now + timedelta(
-                            seconds=max(1.0, error.retry_after_seconds)
+                    if market_pair is not None:
+                        from app.collector import load_market_feature_config, write_snapshot
+                        provider_pool = _solana_tracker_pool(
+                            payload, token["mint"], token.get("pool")
+                        )
+
+                        snapshot_id, _pair_address, _has_liquidity = write_snapshot(
+                            connection,
+                            token["mint"],
+                            observed_at,
+                            [market_pair],
+                            load_market_feature_config(),
+                            source_details={
+                                "provider": "solana_tracker",
+                                "market_stats_status": market_stats_status,
+                                "fdv_method": "price_usd_times_token_supply",
+                                "fdv_price_usd": market_pair.get("priceUsd"),
+                                "fdv_token_supply": (
+                                    provider_pool.get("tokenSupply")
+                                    if provider_pool is not None else None
+                                ),
+                            },
+                            market_provider="solana_tracker",
+                        )
+                        connection.execute(
+                            """UPDATE migration_enrichment_jobs
+                            SET market_provider='solana_tracker',
+                                market_pool_id=COALESCE(?,market_pool_id)
+                            WHERE mint=? AND event_received_at<=?
+                              AND dex_status='pending'""",
+                            (market_pair.get("pairAddress"), token["mint"], observed_at),
+                        )
+                        connection.execute(
+                            """UPDATE solana_tracker_token_info_observations
+                            SET snapshot_id=? WHERE id=?""",
+                            (snapshot_id, observation_cursor.lastrowid),
+                        )
+                        if token.get("event_id"):
+                            from app.pumpportal import PumpPortalMigrationWorker
+
+                            migration_row = connection.execute(
+                                """SELECT event_id,signature,mint,pool,received_at,event_json
+                                FROM pumpportal_migration_event_inbox
+                                WHERE event_id=?""",
+                                (token["event_id"],),
+                            ).fetchone()
+                            if migration_row is not None and PumpPortalMigrationWorker._associate_event(
+                                connection,
+                                (
+                                    snapshot_id, token["mint"],
+                                    market_pair.get("pairAddress"),
+                                ),
+                                migration_row,
+                            ):
+                                connection.execute(
+                                    """UPDATE pumpportal_migration_event_inbox
+                                    SET processing_status='associated',processed_at=?,
+                                        matched_snapshot_id=?,processing_error=NULL,
+                                        next_discovery_at=NULL,last_discovery_error=NULL
+                                    WHERE event_id=? AND processing_status='pending'""",
+                                    (observed_at, snapshot_id, token["event_id"]),
+                                )
+                        enqueue_latest_callout_recheck(
+                            connection,
+                            token["mint"],
+                            observed_at,
+                            reason="solana_tracker_migration_market_data",
+                        )
+                    if token.get("event_id"):
+                        connection.execute(
+                            """UPDATE migration_enrichment_jobs
+                            SET market_provider='solana_tracker',
+                                market_pool_id=COALESCE(?,market_pool_id),
+                                dex_first_request_at=COALESCE(
+                                    dex_first_request_at,?
+                                ),updated_at=? WHERE event_id=?""",
+                            (
+                                market_pair.get("pairAddress")
+                                if market_pair is not None else None,
+                                request_started_at, observed_at, token["event_id"],
+                            ),
+                        )
+                        if market_pair is not None and market_stats_status in {
+                            "success", "reused"
+                        }:
+                            connection.execute(
+                                """UPDATE migration_enrichment_jobs
+                                SET dex_status='complete',
+                                    dex_pair_available_at=COALESCE(
+                                        dex_pair_available_at,?
+                                    ),dex_next_attempt_at=NULL,
+                                    dex_last_error=NULL,updated_at=?
+                                WHERE event_id=?""",
+                                (observed_at, observed_at, token["event_id"]),
+                            )
+                        elif (
+                            market_pair is not None
+                            and market_stats_status == "skipped_preeligibility"
+                        ):
+                            connection.execute(
+                                """UPDATE migration_enrichment_jobs
+                                SET dex_status='skipped_ineligible',
+                                    dex_pair_available_at=COALESCE(
+                                        dex_pair_available_at,?
+                                    ),dex_next_attempt_at=NULL,
+                                    dex_last_error=?,updated_at=?
+                                WHERE event_id=?""",
+                                (
+                                    observed_at, market_error_text, observed_at,
+                                    token["event_id"],
+                                ),
+                            )
+                        elif market_pair is not None:
+                            connection.execute(
+                                """UPDATE migration_enrichment_jobs
+                                SET dex_status='pending',dex_next_attempt_at=?,
+                                    dex_pair_available_at=COALESCE(
+                                        dex_pair_available_at,?
+                                    ),dex_last_error=?,updated_at=?
+                                WHERE event_id=?""",
+                                (
+                                    (observed_time + timedelta(seconds=5)).isoformat(),
+                                    observed_at, market_error_text, observed_at,
+                                    token["event_id"],
+                                ),
+                            )
+                        stats_complete = (
+                            market_pair is not None
+                            and market_stats_status in {"success", "reused"}
+                        )
+                        normalization_failed = (
+                            market_pair is None
+                            and market_stats_status in {"success", "reused"}
+                        )
+                        stats_limit = (
+                            MAX_MIGRATION_POOL_STATS_FAILURES
+                            if (
+                                token.get("event_id")
+                                or token.get("migration_event_at")
+                            )
+                            else MAX_CANDIDATE_POOL_STATS_FAILURES
+                        )
+                        stats_exhausted = (
+                            market_stats_status == "failed"
+                            and stats_attempts >= stats_limit
+                        )
+                        dex_attempts_exhausted = (
+                            market_stats_status not in {"success", "reused"}
+                            and market_stats_status != "skipped_preeligibility"
+                            and dex_attempt_number
+                            >= MAX_MIGRATION_TOKEN_INFO_ATTEMPTS_PER_MINT
                         )
                         if (
-                            error is not None
-                            and error.http_status == 429
-                            and error.retry_after_seconds is not None
+                            stats_complete or stats_exhausted
+                            or normalization_failed or dex_attempts_exhausted
+                        ):
+                            terminal_error = (
+                                None if stats_complete else
+                                "Solana Tracker exact migration market remained "
+                                f"unavailable after {dex_attempt_number} attempts; "
+                                "market fields remain unknown."
+                                if dex_attempts_exhausted else market_error_text or
+                                "Solana Tracker response did not normalize to the exact migration pool."
+                            )
+                            connection.execute(
+                                """UPDATE migration_enrichment_jobs
+                                SET dex_status=?,dex_pair_available_at=
+                                    CASE WHEN ?='complete'
+                                      THEN COALESCE(dex_pair_available_at,?)
+                                      ELSE dex_pair_available_at END,
+                                    dex_next_attempt_at=NULL,dex_last_error=?,
+                                    updated_at=? WHERE event_id=?""",
+                                (
+                                    "complete" if stats_complete else "failed",
+                                    "complete" if stats_complete else "failed",
+                                    observed_at,
+                                    terminal_error,
+                                    observed_at,
+                                    token["event_id"],
+                                ),
+                            )
+                        if market_pair is not None and market_stats_status in {
+                            "success", "reused"
+                        }:
+                            connection.execute(
+                                """UPDATE migration_enrichment_jobs
+                                SET dex_status='complete',
+                                    dex_pair_available_at=COALESCE(
+                                        dex_pair_available_at,?
+                                    ),dex_next_attempt_at=NULL,
+                                    dex_last_error=NULL,updated_at=?
+                                WHERE event_id=?""",
+                                (observed_at, observed_at, token["event_id"]),
+                            )
+                    if status == "success" and (
+                        token.get("event_id")
+                        or token.get("migration_event_at")
+                    ):
+                        enqueue_latest_callout_recheck(
+                            connection,
+                            token["mint"],
+                            observed_at,
+                            reason="solana_tracker_eligibility_evidence",
                         )
-                        else now + timedelta(seconds=TOKEN_INFO_RETRY_SECONDS)
+                    # Migration/candidate data gets one provider attempt.
+                    # Callout-watch samples are scheduled hourly for outcome
+                    # coverage only.
+                    next_attempt = (
+                        observed_time + timedelta(
+                            seconds=_callout_watch_interval_seconds(
+                                token.get("watch_started_at"), observed_time
+                            )
+                        )
+                        if token.get("callout_watch")
+                        else datetime.fromisoformat(TOKEN_INFO_TERMINAL_SCHEDULE_AT)
                     )
                     connection.execute(
                         """UPDATE solana_tracker_token_info_schedule
                         SET next_attempt_at=?,updated_at=? WHERE mint=?""",
                         (next_attempt.isoformat(), observed_at, token["mint"]),
                     )
+                    if token.get("callout_watch"):
+                        if market_pair is not None:
+                            connection.execute(
+                                """UPDATE callout_observation_watch_state
+                                SET last_successful_observation_ts=?,
+                                    next_attempt_at=NULL,consecutive_failures=0,
+                                    last_error=NULL,coverage_status='tracking',
+                                    updated_at=? WHERE mint=?""",
+                                (observed_at, observed_at, token["mint"]),
+                            )
+                        else:
+                            connection.execute(
+                                """UPDATE callout_observation_watch_state
+                                SET next_attempt_at=?,
+                                    consecutive_failures=consecutive_failures+1,
+                                    last_error=?,updated_at=? WHERE mint=?""",
+                                (
+                                    next_attempt.isoformat(),
+                                    error_text or market_error_text or
+                                    "Solana Tracker did not return the callout pool.",
+                                    observed_at,
+                                    token["mint"],
+                                ),
+                            )
+                    if token.get("event_id"):
+                        fee_attempt_number = (
+                            int(token.get("fee_attempt_count") or 0) + 1
+                        )
+                        fee_attempts_exhausted = (
+                            status != "success"
+                            and fee_attempt_number
+                            >= MAX_MIGRATION_TOKEN_INFO_ATTEMPTS_PER_MINT
+                        )
+                        fee_stage_status = (
+                            "complete" if status == "success"
+                            else "failed" if fee_attempts_exhausted
+                            else "pending"
+                        )
+                        if fee_attempts_exhausted:
+                            error_text = (
+                                "Solana Tracker fee data remained unavailable "
+                                f"after {fee_attempt_number} requests; value "
+                                "remains unknown."
+                            )
+                        connection.execute(
+                            """UPDATE migration_enrichment_jobs
+                            SET fee_first_request_at=COALESCE(
+                                    fee_first_request_at,?
+                                ),
+                                fee_status=?,
+                                fee_data_received_at=CASE WHEN ?='success'
+                                    THEN COALESCE(fee_data_received_at,?)
+                                    ELSE fee_data_received_at END,
+                                fee_next_attempt_at=?,fee_last_error=?,updated_at=?
+                            WHERE event_id=?""",
+                            (
+                                request_started_at,
+                                fee_stage_status,
+                                status,
+                                observed_at,
+                                None if fee_stage_status in {"complete", "failed"}
+                                else next_attempt.isoformat(),
+                                None if status == "success" else error_text,
+                                observed_at,
+                                token["event_id"],
+                            ),
+                        )
 
             run_write_transaction(
                 connection, "persist_token_info_results",
@@ -614,8 +1616,16 @@ class SolanaTrackerCollectionWorker:
         if now.tzinfo is None:
             now = now.replace(tzinfo=timezone.utc)
         now = now.astimezone(timezone.utc)
-        discovery = self.discover_if_due(now=now)
-        connection = connect(self.db_path)
+        # PumpPortal is Hunter's configured discovery source. Do not spend a
+        # second Solana Tracker request scanning its independent latest-token
+        # feed; enrich only PumpPortal candidates and recorded migrations.
+        discovery = {
+            "status": "disabled",
+            "requests": 0,
+            "records_returned": 0,
+            "candidates_added": 0,
+        }
+        connection = self._connect_db()
         try:
             connection.row_factory = sqlite3.Row
             tokens = self._eligible_tokens(connection, now)
@@ -659,11 +1669,11 @@ class SolanaTrackerCollectionWorker:
                 import traceback
 
                 print(
-                    "Solana Tracker collection pass failed:\n"
+                    "Solana Tracker collection pass failed:\r\n"
                     f"{traceback.format_exc()}",
                     flush=True,
                 )
-            self.stop_event.wait(60)
+            self.stop_event.wait(TOKEN_INFO_CHECK_INTERVAL_SECONDS)
 
     def start(self):
         if self._thread is not None:

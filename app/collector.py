@@ -17,20 +17,28 @@ import httpx
 
 from app.db import (
     DB_PATH,
+    SQLITE_RUNTIME_BUSY_TIMEOUT_MS,
+    SQLITE_SLOW_WRITE_SECONDS,
     connect,
     is_sqlite_lock_error,
     run_write_transaction,
 )
 from app.pumpportal import PumpPortalMigrationWorker, parse_migration_event
+from app.migration_enrichment import (
+    record_stage_request,
+    record_stage_result,
+    stage_retry_at,
+)
 from app.mint_authority import MintAuthorityWorker
 from app.metrics import derive_market_metrics
 from app.pairing import build_pairing_context
+from app.token_creation import is_solana_public_key
 from app.providers.solana_tracker import configured_solana_tracker_api_keys
 from app.solana_tracker_collection import SolanaTrackerCollectionWorker
-from app.kol_wallet_tracker import KolWalletTrackerWorker
 from app.sources import (
     DEX_BATCH_URL,
     dexscreener_lookup,
+    dexscreener_migration_lookup,
 )
 
 
@@ -38,11 +46,16 @@ ERROR_LOG_PATH = Path(__file__).resolve().parents[1] / "logs" / "collector_error
 ROOT = Path(__file__).resolve().parents[1]
 LOGGER = logging.getLogger(__name__)
 _COLLECTOR_STOP_EVENT = None
-CALL_OUTCOME_OBSERVATION_INTERVAL_SECONDS = 300
+CALL_OUTCOME_OBSERVATION_INTERVAL_SECONDS = 600
 CALL_OUTCOME_OBSERVATION_RETRY_BASE_SECONDS = 30
 CALL_OUTCOME_OBSERVATION_RETRY_MAX_SECONDS = 300
-CALL_OUTCOME_MAX_OBSERVATION_GAP_MINUTES = 10
+CALL_OUTCOME_MAX_OBSERVATION_GAP_MINUTES = 15
 ORDINARY_MINT_RESERVE_PER_PASS = 300
+MIGRATION_FIRST_BATCH_SIZE = 30
+DEX_FAILURE_RETRY_BASE_SECONDS = 60
+DEX_FAILURE_RETRY_MAX_SECONDS = 1800
+DEX_FAILURE_STATUSES = frozenset({"request_failure", "invalid_response"})
+COLLECTOR_POLL_INTERVAL_SECONDS = 15
 
 
 def _safe_print(*args, **kwargs):
@@ -57,11 +70,45 @@ def utc_now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def _migration_protocol_dex_id(pool):
+    if not isinstance(pool, str):
+        return None
+    value = pool.strip().casefold().replace("_", "-")
+    if value in {"pump", "pump-amm", "pumpswap"}:
+        return "pumpswap"
+    if value.startswith("raydium"):
+        return "raydium"
+    if value == "meteora":
+        return "meteora"
+    if value == "orca":
+        return "orca"
+    if value == "lifinity":
+        return "lifinity"
+    return None
+
+
+def _pair_matches_migration_destination(mint, pair, pool):
+    pairing = build_pairing_context(mint, pair)
+    if (
+        pairing is None
+        or pairing.get("pairing_status") != "verified_exact_mint"
+        or pairing.get("target_token_mint") != mint
+    ):
+        return False
+    if is_solana_public_key(pool):
+        return pair.get("pairAddress") == pool
+    expected_dex = _migration_protocol_dex_id(pool)
+    return bool(
+        expected_dex
+        and str(pair.get("dexId") or "").strip().casefold() == expected_dex
+    )
+
+
 def log_cycle_exception(context=None):
     header = utc_now()
     if context:
         header = f"{header} {context}"
-    message = f"{header}\n{traceback.format_exc()}\n"
+    message = f"{header}\r\n{traceback.format_exc()}\r\n"
     try:
         ERROR_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
         with ERROR_LOG_PATH.open("a", encoding="utf-8") as error_log:
@@ -69,7 +116,7 @@ def log_cycle_exception(context=None):
     except OSError as log_error:
         try:
             sys.stderr.write(
-                f"Could not write collector error log: {log_error}\n{message}"
+                f"Could not write collector error log: {log_error}\r\n{message}"
             )
         except OSError:
             pass
@@ -77,6 +124,16 @@ def log_cycle_exception(context=None):
 
 def parse_mcap(pair):
     return numeric_value(pair.get("marketCap"))
+
+
+def parse_price_usd(pair):
+    value = pair.get("priceUsd")
+    if isinstance(value, str):
+        try:
+            value = float(value.strip())
+        except ValueError:
+            return None
+    return numeric_value(value)
 
 
 def numeric_value(value):
@@ -92,7 +149,7 @@ def numeric_value(value):
 def _safe_error_details(value):
     if value is None or value == "":
         return None
-    text = str(value or "").replace("\r", " ").replace("\n", " ")
+    text = str(value or "").replace("\r", " ").replace("\r\n", " ")
     for pattern in (
         r"(?i)(authorization\s*[:=]\s*(?:bearer\s+)?)[^\s,;]+",
         r"(?i)(x-api-key\s*[:=]\s*)[^\s,;]+",
@@ -115,6 +172,16 @@ def _pairs_by_candidate(pairs, candidate_mints):
 
 
 def _enqueue_pending_migration_candidates(connection, now):
+    result, _ = run_write_transaction(
+        connection,
+        "enqueue_pending_migration_candidates",
+        lambda: _enqueue_pending_migration_candidates_impl(connection, now),
+        component="collector",
+    )
+    return result
+
+
+def _enqueue_pending_migration_candidates_impl(connection, now):
     """Recover every valid, unassociated migration mint into candidate discovery."""
     rows = connection.execute(
         """SELECT event_id,signature,mint,pool,received_at,event_json
@@ -155,6 +222,19 @@ def _enqueue_pending_migration_candidates(connection, now):
                 )""",
             (event["mint"], row[4], row[4]),
         )
+        stop_reason = _candidate_tracking_stop_reason(
+            connection, event["mint"], now
+        )
+        if stop_reason is not None:
+            connection.execute(
+                """UPDATE pumpportal_migration_event_inbox
+                SET processing_status='expired_tracking_window',
+                    processed_at=?,next_discovery_at=NULL,
+                    processing_error=?
+                WHERE event_id=? AND processing_status='pending'""",
+                (now.isoformat(), stop_reason, row[0]),
+            )
+            continue
         connection.execute(
             """UPDATE pumpportal_migration_event_inbox
             SET next_discovery_at=COALESCE(next_discovery_at,received_at),
@@ -170,6 +250,19 @@ def _enqueue_pending_migration_candidates(connection, now):
 
 def _mark_migration_discovery_attempt(
     connection, mint, attempted_at, outcome, error=None,
+):
+    run_write_transaction(
+        connection,
+        "mark_migration_discovery_attempt",
+        lambda: _mark_migration_discovery_attempt_impl(
+            connection, mint, attempted_at, outcome, error
+        ),
+        component="collector",
+    )
+
+
+def _mark_migration_discovery_attempt_impl(
+    connection, mint, attempted_at, outcome, error,
 ):
     current = datetime.fromisoformat(attempted_at.replace("Z", "+00:00"))
     if current.tzinfo is None:
@@ -206,7 +299,7 @@ def _mark_migration_discovery_attempt(
 
 def _migration_retry_delay(attempts):
     """Return the bounded exponential delay for migration discovery retries."""
-    return min(60 * (2 ** min(max(int(attempts) - 1, 0), 5)), 1800)
+    return min(15 * (2 ** min(max(int(attempts) - 1, 0), 5)), 300)
 
 
 def _persist_collection_status(
@@ -454,123 +547,330 @@ def _load_watch_settings():
     }
 
 
-def _callout_observation_watch_mints(connection, now):
-    tables = {
-        row[0]
-        for row in connection.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'"
+def _callout_timing_settings():
+    path = ROOT / "config" / "collection.json"
+    with path.open(encoding="utf-8") as source:
+        settings = json.load(source).get("callout_timing", {})
+    if not isinstance(settings, dict):
+        raise ValueError("collection.json callout_timing must be an object")
+    return settings
+
+
+def _candidate_needs_fast_observation(connection, mint, settings):
+    row = connection.execute(
+        """SELECT market_cap_usd,price_change_m5_pct,ts
+        FROM snapshots WHERE mint=? AND found=1
+        ORDER BY ts DESC,id DESC LIMIT 1""",
+        (mint,),
+    ).fetchone()
+    if row is None:
+        return False
+    cap = row["market_cap_usd"]
+    cap_ratio = settings.get("near_eligibility_market_cap_ratio", 0.75)
+    volatile_move = settings.get("volatile_m5_price_change_pct", 10.0)
+    try:
+        near_eligible = (
+            isinstance(cap, (int, float)) and not isinstance(cap, bool)
+            and cap >= 20_000 * float(cap_ratio)
         )
-    }
-    if "automatic_callouts" not in tables:
-        return {}
-
-    watched = {}
-    rows = connection.execute(
-        """SELECT snapshot_id,mint,callout_ts,outcome_config_json
-        FROM automatic_callouts
-        WHERE outcome_status='pending' AND mint IS NOT NULL"""
-    )
-    for row in rows:
-        try:
-            decision = _valid_utc_timestamp(row["callout_ts"])
-            outcome_config = json.loads(row["outcome_config_json"])
-        except (AttributeError, TypeError, ValueError, json.JSONDecodeError):
-            continue
-        if (
-            decision is None
-            or not isinstance(outcome_config, dict)
-        ):
-            continue
-        horizon_minutes = outcome_config.get("window_minutes")
-        if (
-            not isinstance(horizon_minutes, (int, float))
-            or isinstance(horizon_minutes, bool)
-            or horizon_minutes <= 0
-            or decision + timedelta(minutes=horizon_minutes) <= now
-        ):
-            continue
-        record = {
-            "snapshot_id": row["snapshot_id"],
-            "decision_ts": row["callout_ts"],
-            "horizon_minutes": horizon_minutes,
-        }
-        watched.setdefault(row["mint"], []).append(record)
-    return watched
+        volatile = (
+            isinstance(row["price_change_m5_pct"], (int, float))
+            and not isinstance(row["price_change_m5_pct"], bool)
+            and abs(row["price_change_m5_pct"]) >= float(volatile_move)
+        )
+    except (TypeError, ValueError):
+        return False
+    return near_eligible or volatile
 
 
-def _ensure_watch_state(connection, mint, decision_ts, now):
-    connection.execute(
-        """INSERT INTO callout_observation_watch_state
-        (mint,decision_ts,last_requested_at,coverage_status,updated_at)
-        VALUES (?,?,?,'tracking',?)
-        ON CONFLICT(mint) DO UPDATE SET
-            decision_ts=CASE
-                WHEN callout_observation_watch_state.decision_ts IS NULL
-                  OR datetime(excluded.decision_ts)
-                     < datetime(callout_observation_watch_state.decision_ts)
-                THEN excluded.decision_ts
-                ELSE callout_observation_watch_state.decision_ts
-            END,
-            updated_at=excluded.updated_at""",
-        # Empty means the watch row exists but no request has been attempted.
-        (mint, decision_ts, "", now.isoformat()),
-    )
+def _candidate_tracking_stop_reason(connection, mint, now):
+    """Stop routine candidate tracking at one hour or the $100k cap ceiling."""
+    cap_row = connection.execute(
+        """SELECT 1 FROM snapshots
+        WHERE mint=? AND found=1 AND market_cap_usd>=100000
+        LIMIT 1""",
+        (mint,),
+    ).fetchone()
+    if cap_row is not None:
+        return "market_cap_reached_100k"
 
-
-def _mark_watch_request(connection, mints, requested_at, settings):
-    connection.executemany(
-        """UPDATE callout_observation_watch_state
-        SET last_requested_at=?,next_attempt_at=?,updated_at=?
-        WHERE mint=?""",
-        [
-            (
-                requested_at.isoformat(),
-                (
-                    requested_at
-                    + timedelta(
-                        seconds=settings["observation_retry_base_seconds"]
-                    )
-                ).isoformat(),
-                requested_at.isoformat(),
-                mint,
-            )
-            for mint in mints
-        ],
-    )
-    connection.commit()
-
-
-def _mark_watch_failure(
-    connection, mints, failed_at, error, settings, commit=True
-):
-    for mint in mints:
+    created_at = None
+    if connection.execute(
+        """SELECT 1 FROM sqlite_master
+        WHERE type='table' AND name='mint_creation_observations'"""
+    ).fetchone() is not None:
         row = connection.execute(
-            """SELECT consecutive_failures FROM callout_observation_watch_state
-            WHERE mint=?""",
+            """SELECT block_time FROM mint_creation_observations
+            WHERE mint=? AND verification_status='verified'
+              AND block_time IS NOT NULL
+              AND datetime(block_time)<=datetime(?)
+              AND datetime(observed_at)<=datetime(?)
+            ORDER BY datetime(block_time),id LIMIT 1""",
+            (mint, now.isoformat(), now.isoformat()),
+        ).fetchone()
+        if row is not None:
+            created_at = _valid_utc_timestamp(row[0])
+    if created_at is None:
+        row = connection.execute(
+            """SELECT received_at,event_json
+            FROM pumpportal_token_creation_event_inbox
+            WHERE mint=? AND processing_status='candidate_saved'
+              AND datetime(received_at)<=datetime(?)
+            ORDER BY datetime(received_at),event_id LIMIT 1""",
+            (mint, now.isoformat()),
+        ).fetchone()
+        if row is not None:
+            try:
+                event = json.loads(row[1])
+            except (TypeError, json.JSONDecodeError):
+                event = None
+            if isinstance(event, dict) and event.get("txType") == "create":
+                created_at = _valid_utc_timestamp(row[0])
+    if created_at is None:
+        row = connection.execute(
+            "SELECT first_seen_at FROM candidates WHERE mint=?",
             (mint,),
         ).fetchone()
-        failures = (row[0] if row else 0) + 1
-        delay = min(
-            settings["observation_retry_base_seconds"] * (2 ** min(failures - 1, 5)),
-            settings["observation_retry_max_seconds"],
+        if row is not None:
+            created_at = _valid_utc_timestamp(row[0])
+    if created_at is not None and now >= created_at + timedelta(hours=1):
+        return "observed_age_reached_1h"
+    return None
+
+
+def _dexscreener_failure_retry_delay(connection, mint):
+    """Return bounded backoff for consecutive failed market-data attempts."""
+    rows = connection.execute(
+        """SELECT status FROM collection_status
+        WHERE provider='dexscreener' AND data_type='market_data' AND mint=?
+        ORDER BY id DESC LIMIT 6""",
+        (mint,),
+    ).fetchall()
+    failures = 0
+    for row in rows:
+        if row["status"] not in DEX_FAILURE_STATUSES:
+            break
+        failures += 1
+    if not failures:
+        return None
+    delay = DEX_FAILURE_RETRY_BASE_SECONDS * (2 ** min(failures - 1, 5))
+    return min(delay, DEX_FAILURE_RETRY_MAX_SECONDS)
+
+
+def _maybe_dormant_low_cap_candidate(connection, mint, now, settings):
+    dormancy = settings.get("below_market_cap_dormancy", {})
+    if not isinstance(dormancy, dict) or not dormancy.get("enabled", True):
+        return False
+    threshold = float(dormancy.get("market_cap_usd", 20_000))
+    max_age = max(
+        0,
+        int(dormancy.get(
+            "freshness_seconds",
+            settings.get("max_market_data_age_seconds", 180),
+        )),
+    )
+    row = connection.execute(
+        """SELECT s.id,s.ts,s.market_source_ts,s.market_data_status,
+                  s.market_cap_usd,s.pair_address,s.pairing_status,
+                  s.target_token_mint,c.last_pool_seen_at
+        FROM candidates c
+        JOIN snapshots s ON s.mint=c.mint AND s.found=1
+        WHERE c.mint=?
+        ORDER BY datetime(s.ts) DESC,s.id DESC LIMIT 1""",
+        (mint,),
+    ).fetchone()
+    if row is None:
+        return False
+    snapshot_ts = _valid_utc_timestamp(row["ts"])
+    source_ts = _valid_utc_timestamp(row["market_source_ts"])
+    last_pool_seen = _valid_utc_timestamp(row["last_pool_seen_at"])
+    market_cap = row["market_cap_usd"]
+    if (
+        snapshot_ts is None
+        or source_ts is None
+        or source_ts > now
+        or snapshot_ts > now
+        or (now - source_ts).total_seconds() > max_age
+        or (last_pool_seen is not None and last_pool_seen > snapshot_ts)
+        or row["market_data_status"] != "complete"
+        or row["pairing_status"] != "verified_exact_mint"
+        or row["target_token_mint"] != mint
+        or not isinstance(row["pair_address"], str)
+        or not row["pair_address"]
+        or not isinstance(market_cap, (int, float))
+        or isinstance(market_cap, bool)
+        or not math.isfinite(market_cap)
+        or market_cap >= threshold
+    ):
+        return False
+    if connection.execute(
+        """SELECT 1 FROM token_lifecycle_observations
+        WHERE mint=? AND source IN ('pumpportal','dexscreener_pumpswap')
+          AND status='MIGRATED_CONFIRMED' LIMIT 1""",
+        (mint,),
+    ).fetchone() is not None:
+        return False
+    if connection.execute(
+        """SELECT 1 FROM pumpportal_migration_event_inbox
+        WHERE mint=? AND processing_status='pending' LIMIT 1""",
+        (mint,),
+    ).fetchone() is not None:
+        return False
+    exclusion_details = json.dumps(
+        {
+            "reason": "fresh_complete_exact_pair_below_market_cap",
+            "market_cap_usd": market_cap,
+            "threshold_usd": threshold,
+            "market_source_ts": row["market_source_ts"],
+        },
+        separators=(",", ":"),
+    )
+    result, _ = run_write_transaction(
+        connection,
+        "mark_dormant_low_cap_candidate",
+        lambda: connection.execute(
+            """INSERT OR IGNORE INTO candidate_tracking_exclusions
+            (mint,excluded_at,snapshot_id,failed_criteria_json,exclusion_type)
+            VALUES (?,?,?,?, 'below_market_cap')""",
+            (mint, now.isoformat(), row["id"], exclusion_details),
+        ).rowcount > 0,
+        component="collector",
+    )
+    return result
+
+
+def _prune_unreferenced_snapshots(connection, now, settings):
+    retention = settings.get("snapshot_retention", {})
+    if not isinstance(retention, dict) or not retention.get("enabled", True):
+        return 0
+    retain_days = max(1, int(retention.get("retain_days", 30)))
+    batch_size = min(500, max(1, int(retention.get("batch_size", 100))))
+    cutoff = (now - timedelta(days=retain_days)).isoformat()
+    table_rows = connection.execute(
+        """SELECT name FROM sqlite_master
+        WHERE type='table' AND name NOT LIKE 'sqlite_%'"""
+    ).fetchall()
+    references = []
+    for table_row in table_rows:
+        table = table_row["name"] if isinstance(table_row, sqlite3.Row) else table_row[0]
+        columns = connection.execute(
+            f"PRAGMA table_info({table!r})"
+        ).fetchall()
+        for column_row in columns:
+            column = column_row["name"] if isinstance(
+                column_row, sqlite3.Row
+            ) else column_row[1]
+            if column in {
+                "snapshot_id",
+                "matched_snapshot_id",
+                "performance_cursor_snapshot_id",
+                "last_snapshot_id",
+            }:
+                references.append((table, column))
+    unreferenced = []
+    for table, column in references:
+        escaped_table = table.replace('"', '""')
+        escaped_column = column.replace('"', '""')
+        unreferenced.append(
+            f'NOT EXISTS (SELECT 1 FROM "{escaped_table}" '
+            f'WHERE "{escaped_table}"."{escaped_column}"=s.id)'
         )
+    reference_guard = " AND ".join(unreferenced) or "1"
+    rows = connection.execute(
+        f"""SELECT s.id FROM snapshots s
+        WHERE datetime(s.ts)<datetime(?)
+          AND s.id < (
+              SELECT MAX(newer.id) FROM snapshots newer
+              WHERE newer.mint=s.mint
+          )
+          AND {reference_guard}
+        ORDER BY datetime(s.ts),s.id LIMIT ?""",
+        (cutoff, batch_size),
+    ).fetchall()
+    snapshot_ids = [
+        row["id"] if isinstance(row, sqlite3.Row) else row[0]
+        for row in rows
+    ]
+    if not snapshot_ids:
+        return 0
+
+    placeholders = ",".join("?" for _ in snapshot_ids)
+
+    def delete_still_unreferenced():
+        rows = connection.execute(
+            f"""SELECT s.id FROM snapshots s
+            WHERE s.id IN ({placeholders})
+              AND datetime(s.ts)<datetime(?)
+              AND s.id < (
+                  SELECT MAX(newer.id) FROM snapshots newer
+                  WHERE newer.mint=s.mint
+              )
+              AND {reference_guard}""",
+            (*snapshot_ids, cutoff),
+        ).fetchall()
+        ids_to_delete = [
+            row["id"] if isinstance(row, sqlite3.Row) else row[0]
+            for row in rows
+        ]
+        if not ids_to_delete:
+            return 0
+        delete_placeholders = ",".join("?" for _ in ids_to_delete)
         connection.execute(
-            """UPDATE callout_observation_watch_state
-            SET consecutive_failures=?,last_error=?,next_attempt_at=?,
-                updated_at=? WHERE mint=?""",
-            (
-                failures,
-                str(error)[:500],
-                (failed_at + timedelta(seconds=delay)).isoformat(),
-                failed_at.isoformat(),
-                mint,
-            ),
+            f"DELETE FROM snapshots WHERE id IN ({delete_placeholders})",
+            ids_to_delete,
         )
-    if commit:
-        connection.commit()
+        return len(ids_to_delete)
+
+    deleted, _ = run_write_transaction(
+        connection,
+        "prune_unreferenced_snapshots",
+        delete_still_unreferenced,
+        component="collector",
+    )
+    return deleted
+
+
+def _candidate_pump_priority(connection, mint, settings):
+    """Return positive recent price momentum for scheduling priority only."""
+    row = connection.execute(
+        """SELECT ts,market_source_ts,price_return_m5_pct
+        FROM snapshots WHERE mint=? AND found=1
+        ORDER BY ts DESC,id DESC LIMIT 1""",
+        (mint,),
+    ).fetchone()
+    if row is None:
+        return None
+    snapshot_time = _valid_utc_timestamp(row["ts"])
+    source_time = _valid_utc_timestamp(row["market_source_ts"])
+    if snapshot_time is None or source_time is None or source_time > snapshot_time:
+        return None
+    max_age = max(
+        0,
+        int(settings.get("max_market_data_age_seconds", 180)),
+    )
+    if (datetime.now(timezone.utc) - source_time).total_seconds() > max_age:
+        return None
+    change = row["price_return_m5_pct"]
+    threshold = settings.get("volatile_m5_price_change_pct", 10.0)
+    if (
+        not isinstance(change, (int, float)) or isinstance(change, bool)
+        or not math.isfinite(change)
+        or change < float(threshold)
+    ):
+        return None
+    return float(change)
 
 
 def _mark_watch_success(connection, mint, observation_ts):
+    return run_write_transaction(
+        connection,
+        "mark_callout_watch_success",
+        lambda: _mark_watch_success_impl(connection, mint, observation_ts),
+        component="collector",
+    )
+
+
+def _mark_watch_success_impl(connection, mint, observation_ts):
     connection.execute(
         """UPDATE callout_observation_watch_state
         SET last_successful_observation_ts=?,next_attempt_at=NULL,
@@ -580,11 +880,230 @@ def _mark_watch_success(connection, mint, observation_ts):
     )
 
 
+def _callout_observation_watch_mints(connection, now):
+    """Return active pending callouts grouped by mint for outcome sampling."""
+    table = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' "
+        "AND name='automatic_callouts'"
+    ).fetchone()
+    if table is None:
+        return {}
+
+    watched = {}
+    rows = connection.execute(
+        """SELECT snapshot_id,mint,callout_ts,outcome_config_json
+        FROM automatic_callouts
+        WHERE outcome_status='pending'
+        ORDER BY datetime(callout_ts),snapshot_id,mint"""
+    )
+    for row in rows:
+        decision = _valid_utc_timestamp(row["callout_ts"])
+        if decision is None or decision > now:
+            continue
+        try:
+            outcome_config = json.loads(row["outcome_config_json"])
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if not isinstance(outcome_config, dict):
+            continue
+        horizon = outcome_config.get("window_minutes")
+        if (
+            isinstance(horizon, bool)
+            or not isinstance(horizon, (int, float))
+            or not math.isfinite(horizon)
+            or horizon <= 0
+            or now >= decision + timedelta(minutes=horizon)
+        ):
+            continue
+        mint = row["mint"]
+        if not isinstance(mint, str) or not mint:
+            continue
+        watched.setdefault(mint, []).append(
+            {
+                "snapshot_id": row["snapshot_id"],
+                "decision_ts": row["callout_ts"],
+                "horizon_minutes": horizon,
+            }
+        )
+    return watched
+
+
+def _ensure_watch_state(connection, mint, decision_ts, now):
+    """Create watch state without overwriting an existing sampling history."""
+    run_write_transaction(
+        connection,
+        "ensure_callout_watch_state",
+        lambda: _ensure_watch_state_impl(
+            connection, mint, decision_ts, now
+        ),
+        component="collector",
+    )
+
+
+def _ensure_callout_watch_states(connection, watched_mints, now):
+    if not watched_mints:
+        return
+
+    def persist():
+        for mint, records in watched_mints.items():
+            _ensure_watch_state_impl(
+                connection,
+                mint,
+                min(records, key=lambda record: record["decision_ts"])[
+                    "decision_ts"
+                ],
+                now,
+            )
+
+    run_write_transaction(
+        connection,
+        "ensure_callout_watch_states",
+        persist,
+        component="collector",
+    )
+
+
+def _ensure_watch_state_impl(connection, mint, decision_ts, now):
+    now_ts = now.isoformat()
+    connection.execute(
+        """INSERT OR IGNORE INTO callout_observation_watch_state
+        (mint,decision_ts,last_requested_at,updated_at)
+        VALUES (?,?,?,?)""",
+        (mint, decision_ts, "", now_ts),
+    )
+    existing = connection.execute(
+        "SELECT decision_ts FROM callout_observation_watch_state WHERE mint=?",
+        (mint,),
+    ).fetchone()
+    existing_ts = (
+        _valid_utc_timestamp(existing["decision_ts"])
+        if existing is not None else None
+    )
+    requested_ts = _valid_utc_timestamp(decision_ts)
+    if requested_ts is not None and (
+        existing_ts is None or requested_ts < existing_ts
+    ):
+        connection.execute(
+            """UPDATE callout_observation_watch_state
+            SET decision_ts=?,updated_at=? WHERE mint=?""",
+            (decision_ts, now_ts, mint),
+        )
+
+
+def _mark_watch_request(connection, mints, requested_at):
+    """Persist request time and clear an obsolete retry schedule."""
+    run_write_transaction(
+        connection,
+        "mark_callout_watch_request",
+        lambda: _mark_watch_request_impl(connection, mints, requested_at),
+        component="collector",
+    )
+
+
+def _mark_watch_request_impl(connection, mints, requested_at):
+    requested_ts = requested_at.isoformat()
+    connection.executemany(
+        """UPDATE callout_observation_watch_state
+        SET last_requested_at=?,next_attempt_at=NULL,updated_at=?
+        WHERE mint=?""",
+        ((requested_ts, requested_ts, mint) for mint in mints),
+    )
+
+
+def _mark_watch_failure(
+    connection, mints, failed_at, error, settings, *, commit=True,
+):
+    """Schedule bounded exponential retries without changing success time."""
+    base_delay = settings.get(
+        "observation_retry_base_seconds",
+        CALL_OUTCOME_OBSERVATION_RETRY_BASE_SECONDS,
+    )
+    max_delay = settings.get(
+        "observation_retry_max_seconds",
+        CALL_OUTCOME_OBSERVATION_RETRY_MAX_SECONDS,
+    )
+    if (
+        isinstance(base_delay, bool)
+        or not isinstance(base_delay, int)
+        or base_delay < 1
+        or isinstance(max_delay, bool)
+        or not isinstance(max_delay, int)
+        or max_delay < 1
+    ):
+        raise ValueError("watch retry delays must be positive integers")
+    def persist():
+        failed_ts = failed_at.isoformat()
+        for mint in mints:
+            row = connection.execute(
+                """SELECT consecutive_failures
+                FROM callout_observation_watch_state WHERE mint=?""",
+                (mint,),
+            ).fetchone()
+            failures = (row["consecutive_failures"] if row is not None else 0) + 1
+            delay = min(max_delay, base_delay * (2 ** min(failures - 1, 30)))
+            retry_ts = (failed_at + timedelta(seconds=delay)).isoformat()
+            connection.execute(
+                """UPDATE callout_observation_watch_state
+                SET next_attempt_at=?,consecutive_failures=?,last_error=?,
+                    updated_at=? WHERE mint=?""",
+                (retry_ts, failures, str(error)[:500], failed_ts, mint),
+            )
+
+    if commit:
+        run_write_transaction(
+            connection,
+            "mark_callout_watch_failure",
+            persist,
+            component="collector",
+        )
+    else:
+        persist()
+
+
 def _persist_mint_snapshot(
     connection, mint, cycle_ts, pairs, feature_settings, watched,
     watch_settings, source_observation=None,
 ):
+    profile = {}
+    started = time.monotonic()
+    try:
+        return _persist_mint_snapshot_impl(
+            connection, mint, cycle_ts, pairs, feature_settings, watched,
+            watch_settings, source_observation, profile,
+        )
+    finally:
+        total_ms = (time.monotonic() - started) * 1000
+        diagnostics_enabled = (
+            os.getenv("HUNTER_SQLITE_WRITE_DIAGNOSTICS", "")
+            .strip().lower() in {"1", "true", "yes", "on"}
+        )
+        if (
+            total_ms >= SQLITE_SLOW_WRITE_SECONDS * 1000
+            or diagnostics_enabled
+        ):
+            LOGGER.info(
+                "collector_snapshot_profile mint=%s total_ms=%.3f "
+                "snapshot_write_ms=%.3f selection_ms=%.3f "
+                "history_query_ms=%.3f metric_derivation_ms=%.3f "
+                "history_rows=%s snapshot_insert_ms=%.3f "
+                "collection_status_ms=%.3f",
+                mint, total_ms,
+                profile.get("snapshot_write_ms", 0.0),
+                profile.get("selection_ms", 0.0),
+                profile.get("history_query_ms", 0.0),
+                profile.get("metric_derivation_ms", 0.0),
+                profile.get("history_rows", 0),
+                profile.get("snapshot_insert_ms", 0.0),
+                profile.get("collection_status_ms", 0.0),
+            )
+
+
+def _persist_mint_snapshot_impl(
+    connection, mint, cycle_ts, pairs, feature_settings, watched,
+    watch_settings, source_observation, profile,
+):
     source_observation = source_observation or {}
+    snapshot_started = time.monotonic()
     snapshot = write_snapshot(
         connection, mint, cycle_ts, pairs, feature_settings,
         source_outcome=source_observation.get("outcome"),
@@ -592,7 +1111,9 @@ def _persist_mint_snapshot(
         source_http_status=source_observation.get("http_status"),
         source_error=source_observation.get("error"),
         source_details=source_observation.get("details"),
+        _profile=profile,
     )
+    profile["snapshot_write_ms"] = (time.monotonic() - snapshot_started) * 1000
     if snapshot is not None and source_observation:
         snapshot_id = snapshot[0]
         source_row = connection.execute(
@@ -613,6 +1134,7 @@ def _persist_mint_snapshot(
             status_details["previous_observation_freshness"] = (
                 "not_refreshed_by_this_attempt"
             )
+        status_started = time.monotonic()
         _persist_collection_status(
             connection,
             "dexscreener",
@@ -632,6 +1154,9 @@ def _persist_mint_snapshot(
             error=source_observation.get("error"),
             details=status_details,
         )
+        profile["collection_status_ms"] = (
+            time.monotonic() - status_started
+        ) * 1000
     if not watched:
         return snapshot, False
     snapshot_id = snapshot[0] if snapshot is not None else None
@@ -645,7 +1170,7 @@ def _persist_mint_snapshot(
         else None
     )
     if row is not None and _observation_is_usable(row):
-        _mark_watch_success(connection, mint, row["market_source_ts"])
+        _mark_watch_success_impl(connection, mint, row["market_source_ts"])
         return snapshot, True
     _mark_watch_failure(
         connection,
@@ -661,41 +1186,20 @@ def _persist_mint_snapshot(
 def _persist_mint_snapshot_with_retry(
     connection, persist, *, mint, pass_started_at,
 ):
-    max_attempts = 3
-    for attempt in range(1, max_attempts + 1):
-        try:
-            connection.execute("BEGIN IMMEDIATE")
-            connection.execute("SAVEPOINT snapshot_mint")
-            result = persist()
-            connection.execute("RELEASE SAVEPOINT snapshot_mint")
-            connection.commit()
-            return result, attempt - 1
-        except sqlite3.OperationalError as error:
-            connection.rollback()
-            if not is_sqlite_lock_error(error):
-                raise
-            error.hunter_snapshot_retry_attempts = attempt - 1
-            if attempt == max_attempts:
-                LOGGER.error(
-                    "sqlite_write_failed component=collector "
-                    "operation=persist_snapshot pid=%s mint=%s error=%s "
-                    "retry_count=%s/%s",
-                    os.getpid(), mint, error,
-                    attempt - 1, max_attempts - 1,
-                )
-                raise
-            log_cycle_exception(
-                "sqlite_write_retry component=collector "
-                "operation=persist_snapshot "
-                f"pid={os.getpid()} "
-                f"pass_started_at={pass_started_at} mint={mint} "
-                f"error={error} retry_count={attempt}/{max_attempts - 1}"
-            )
-            time.sleep(0.05 * (2 ** (attempt - 1)))
-        except Exception:
-            connection.rollback()
-            raise
-    raise RuntimeError("Snapshot persistence retry loop ended unexpectedly.")
+    try:
+        return run_write_transaction(
+            connection,
+            "persist_snapshot",
+            persist,
+            component="collector",
+            max_attempts=3,
+            base_delay=0.05,
+        )
+    except sqlite3.OperationalError as error:
+        error.hunter_snapshot_retry_attempts = getattr(
+            error, "hunter_retry_count", 0
+        )
+        raise
 
 
 def _watch_mint_is_due(
@@ -714,6 +1218,13 @@ def _watch_mint_is_due(
     return needs_first_observation or (
         successful_at is not None
         and (now - successful_at).total_seconds() >= interval_seconds
+    )
+
+
+def _timing_hold_is_due(next_observation_at, now):
+    due_at = _valid_utc_timestamp(next_observation_at)
+    return due_at is not None and due_at <= now + timedelta(
+        seconds=COLLECTOR_POLL_INTERVAL_SECONDS
     )
 
 
@@ -742,6 +1253,10 @@ def _select_due_mints(
     return selected_watched, selected_regular
 
 
+def _select_timing_hold_mints(timing_hold_due, priority_capacity):
+    return timing_hold_due[:max(0, priority_capacity)]
+
+
 def _valid_observation_times(connection, mint, decision_ts):
     rows = connection.execute(
         """SELECT market_source_ts,price_usd,market_cap_usd,found
@@ -758,6 +1273,8 @@ def _valid_observation_times(connection, mint, decision_ts):
 
 
 def _check_watch_coverage(connection, watch_candidates, now, settings):
+    coverage_updates = []
+    successful_updates = []
     for mint, records in watch_candidates.items():
         reports = []
         latest_observation = None
@@ -798,24 +1315,44 @@ def _check_watch_coverage(connection, watch_candidates, now, settings):
             if report["status"] == "gap_exceeded"
         ]
         if breached:
-            connection.execute(
-                """UPDATE callout_observation_watch_state
-                SET coverage_status='gap_exceeded',coverage_reason=?,updated_at=?
-                WHERE mint=? AND coverage_status!='gap_exceeded'""",
+            coverage_updates.append(
                 (
                     json.dumps(breached, separators=(",", ":")),
                     now.isoformat(),
                     mint,
-                ),
+                )
             )
         if latest_observation is not None:
-            _mark_watch_success(
-                connection, mint, latest_observation.isoformat()
+            successful_updates.append(
+                (latest_observation.isoformat(), mint)
             )
-    connection.commit()
+
+    # Evaluate all observation gaps before opening a write transaction. The
+    # reads and gap calculations can scale with the number of pending callouts;
+    # keep only the final state updates inside the coordinated writer lock.
+    if coverage_updates or successful_updates:
+        def persist_coverage():
+            for reason_json, updated_at, mint in coverage_updates:
+                connection.execute(
+                    """UPDATE callout_observation_watch_state
+                    SET coverage_status='gap_exceeded',coverage_reason=?,updated_at=?
+                    WHERE mint=? AND coverage_status!='gap_exceeded'""",
+                    (reason_json, updated_at, mint),
+                )
+            for successful_at, mint in successful_updates:
+                _mark_watch_success(connection, mint, successful_at)
+
+        run_write_transaction(
+            connection,
+            "persist_callout_watch_coverage",
+            persist_coverage,
+            component="collector",
+        )
 
 
-def pair_market_values(connection, mint, pair, ts, feature_settings):
+def pair_market_values(
+    connection, mint, pair, ts, feature_settings, *, _profile=None,
+):
     """Attach Hunter's collection timestamp, not an unverified provider time."""
     txns = pair.get("txns")
     txns = txns if isinstance(txns, dict) else {}
@@ -831,22 +1368,37 @@ def pair_market_values(connection, mint, pair, ts, feature_settings):
         "fdv_usd": numeric_value(pair.get("fdv")),
         "volume_m5_usd": numeric_value(volume.get("m5")),
         "volume_h1_usd": numeric_value(volume.get("h1")),
+        "volume_h4_usd": numeric_value(volume.get("h4")),
         "volume_h6_usd": numeric_value(volume.get("h6")),
         "volume_h24_usd": numeric_value(volume.get("h24")),
         "price_change_m5_pct": numeric_value(price_change.get("m5")),
         "price_change_h1_pct": numeric_value(price_change.get("h1")),
+        "price_change_h4_pct": numeric_value(price_change.get("h4")),
         "price_change_h6_pct": numeric_value(price_change.get("h6")),
         "price_change_h24_pct": numeric_value(price_change.get("h24")),
         "buys_h1": integer_value((txns.get("h1") or {}).get("buys"))
         if isinstance(txns.get("h1"), dict) else None,
         "sells_h1": integer_value((txns.get("h1") or {}).get("sells"))
         if isinstance(txns.get("h1"), dict) else None,
+        "buys_m5": integer_value((txns.get("m5") or {}).get("buys"))
+        if isinstance(txns.get("m5"), dict) else None,
+        "sells_m5": integer_value((txns.get("m5") or {}).get("sells"))
+        if isinstance(txns.get("m5"), dict) else None,
+        "buys_h24": integer_value((txns.get("h24") or {}).get("buys"))
+        if isinstance(txns.get("h24"), dict) else None,
+        "sells_h24": integer_value((txns.get("h24") or {}).get("sells"))
+        if isinstance(txns.get("h24"), dict) else None,
+        "buys_h4": integer_value((txns.get("h4") or {}).get("buys"))
+        if isinstance(txns.get("h4"), dict) else None,
+        "sells_h4": integer_value((txns.get("h4") or {}).get("sells"))
+        if isinstance(txns.get("h4"), dict) else None,
         "buys_h6": integer_value((txns.get("h6") or {}).get("buys"))
         if isinstance(txns.get("h6"), dict) else None,
         "sells_h6": integer_value((txns.get("h6") or {}).get("sells"))
         if isinstance(txns.get("h6"), dict) else None,
         "txns_m5": None,
         "txns_h1": None,
+        "txns_h4": None,
         "txns_h6": None,
         "txns_h24": None,
         "liquidity_to_market_cap": None,
@@ -878,14 +1430,17 @@ def pair_market_values(connection, mint, pair, ts, feature_settings):
         "gt_buyers_h6": None,
         "gt_sellers_h6": None,
         "gt_stats_observed_at": None,
-        "market_source": "dexscreener",
-        "market_source_ts": ts,
+        "market_source": str(pair.get("_provider") or "dexscreener"),
+        "market_source_ts": str(
+            pair.get("_provider_response_received_at") or ts
+        ),
         "market_data_status": None,
         "market_coverage_json": None,
     }
     for period, target in (
         ("m5", "txns_m5"),
         ("h1", "txns_h1"),
+        ("h4", "txns_h4"),
         ("h6", "txns_h6"),
         ("h24", "txns_h24"),
     ):
@@ -912,6 +1467,7 @@ def pair_market_values(connection, mint, pair, ts, feature_settings):
 
     pair_address = pair.get("pairAddress")
     history = []
+    history_started = time.monotonic()
     if isinstance(pair_address, str) and pair_address:
         history = connection.execute(
             """SELECT ts, price_usd, liquidity_usd, volume_h1_usd
@@ -921,11 +1477,17 @@ def pair_market_values(connection, mint, pair, ts, feature_settings):
             LIMIT 1500""",
             (mint, pair_address),
         ).fetchall()
+    if _profile is not None:
+        _profile["history_query_ms"] = (
+            time.monotonic() - history_started
+        ) * 1000
+        _profile["history_rows"] = len(history)
+    metric_started = time.monotonic()
     history.reverse()
     derived = derive_market_metrics(
         {
             "ts": ts,
-            "price_usd": numeric_value(pair.get("priceUsd")),
+            "price_usd": parse_price_usd(pair),
             "liquidity_usd": numeric_value(liquidity.get("usd")),
             "market_cap_usd": values["market_cap_usd"],
             "volume_m5_usd": values["volume_m5_usd"],
@@ -936,9 +1498,13 @@ def pair_market_values(connection, mint, pair, ts, feature_settings):
         history,
         feature_settings,
     )
+    if _profile is not None:
+        _profile["metric_derivation_ms"] = (
+            time.monotonic() - metric_started
+        ) * 1000
     values.update(derived)
     required_values = (
-        numeric_value(pair.get("priceUsd")),
+        parse_price_usd(pair),
         numeric_value(liquidity.get("usd")),
         values["market_cap_usd"],
     )
@@ -948,8 +1514,9 @@ def pair_market_values(connection, mint, pair, ts, feature_settings):
         )
         else "partial"
     )
+    provider_name = str(pair.get("_provider") or "dexscreener")
     provider_coverage = {
-        "price_usd": numeric_value(pair.get("priceUsd")),
+        "price_usd": parse_price_usd(pair),
         "liquidity_usd": numeric_value(liquidity.get("usd")),
         "legacy_mcap": numeric_value(parse_mcap(pair)),
         "market_cap_usd": values["market_cap_usd"],
@@ -957,39 +1524,65 @@ def pair_market_values(connection, mint, pair, ts, feature_settings):
         "token_age_minutes": values["token_age_minutes"],
         "pair_created_at_ms": pair_created_at_ms,
     }
+    if provider_name == "solana_tracker":
+        provider_coverage.update({
+            "provider_response_received_at": pair.get(
+                "_provider_response_received_at"
+            ),
+            "market_stats_status": pair.get("_provider_stats_status"),
+            "market_stats_error": pair.get("_provider_stats_error"),
+            "fdv_calculation": pair.get("_fdv_method"),
+        })
     provider_fields = (
         "volume_m5_usd",
         "volume_h1_usd",
+        "volume_h4_usd",
         "volume_h6_usd",
         "volume_h24_usd",
         "price_change_m5_pct",
         "price_change_h1_pct",
+        "price_change_h4_pct",
         "price_change_h6_pct",
         "price_change_h24_pct",
         "buys_h1",
         "sells_h1",
+        "buys_m5",
+        "sells_m5",
+        "buys_h24",
+        "sells_h24",
+        "buys_h4",
+        "sells_h4",
         "buys_h6",
         "sells_h6",
         "txns_m5",
         "txns_h1",
+        "txns_h4",
         "txns_h6",
         "txns_h24",
     )
     provider_coverage.update(
         {name: values[name] for name in provider_fields}
     )
+    unsupported_fields = []
+    if provider_name == "solana_tracker":
+        unsupported_fields.extend(
+            name for name in (
+                "volume_h6_usd", "price_change_h6_pct", "buys_h6",
+                "sells_h6", "txns_h6",
+            ) if values.get(name) is None
+        )
     present_fields = [
         name for name, value in provider_coverage.items() if value is not None
     ]
     values["market_coverage_json"] = json.dumps(
         {
-            "provider": "dexscreener",
+        "provider": provider_name,
             "present_fields": present_fields,
             "missing_fields": [
                 name for name, value in provider_coverage.items()
                 if value is None
             ],
-            "unsupported_fields": [],
+            "unsupported_fields": unsupported_fields,
             "derived_fields_present": [
                 name for name in (
                     "pool_age_minutes",
@@ -1038,6 +1631,13 @@ def snapshot_pass(
     watch_settings = watch_settings or _load_watch_settings()
     started = time.monotonic()
     started_at = utc_now()
+    stage_seconds = {
+        "candidate_scheduling": 0.0,
+        "provider_fetch": 0.0,
+        "snapshot_persistence": 0.0,
+    }
+    scheduling_started = time.monotonic()
+    timing_settings = _callout_timing_settings()
     connection = None
     candidate_count = 0
     due_count = 0
@@ -1064,7 +1664,17 @@ def snapshot_pass(
     callout_watch_requested = 0
     callout_watch_observed = 0
     callout_watch_failed = 0
+    scheduled_migrations = 0
+    scheduled_callout_watches = 0
+    scheduled_priority_candidates = 0
+    scheduled_regular_candidates = 0
+    skipped_migrations_capacity = 0
+    skipped_priority_capacity = 0
+    skipped_regular_capacity = 0
+    dormant_below_market_cap = 0
+    snapshots_pruned = 0
     new_pool_snapshots = []
+    priority_migration_snapshot_returned = False
 
     def make_result(pass_status, pass_reason):
         finished_at = time.monotonic()
@@ -1096,6 +1706,7 @@ def snapshot_pass(
                     "reason": pass_reason if deferred_mints else None,
                 },
             },
+            "stage_seconds": dict(stage_seconds),
             "dex_requests": dex_requests,
             "dex_empty_batches": dex_empty_batches,
             "dex_429_count": dex_429_count,
@@ -1107,16 +1718,26 @@ def snapshot_pass(
             "callout_watch_requested": callout_watch_requested,
             "callout_watch_observed": callout_watch_observed,
             "callout_watch_failed": callout_watch_failed,
+            "scheduled_migrations": scheduled_migrations,
+            "scheduled_callout_watches": scheduled_callout_watches,
+            "scheduled_priority_candidates": scheduled_priority_candidates,
+            "scheduled_regular_candidates": scheduled_regular_candidates,
+            "skipped_migrations_capacity": skipped_migrations_capacity,
+            "skipped_priority_capacity": skipped_priority_capacity,
+            "skipped_regular_capacity": skipped_regular_capacity,
+            "dormant_below_market_cap": dormant_below_market_cap,
+            "snapshots_pruned": snapshots_pruned,
             "new_pool_snapshots": new_pool_snapshots,
             "snapshot_pass_seconds": finished_at - started,
             "finished_at": finished_at,
         }
 
     try:
-        connection = sqlite3.connect(db_path, timeout=60)
+        connection = connect(db_path)
         connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA busy_timeout = 60000")
-        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute(
+            f"PRAGMA busy_timeout = {SQLITE_RUNTIME_BUSY_TIMEOUT_MS}"
+        )
         watch_state_ready = connection.execute(
             """SELECT 1 FROM sqlite_master
             WHERE type='table' AND name='callout_observation_watch_state'"""
@@ -1127,6 +1748,13 @@ def snapshot_pass(
                 "collector outcome scheduling."
             )
         now = datetime.now(timezone.utc)
+        snapshots_pruned = _prune_unreferenced_snapshots(
+            connection, now, timing_settings
+        )
+        # Keep retention cleanup atomic, but do not hold its writer transaction
+        # open while the full candidate scheduling pass runs.
+        if connection.in_transaction:
+            connection.commit()
         pending_migration_mints = _enqueue_pending_migration_candidates(
             connection, now
         )
@@ -1137,34 +1765,74 @@ def snapshot_pass(
                 FROM pumpportal_migration_event_inbox
                 WHERE processing_status='pending' AND mint IS NOT NULL
                   AND (next_discovery_at IS NULL
-                       OR datetime(next_discovery_at)<=datetime(?))""",
+                       OR datetime(next_discovery_at)<=datetime(?))
+                  AND NOT EXISTS (
+                    SELECT 1 FROM snapshots market
+                    WHERE market.mint=pumpportal_migration_event_inbox.mint
+                      AND (
+                        market.pair_address=pumpportal_migration_event_inbox.pool
+                        OR (
+                          market.market_source='solana_tracker'
+                          AND EXISTS (
+                            SELECT 1 FROM migration_enrichment_jobs job
+                            WHERE job.event_id=pumpportal_migration_event_inbox.event_id
+                              AND job.market_pool_id=market.pair_address
+                          )
+                        )
+                      )
+                      AND market.found=1
+                      AND market.market_source='solana_tracker'
+                      AND datetime(market.ts)>=
+                          datetime(pumpportal_migration_event_inbox.received_at)
+                  )""",
+                (now.isoformat(),),
+            )
+        }
+        migration_due_priority = {
+            row["mint"]: row["latest_received_at"]
+            for row in connection.execute(
+                """SELECT mint,MAX(received_at) AS latest_received_at
+                FROM pumpportal_migration_event_inbox
+                WHERE processing_status='pending' AND mint IS NOT NULL
+                  AND (next_discovery_at IS NULL
+                       OR datetime(next_discovery_at)<=datetime(?))
+                GROUP BY mint""",
                 (now.isoformat(),),
             )
         }
         candidates = connection.execute(
-            "SELECT mint, last_pool_seen_at FROM candidates"
+            "SELECT mint, first_seen_at, last_pool_seen_at FROM candidates"
         ).fetchall()
         candidate_count = len(candidates)
-        excluded_mints = {
-            row[0] for row in connection.execute(
-                "SELECT mint FROM candidate_tracking_exclusions"
+        timing_holds = {
+            row["mint"]: row["next_observation_at"]
+            for row in connection.execute(
+                "SELECT mint,next_observation_at FROM callout_timing_holds"
             )
         }
+        migration_event_priority = {
+            row["mint"]: row["received_at"]
+            for row in connection.execute(
+                """SELECT mint,MAX(received_at) AS received_at
+                FROM pumpportal_migration_event_inbox
+                WHERE processing_status='pending' AND mint IS NOT NULL
+                GROUP BY mint"""
+            )
+        }
+        # Verified migration candidates must preempt every regular candidate,
+        # including candidates that were already in the active queue when the
+        # migration stream delivered its event.
         candidates.sort(
-            key=lambda candidate: candidate[1] or "",
-            reverse=True,
+            key=lambda candidate: (
+                migration_event_priority.get(candidate[0]) is None,
+                migration_event_priority.get(candidate[0])
+                or candidate[2] or candidate[1] or "",
+                candidate[0],
+            ),
         )
         watched_mints = _callout_observation_watch_mints(connection, now)
         callout_watch_mints = len(watched_mints)
-        for mint, records in watched_mints.items():
-            _ensure_watch_state(
-                connection,
-                mint,
-                min(records, key=lambda record: record["decision_ts"])[
-                    "decision_ts"
-                ],
-                now,
-            )
+        _ensure_callout_watch_states(connection, watched_mints, now)
         _check_watch_coverage(
             connection, watched_mints, now, watch_settings
         )
@@ -1178,17 +1846,84 @@ def snapshot_pass(
         }
         watched_due = []
         regular_due = []
+        accelerated_due = []
         due_migration_mints = []
-        for mint, last_pool_seen_at in candidates:
+        pre_pool_due = []
+        timing_hold_due = []
+        timing_hold_watched_due = set()
+        migration_queue_check_at = time.monotonic()
+        for mint, first_seen_at, last_pool_seen_at in candidates:
             if stop_event.is_set():
                 break
+            if time.monotonic() >= migration_queue_check_at:
+                migration_queue_check_at = time.monotonic() + 1.0
+                refresh_now = datetime.now(timezone.utc)
+                fresh_migration_rows = connection.execute(
+                    """SELECT mint,MAX(received_at) AS received_at
+                    FROM pumpportal_migration_event_inbox
+                    WHERE processing_status='pending' AND mint IS NOT NULL
+                      AND (next_discovery_at IS NULL
+                           OR datetime(next_discovery_at)<=datetime(?))
+                      AND NOT EXISTS (
+                        SELECT 1 FROM snapshots market
+                        WHERE market.mint=pumpportal_migration_event_inbox.mint
+                          AND (
+                            market.pair_address=pumpportal_migration_event_inbox.pool
+                            OR (
+                              market.market_source='solana_tracker'
+                              AND EXISTS (
+                                SELECT 1 FROM migration_enrichment_jobs job
+                                WHERE job.event_id=pumpportal_migration_event_inbox.event_id
+                                  AND job.market_pool_id=market.pair_address
+                              )
+                            )
+                          )
+                          AND market.found=1
+                          AND market.market_source='solana_tracker'
+                          AND datetime(market.ts)>=
+                              datetime(pumpportal_migration_event_inbox.received_at)
+                      )
+                    GROUP BY mint
+                    ORDER BY received_at DESC,mint""",
+                    (refresh_now.isoformat(),),
+                ).fetchall()
+                newly_due_migrations = [
+                    row for row in fresh_migration_rows
+                    if row["mint"] not in migration_due_mints
+                ]
+                if newly_due_migrations:
+                    _enqueue_pending_migration_candidates(
+                        connection, refresh_now
+                    )
+                    migration_due_mints.update(
+                        row["mint"] for row in newly_due_migrations
+                    )
+                    for row in newly_due_migrations:
+                        migration_due_priority[row["mint"]] = row["received_at"]
+                    # Stop spending time classifying ordinary candidates;
+                    # the fetch phase will put these migrations first.
+                    break
             watched = mint in watched_mints
-            if mint in pending_migration_mints:
+            pending_migration = mint in migration_event_priority
+            # Only active post-callout outcome watches may continue beyond a
+            # candidate's one-hour/$100k tracking cutoff.
+            if not watched and _candidate_tracking_stop_reason(
+                connection, mint, now
+            ):
+                continue
+            if mint in timing_holds and _timing_hold_is_due(
+                timing_holds[mint], now
+            ) and not pending_migration:
+                timing_hold_due.append(mint)
+                if watched:
+                    timing_hold_watched_due.add(mint)
+                continue
+            if pending_migration:
                 if mint in migration_due_mints:
                     due_migration_mints.append(mint)
-                continue
-            if mint in excluded_mints and not watched:
-                skipped_excluded += 1
+                # Pending migrations bypass ordinary age, cap, cooldown,
+                # timing-hold, watch, and exclusion scheduling. They still
+                # must receive an exact-mint market snapshot before callout.
                 continue
             if watched:
                 state = watch_state.get(mint)
@@ -1223,17 +1958,53 @@ def snapshot_pass(
                         )
                     )
                 continue
+            retry_delay = _dexscreener_failure_retry_delay(connection, mint)
+            if retry_delay is not None:
+                latest = connection.execute(
+                    "SELECT ts FROM snapshots WHERE mint=? "
+                    "ORDER BY ts DESC,id DESC LIMIT 1",
+                    (mint,),
+                ).fetchone()
+                last_attempt = (
+                    _valid_utc_timestamp(latest["ts"])
+                    if latest is not None else None
+                )
+                if (
+                    last_attempt is None
+                    or (now - last_attempt).total_seconds() >= retry_delay
+                ):
+                    accelerated_due.append(mint)
+                continue
+            if mint in timing_holds:
+                continue
+            if last_pool_seen_at is None:
+                first_seen = _valid_utc_timestamp(first_seen_at)
+                if first_seen is None:
+                    continue
+                interval = max(
+                    1,
+                    int(timing_settings.get(
+                            "pre_pool_observation_interval_seconds", 15
+                    )),
+                )
             else:
-                if last_pool_seen_at is None:
+                pool_seen_at = _valid_utc_timestamp(last_pool_seen_at)
+                if pool_seen_at is None:
                     continue
-                pool_seen_at = datetime.fromisoformat(last_pool_seen_at)
                 age = (now - pool_seen_at).total_seconds()
-                if 0 <= age < 30 * 60:
+                if _candidate_needs_fast_observation(
+                    connection, mint, timing_settings
+                ):
+                    interval = max(
+                        1,
+                        int(timing_settings.get(
+                            "accelerated_observation_interval_seconds", 60
+                        )),
+                    )
+                elif 0 <= age < 30 * 60:
                     interval = 60
-                elif 30 * 60 <= age < 6 * 60 * 60:
-                    interval = 5 * 60
                 else:
-                    continue
+                    interval = 5 * 60
             latest = connection.execute(
                 "SELECT ts FROM snapshots WHERE mint = ? ORDER BY ts DESC LIMIT 1",
                 (mint,),
@@ -1242,63 +2013,341 @@ def snapshot_pass(
                 now - datetime.fromisoformat(latest[0])
             ).total_seconds() >= interval
             if latest_is_due:
-                regular_due.append(mint)
+                if last_pool_seen_at is None:
+                    pre_pool_due.append(mint)
+                elif _candidate_needs_fast_observation(
+                    connection, mint, timing_settings
+                ):
+                    accelerated_due.append(mint)
+                else:
+                    regular_due.append(mint)
 
         watched_due.sort(key=lambda item: (item[0], item[1], item[2]))
-        callout_watch_due = len(watched_due)
-        maximum_per_pass = 1500
-        due_count = len(watched_due) + len(regular_due) + len(due_migration_mints)
-        migration_due_mints = set(due_migration_mints)
-        selected_watched_due, selected_regular_due = _select_due_mints(
-            watched_due,
-            regular_due,
-            max(0, maximum_per_pass - len(migration_due_mints)),
-            watch_settings["ordinary_mint_reserve_per_pass"],
+        pump_priorities = {
+            mint: _candidate_pump_priority(connection, mint, timing_settings)
+            for mint in accelerated_due
+        }
+
+        def pump_priority_key(mint):
+            priority = pump_priorities[mint]
+            return (priority is None, -(priority or 0.0))
+
+        accelerated_due.sort(key=pump_priority_key)
+        due_migration_mints = sorted(
+            set(due_migration_mints),
+            key=lambda mint: (
+                migration_due_priority.get(mint) or "",
+                mint,
+            ),
+            reverse=True,
         )
-        callout_watch_selected = len(selected_watched_due)
+        callout_watch_due = len(watched_due) + len(timing_hold_watched_due)
+        maximum_per_pass = min(
+            1500,
+            max(1, int(timing_settings.get("maximum_per_pass", 1500))),
+        )
+        migration_count = len(due_migration_mints)
+        due_count = (
+            len(watched_due) + len(regular_due) + len(accelerated_due)
+            + len(pre_pool_due) + len(timing_hold_due)
+            + migration_count
+        )
+        migration_limit = min(MIGRATION_FIRST_BATCH_SIZE, maximum_per_pass)
+        selected_migrations = due_migration_mints[:migration_limit]
+        remaining_after_migration = max(
+            0, maximum_per_pass - len(selected_migrations)
+        )
+        ordinary_reserve = max(
+            0,
+            int(watch_settings.get(
+                "ordinary_mint_reserve_per_pass",
+                ORDINARY_MINT_RESERVE_PER_PASS,
+            )),
+        )
+        regular_reserve = min(
+            len(regular_due),
+            ordinary_reserve,
+            maximum_per_pass // 5,
+        )
+        selected_timing_holds = _select_timing_hold_mints(
+            timing_hold_due, remaining_after_migration
+        )
+        priority_capacity = max(
+            0,
+            remaining_after_migration - regular_reserve
+            - len(selected_timing_holds),
+        )
+        selected_watched_due, selected_accelerated_due = _select_due_mints(
+            watched_due,
+            pre_pool_due + accelerated_due,
+            priority_capacity,
+            0,
+        )
+        remaining_capacity = max(
+            0, maximum_per_pass - len(selected_migrations)
+            - len(selected_timing_holds) - len(selected_watched_due)
+            - len(selected_accelerated_due)
+        )
+        selected_regular_due = regular_due[:remaining_capacity]
+        unselected_migrations = due_migration_mints[len(selected_migrations):]
+        spare_capacity = max(
+            0,
+            maximum_per_pass - len(selected_migrations)
+            - len(selected_timing_holds)
+            - len(selected_watched_due) - len(selected_accelerated_due)
+            - len(selected_regular_due),
+        )
+        if spare_capacity and unselected_migrations:
+            selected_migrations.extend(
+                unselected_migrations[:spare_capacity]
+            )
+        scheduled_migrations = len(selected_migrations)
+        scheduled_priority_candidates = (
+            len(selected_timing_holds) + len(selected_accelerated_due)
+        )
+        scheduled_regular_candidates = len(selected_regular_due)
+        skipped_migrations_capacity = max(
+            0, migration_count - scheduled_migrations
+        )
+        skipped_priority_capacity = max(
+            0,
+            len(timing_hold_due) + len(pre_pool_due) + len(accelerated_due)
+            - scheduled_priority_candidates,
+        )
+        skipped_regular_capacity = max(
+            0, len(regular_due) - scheduled_regular_candidates
+        )
+        callout_watch_selected = (
+            len(selected_watched_due)
+            + len(set(selected_timing_holds) & timing_hold_watched_due)
+        )
+        scheduled_callout_watches = callout_watch_selected
         callout_watch_skipped_due_to_cap = max(
             0, callout_watch_due - callout_watch_selected
         )
         due = (
-            selected_watched_due
-            + sorted(migration_due_mints)
+            selected_migrations
+            + selected_timing_holds
+            + selected_watched_due
+            + selected_accelerated_due
             + selected_regular_due
         )
         due = due[:maximum_per_pass]
+        scheduled_migration_mints = set(selected_migrations)
         scheduled_mints = len(due)
         skipped_not_due = max(
             0, candidate_count - due_count - skipped_excluded
         )
         skipped_capacity = max(0, due_count - scheduled_mints)
+        # Candidate/watch scheduling above performs writes. Commit them before
+        # any provider request so SQLite's writer lock is not held over I/O.
+        connection.commit()
+        stage_seconds["candidate_scheduling"] = (
+            time.monotonic() - scheduling_started
+        )
         if time.monotonic() < dex_pause_state["paused_until"]:
             deferred_mints = scheduled_mints
             return make_result("deferred", "dexscreener_cooldown")
 
         cycle_ts = utc_now()
         with httpx.Client(timeout=20.0, follow_redirects=True) as client:
-            for offset in range(0, len(due), 30):
+            pending_queue = list(due)
+            attempted_mints = set()
+            known_migration_mints = set(migration_event_priority)
+            next_candidate_priority_refresh = time.monotonic()
+            while True:
                 if stop_event.is_set():
                     break
-                batch = due[offset:offset + 30]
+                # Migrations can arrive while this pass is draining a large
+                # ordinary queue. Re-read the durable inbox between provider
+                # batches so a newly migrated token jumps ahead immediately
+                # after the in-flight batch, instead of waiting for the next
+                # full snapshot pass.
+                refresh_now = datetime.now(timezone.utc)
+                fresh_migration_rows = connection.execute(
+                    """SELECT mint,MAX(received_at) AS received_at
+                    FROM pumpportal_migration_event_inbox
+                    WHERE processing_status='pending' AND mint IS NOT NULL
+                      AND (next_discovery_at IS NULL
+                           OR datetime(next_discovery_at)<=datetime(?))
+                    GROUP BY mint
+                    ORDER BY received_at DESC,mint""",
+                    (refresh_now.isoformat(),),
+                ).fetchall()
+                fresh_migrations = [
+                    row["mint"] for row in fresh_migration_rows
+                    if row["mint"] not in attempted_mints
+                    and not _candidate_tracking_stop_reason(
+                        connection, row["mint"], refresh_now
+                    )
+                ]
+                newly_seen_migrations = (
+                    set(fresh_migrations) - known_migration_mints
+                )
+                if newly_seen_migrations:
+                    _enqueue_pending_migration_candidates(
+                        connection, refresh_now
+                    )
+                    connection.commit()
+                    known_migration_mints.update(newly_seen_migrations)
+                if fresh_migrations:
+                    # Remove duplicates and place the newest due migrations
+                    # at the front. Keep the pass capacity bounded; any
+                    # displaced ordinary mints remain due for the next pass.
+                    pending_queue = fresh_migrations + [
+                        mint for mint in pending_queue
+                        if mint not in fresh_migrations
+                    ]
+                    remaining_capacity = max(
+                        0, maximum_per_pass - len(attempted_mints)
+                    )
+                    pending_queue = pending_queue[:remaining_capacity]
+                    migration_due_mints.update(fresh_migrations)
+                    scheduled_migration_mints.update(
+                        mint for mint in fresh_migrations
+                        if mint in pending_queue
+                    )
+                    scheduled_migrations = len(scheduled_migration_mints)
+                    due_count = max(
+                        due_count, len(attempted_mints) + len(pending_queue)
+                    )
+                    scheduled_mints = max(
+                        scheduled_mints,
+                        len(attempted_mints) + len(pending_queue),
+                    )
+                # A new-token event can arrive while this pass is draining
+                # ordinary work. Re-read due young candidates between
+                # provider batches and move them ahead without waiting for a
+                # full snapshot pass. The batch size and shared DexScreener
+                # request throttle remain unchanged.
+                if time.monotonic() >= next_candidate_priority_refresh:
+                    next_candidate_priority_refresh = time.monotonic() + 3.0
+                    tracking_window = max(
+                        1,
+                        int(timing_settings.get(
+                            "pre_pool_observation_window_seconds", 3600
+                        )),
+                    )
+                    candidate_interval = max(
+                        1,
+                        int(timing_settings.get(
+                            "pre_pool_observation_interval_seconds", 15
+                        )),
+                    )
+                    fresh_candidate_rows = connection.execute(
+                        """SELECT c.mint
+                        FROM candidates c
+                        WHERE datetime(c.first_seen_at)>=datetime(?,?)
+                          AND NOT EXISTS (
+                              SELECT 1 FROM snapshots s
+                              WHERE s.mint=c.mint
+                                AND datetime(s.ts)>datetime(?,?)
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1 FROM snapshots capped
+                              WHERE capped.mint=c.mint AND capped.found=1
+                                AND capped.market_cap_usd>=100000
+                          )
+                        ORDER BY datetime(c.first_seen_at),c.mint
+                        LIMIT ?""",
+                        (
+                            refresh_now.isoformat(),
+                            f"-{tracking_window} seconds",
+                            refresh_now.isoformat(),
+                            f"-{candidate_interval} seconds",
+                            maximum_per_pass,
+                        ),
+                    ).fetchall()
+                    fresh_candidates = [
+                        row[0] for row in fresh_candidate_rows
+                        if row[0] not in attempted_mints
+                        and row[0] not in watched_mints
+                        and (
+                            row[0] not in timing_holds
+                            or _timing_hold_is_due(
+                                timing_holds[row[0]], refresh_now
+                            )
+                        )
+                        and not _candidate_tracking_stop_reason(
+                            connection, row[0], refresh_now
+                        )
+                    ]
+                    if fresh_candidates:
+                        pending_queue = fresh_candidates + [
+                            mint for mint in pending_queue
+                            if mint not in fresh_candidates
+                        ]
+                        remaining_capacity = max(
+                            0, maximum_per_pass - len(attempted_mints)
+                        )
+                        pending_queue = pending_queue[:remaining_capacity]
+                        due_count = max(
+                            due_count,
+                            len(attempted_mints) + len(pending_queue),
+                        )
+                        scheduled_mints = max(
+                            scheduled_mints,
+                            len(attempted_mints) + len(pending_queue),
+                        )
+                if not pending_queue:
+                    break
+                migration_mint = next(
+                    (mint for mint in pending_queue
+                     if mint in migration_due_mints),
+                    None,
+                )
+                if migration_mint is not None:
+                    # Fetch migration events one at a time so the exact pool
+                    # address can be queried first and the result can be
+                    # persisted/rechecked before ordinary queue work resumes.
+                    batch = [migration_mint]
+                    pending_queue.remove(migration_mint)
+                else:
+                    batch = pending_queue[:30]
+                    pending_queue = pending_queue[30:]
+                attempted_mints.update(batch)
+                migration_snapshot_found = False
                 requested_watch_mints = [
                     mint for mint in batch if mint in watched_mints
                 ]
                 provider_attempted_mints += len(batch)
                 dex_requests += 1
+                provider_started = time.monotonic()
+                migration_pool = None
+                is_migration_request = len(batch) == 1 and batch[0] in migration_due_mints
+                if is_migration_request:
+                    migration_row = connection.execute(
+                        """SELECT pool FROM pumpportal_migration_event_inbox
+                        WHERE mint=? AND processing_status='pending'
+                        ORDER BY datetime(received_at) DESC,event_id DESC
+                        LIMIT 1""",
+                        (batch[0],),
+                    ).fetchone()
+                    migration_pool = migration_row[0] if migration_row else None
+                    request_started_at = utc_now()
+                    record_stage_request(
+                        connection, batch[0], "dex", request_started_at
+                    )
                 if requested_watch_mints:
                     requested_at = datetime.now(timezone.utc)
                     _mark_watch_request(
                         connection,
                         requested_watch_mints,
                         requested_at,
-                        watch_settings,
                     )
                     callout_watch_requested += len(requested_watch_mints)
                 try:
-                    lookup_result = dexscreener_lookup(
-                        client, batch, dex_last_call
+                    lookup_result = (
+                        dexscreener_migration_lookup(
+                            client, batch[0], migration_pool, dex_last_call
+                        )
+                        if is_migration_request
+                        else dexscreener_lookup(client, batch, dex_last_call)
                     )
                 except Exception as provider_exception:
+                    stage_seconds["provider_fetch"] += (
+                        time.monotonic() - provider_started
+                    )
                     provider_failed_mints += len(batch)
                     retry_at = utc_now()
                     for mint in batch:
@@ -1307,8 +2356,24 @@ def snapshot_pass(
                                 connection, mint, retry_at,
                                 "request_failure", provider_exception,
                             )
+                            next_retry = connection.execute(
+                                """SELECT next_discovery_at
+                                FROM pumpportal_migration_event_inbox
+                                WHERE mint=? AND processing_status='pending'
+                                ORDER BY datetime(received_at) DESC LIMIT 1""",
+                                (mint,),
+                            ).fetchone()
+                            record_stage_result(
+                                connection, mint, "dex", succeeded=False,
+                                received_at=retry_at,
+                                retry_at=next_retry[0] if next_retry else stage_retry_at(1),
+                                error=provider_exception,
+                            )
                     connection.commit()
                     raise
+                stage_seconds["provider_fetch"] += (
+                    time.monotonic() - provider_started
+                )
                 pairs, status, error = lookup_result
                 attempted_at = utc_now()
                 payload_available = getattr(
@@ -1352,6 +2417,26 @@ def snapshot_pass(
                     else:
                         dex_error_count += 1
                     for mint in batch:
+                        if mint in migration_due_mints:
+                            _mark_migration_discovery_attempt(
+                                connection, mint, attempted_at,
+                                outcome, error,
+                            )
+                            next_retry = connection.execute(
+                                """SELECT next_discovery_at
+                                FROM pumpportal_migration_event_inbox
+                                WHERE mint=? AND processing_status='pending'
+                                ORDER BY datetime(received_at) DESC LIMIT 1""",
+                                (mint,),
+                            ).fetchone()
+                            record_stage_result(
+                                connection, mint, "dex", succeeded=False,
+                                received_at=attempted_at,
+                                retry_at=next_retry[0] if next_retry else stage_retry_at(1),
+                                error=error,
+                            )
+                    for mint in batch:
+                        persistence_started = time.monotonic()
                         try:
                             attempt_result, retries = (
                                 _persist_mint_snapshot_with_retry(
@@ -1397,9 +2482,9 @@ def snapshot_pass(
                                 f"sqlite_error="
                                 f"{getattr(persistence_error, 'sqlite_errorname', None)}"
                             )
-                        if mint in migration_due_mints:
-                            _mark_migration_discovery_attempt(
-                                connection, mint, attempted_at, outcome, error
+                        finally:
+                            stage_seconds["snapshot_persistence"] += (
+                                time.monotonic() - persistence_started
                             )
                     connection.commit()
                     if requested_watch_mints:
@@ -1418,20 +2503,6 @@ def snapshot_pass(
                 empty_batch = not pairs
                 if empty_batch and len(batch) >= 5:
                     dex_empty_batches += 1
-                    empty_batch_log = (
-                        f"{cycle_ts} EMPTY BATCH: DexScreener returned zero pairs "
-                        f"for {len(batch)} mints.\n"
-                    )
-                    try:
-                        ERROR_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-                        with ERROR_LOG_PATH.open("a", encoding="utf-8") as error_log:
-                            error_log.write(empty_batch_log)
-                    except OSError as log_error:
-                        _safe_print(
-                            f"Could not write collector error log: {log_error}",
-                            flush=True,
-                        )
-                    _safe_print("DEXSCREENER EMPTY BATCH", flush=True)
 
                 malformed_count = _dex_pair_response_malformed(pairs)
                 batch_outcome = (
@@ -1456,8 +2527,22 @@ def snapshot_pass(
                 pairs_by_mint = _pairs_by_candidate(pairs, batch)
                 for mint in batch:
                     outcome = None
+                    persistence_started = time.monotonic()
                     try:
                         mint_pairs = pairs_by_mint.get(mint, [])
+                        if mint in migration_due_mints:
+                            exact_migration_pair = any(
+                                _pair_matches_migration_destination(
+                                    mint, pair, migration_pool
+                                )
+                                for pair in mint_pairs
+                                if isinstance(pair, dict)
+                            )
+                            if exact_migration_pair:
+                                record_stage_result(
+                                    connection, mint, "dex", succeeded=True,
+                                    received_at=attempted_at,
+                                )
                         outcome = (
                             "partial_result" if malformed_count
                             else "success_with_data" if mint_pairs
@@ -1523,11 +2608,19 @@ def snapshot_pass(
                             )
                             connection.commit()
                         continue
+                    finally:
+                        stage_seconds["snapshot_persistence"] += (
+                            time.monotonic() - persistence_started
+                        )
                     if snapshot is not None:
                         new_pool_snapshots.append(
                             (snapshot[0], mint, snapshot[1])
                         )
                         snapshots_written += 1
+                        if mint in migration_due_mints:
+                            migration_snapshot_found = bool(
+                                exact_migration_pair and snapshot[1]
+                            )
                         if outcome in {"success_with_data", "partial_result"}:
                             data_snapshots_persisted += 1
                     if mint in requested_watch_mints:
@@ -1544,12 +2637,36 @@ def snapshot_pass(
                             None if outcome in {"success_with_data", "partial_result"}
                             else "DexScreener returned no matching pair.",
                         )
+                        if not mint_pairs or not exact_migration_pair:
+                            next_retry = connection.execute(
+                                """SELECT next_discovery_at
+                                FROM pumpportal_migration_event_inbox
+                                WHERE mint=? AND processing_status='pending'
+                                ORDER BY datetime(received_at) DESC LIMIT 1""",
+                                (mint,),
+                            ).fetchone()
+                            record_stage_result(
+                                connection, mint, "dex", succeeded=False,
+                                received_at=attempted_at,
+                                retry_at=next_retry[0] if next_retry else stage_retry_at(1),
+                                error="DexScreener has not returned the exact migration pair yet.",
+                            )
                         connection.commit()
                 if empty_batch and len(batch) >= 5:
                     dex_pause_state["paused_until"] = time.monotonic() + 120
+                if migration_snapshot_found:
+                    # Surface a usable migrated-token snapshot to the main
+                    # collector loop immediately so callout eligibility and
+                    # delivery do not wait for the rest of this pass backlog.
+                    priority_migration_snapshot_returned = True
+                    break
 
         deferred_mints = max(
             0, scheduled_mints - provider_attempted_mints
+        )
+        skipped_capacity = max(0, due_count - scheduled_mints)
+        skipped_migrations_capacity = max(
+            0, len(migration_due_mints) - len(scheduled_migration_mints)
         )
         if due_count == 0:
             pass_status = "completed"
@@ -1560,6 +2677,9 @@ def snapshot_pass(
         elif provider_failed_mints:
             pass_status = "completed_with_errors"
             pass_reason = "provider_request_failures"
+        elif deferred_mints and priority_migration_snapshot_returned:
+            pass_status = "completed"
+            pass_reason = "migration_snapshot_prioritized_backlog_deferred"
         elif deferred_mints:
             pass_status = "completed_with_errors"
             pass_reason = (
@@ -1586,14 +2706,17 @@ def snapshot_pass(
 
 
 class SnapshotWorker:
-    def __init__(self, feature_settings=None):
+    def __init__(self, feature_settings=None, *, enabled=True):
+        self.enabled = bool(enabled)
         self.executor = ThreadPoolExecutor(max_workers=1)
         self.stop_event = Event()
+        self.wake_event = Event()
         self.dex_last_call = [None]
         self.dex_pause_state = {"paused_until": 0.0}
         self.future = None
         self.next_pass_at = time.monotonic()
         self.passes_skipped = 0
+        self._reported_passes_skipped = 0
         self.last_pass_seconds = None
         self.last_due_mints = 0
         self.last_snapshots_written = None
@@ -1602,6 +2725,7 @@ class SnapshotWorker:
             "dex_empty_batches": 0,
             "dex_429_count": 0,
             "dex_error_count": 0,
+            "stage_seconds": {},
             "snapshot_pass_seconds": None,
             "snapshot_pass_status": "not_started",
             "snapshot_pass_running": False,
@@ -1622,17 +2746,40 @@ class SnapshotWorker:
             "data_snapshots_persisted": None,
             "skip_reasons": None,
             "passes_skipped": 0,
+            "passes_skipped_delta": 0,
             "callout_watch_mints": 0,
             "callout_watch_due": 0,
             "callout_watch_skipped_due_to_cap": 0,
             "callout_watch_requested": 0,
             "callout_watch_observed": 0,
             "callout_watch_failed": 0,
+            "scheduled_migrations": 0,
+            "scheduled_callout_watches": 0,
+            "callout_watch_skipped_due_to_cap": 0,
+            "scheduled_priority_candidates": 0,
+            "scheduled_regular_candidates": 0,
+            "skipped_migrations_capacity": 0,
+            "skipped_priority_capacity": 0,
+            "skipped_regular_capacity": 0,
+            "dormant_below_market_cap": 0,
+            "snapshots_pruned": 0,
         }
         self.new_pool_snapshots = []
         self.feature_settings = feature_settings or {}
+        self._heartbeat_reported_pass_completed_at = None
+
+    def wake_for_new_token(self, mint=None):
+        """Start a priority snapshot pass after a token-create event is saved."""
+        self.wake_event.set()
 
     def poll(self):
+        if not self.enabled:
+            self.last_metrics["snapshot_pass_status"] = "disabled"
+            self.last_metrics["snapshot_pass_running"] = False
+            self.last_metrics["snapshot_pass_reason"] = (
+                "market_data_provider_solana_tracker"
+            )
+            return dict(self.last_metrics), []
         if self.future is not None and self.future.done():
             result = self.future.result()
             self.future = None
@@ -1663,6 +2810,69 @@ class SnapshotWorker:
             self.last_metrics["snapshot_pass_running"] = False
 
         now = time.monotonic()
+        if self.future is None and now < self.next_pass_at:
+            # Polling normally runs every 15 seconds, while snapshot passes
+            # are intentionally less frequent. Migration events and due
+            # observations for young tracked tokens wake the pass early so
+            # creation-time tracking and post-migration market discovery do
+            # not wait for the ordinary pass timer.
+            migration_connection = None
+            try:
+                migration_connection = connect()
+                migration_connection.execute(
+                    f"PRAGMA busy_timeout = {SQLITE_RUNTIME_BUSY_TIMEOUT_MS}"
+                )
+                now_text = utc_now()
+                migration_due = migration_connection.execute(
+                    """SELECT 1 FROM pumpportal_migration_event_inbox
+                    WHERE processing_status='pending' AND mint IS NOT NULL
+                      AND (next_discovery_at IS NULL
+                           OR datetime(next_discovery_at)<=datetime(?))
+                    LIMIT 1""",
+                    (now_text,),
+                ).fetchone()
+                timing_settings = _callout_timing_settings()
+                interval_seconds = max(
+                    1,
+                    int(timing_settings.get(
+                        "pre_pool_observation_interval_seconds", 15
+                    )),
+                )
+                tracking_window_seconds = max(
+                    1,
+                    int(timing_settings.get(
+                        "pre_pool_observation_window_seconds", 3600
+                    )),
+                )
+                recent_candidate_due = migration_connection.execute(
+                    """SELECT 1
+                    FROM candidates c
+                    WHERE datetime(c.first_seen_at)>=datetime(?,?)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM snapshots s
+                          WHERE s.mint=c.mint
+                            AND datetime(s.ts)>datetime(?,?)
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM snapshots capped
+                          WHERE capped.mint=c.mint AND capped.found=1
+                            AND capped.market_cap_usd>=100000
+                      )
+                    LIMIT 1""",
+                    (
+                        now_text, f"-{tracking_window_seconds} seconds",
+                        now_text, f"-{interval_seconds} seconds",
+                    ),
+                ).fetchone()
+                if migration_due is not None or recent_candidate_due is not None:
+                    now = self.next_pass_at
+            except sqlite3.Error:
+                # The normal scheduler remains available if this optional
+                # wake-up check cannot read the inbox during a brief DB lock.
+                pass
+            finally:
+                if migration_connection is not None:
+                    migration_connection.close()
         if now >= self.next_pass_at:
             missed_passes = 0
             while self.next_pass_at <= now:
@@ -1686,6 +2896,16 @@ class SnapshotWorker:
         snapshots = self.new_pool_snapshots
         self.new_pool_snapshots = []
         metrics = dict(self.last_metrics)
+        metrics["passes_skipped_delta"] = (
+            self.passes_skipped - self._reported_passes_skipped
+        )
+        self._reported_passes_skipped = self.passes_skipped
+        completed_at = metrics["snapshot_pass_completed_at"]
+        if completed_at == self._heartbeat_reported_pass_completed_at:
+            for key in ("dex_empty_batches", "dex_429_count", "dex_error_count"):
+                metrics[key] = 0
+        else:
+            self._heartbeat_reported_pass_completed_at = completed_at
         return metrics, snapshots
 
     def close(self):
@@ -1704,19 +2924,16 @@ def run_cycle(
     solana_tracker_worker=None,
 ):
     cycle_ts = utc_now()
-    discovery = (
-        solana_tracker_worker.discover_if_due()
-        if solana_tracker_worker is not None
-        else {
-            "status": "disabled",
-            "requests": 0,
-            "records_returned": 0,
-            "candidates_added": 0,
-            "candidates_seen": 0,
-            "malformed_records": 0,
-            "error": None,
-        }
-    )
+    # PumpPortal owns discovery; Solana Tracker only enriches new migration events.
+    discovery = {
+        "status": "disabled",
+        "requests": 0,
+        "records_returned": 0,
+        "candidates_added": 0,
+        "candidates_seen": 0,
+        "malformed_records": 0,
+        "error": None,
+    }
     discovery_status = discovery["status"]
     request_count = discovery["requests"]
     valid_profiles = discovery["records_returned"]
@@ -1744,8 +2961,13 @@ def run_cycle(
             (ts, dex_profile_returned, dex_profile_new, dex_profile_overlap,
              dex_profile_status, dex_profile_requests, dex_profile_429_count,
              http_429_count, dex_empty_batches, dex_429_count, dex_error_count,
-             snapshot_pass_seconds, due_mints, passes_skipped)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+             snapshot_pass_seconds, due_mints, passes_skipped,
+             scheduled_migrations,scheduled_callout_watches,
+             skipped_callout_watches_capacity,
+             scheduled_priority_candidates,scheduled_regular_candidates,
+             skipped_migrations_capacity,skipped_priority_capacity,
+             skipped_regular_capacity,dormant_below_market_cap,snapshots_pruned)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 cycle_ts, valid_profiles, new_candidates, overlap_count,
                 discovery_status, request_count, http_429_count,
@@ -1755,6 +2977,16 @@ def run_cycle(
                 snapshot_metrics.get("snapshot_pass_seconds"),
                 snapshot_metrics.get("due_mints", 0),
                 snapshot_metrics.get("passes_skipped", 0),
+                snapshot_metrics.get("scheduled_migrations", 0),
+                snapshot_metrics.get("scheduled_callout_watches", 0),
+                snapshot_metrics.get("callout_watch_skipped_due_to_cap", 0),
+                snapshot_metrics.get("scheduled_priority_candidates", 0),
+                snapshot_metrics.get("scheduled_regular_candidates", 0),
+                snapshot_metrics.get("skipped_migrations_capacity", 0),
+                snapshot_metrics.get("skipped_priority_capacity", 0),
+                snapshot_metrics.get("skipped_regular_capacity", 0),
+                snapshot_metrics.get("dormant_below_market_cap", 0),
+                snapshot_metrics.get("snapshots_pruned", 0),
             ),
         )
 
@@ -1772,7 +3004,8 @@ def run_cycle(
 def write_snapshot(
     connection, mint, ts, pairs, feature_settings=None, *,
     source_outcome=None, source_attempt_ts=None, source_http_status=None,
-    source_error=None, source_details=None,
+    source_error=None, source_details=None, market_provider="dexscreener",
+    _profile=None,
 ):
     """Persist a market pair with one UTC time for ts and market_source_ts."""
     def persist_no_match():
@@ -1790,7 +3023,7 @@ def write_snapshot(
         }.get(source_outcome, "unavailable")
         attempt_ts = source_attempt_ts or ts
         details = {
-            "provider": "dexscreener",
+            "provider": market_provider,
             "outcome": source_outcome,
             "attempted_at": attempt_ts,
             "http_status": source_http_status,
@@ -1805,9 +3038,9 @@ def write_snapshot(
             """INSERT INTO snapshots
             (mint,ts,found,market_source,market_source_ts,market_data_status,
              market_coverage_json)
-            VALUES (?,?,0,'dexscreener',NULL,?,?)""",
+            VALUES (?,?,0,?,NULL,?,?)""",
             (
-                mint, attempt_ts, status,
+                mint, attempt_ts, market_provider, status,
                 json.dumps(details, ensure_ascii=False, separators=(",", ":")),
             ),
         )
@@ -1820,6 +3053,7 @@ def write_snapshot(
         raise RuntimeError(
             "Collector generated an invalid UTC market observation timestamp."
         )
+    selection_started = time.monotonic()
     previous = connection.execute(
         """SELECT id, ts, dex_id, pair_address, liquidity_usd
         FROM snapshots WHERE mint = ? AND found = 1
@@ -1831,6 +3065,7 @@ def write_snapshot(
         WHERE type='table' AND name='token_lifecycle_observations'"""
     ).fetchone() is not None
     migration_destination = None
+    migration_dex_id = None
     if lifecycle_table_exists:
         migration = connection.execute(
             """SELECT tlo.destination_pool
@@ -1850,7 +3085,33 @@ def write_snapshot(
             (mint, observation_ts),
         ).fetchone()
         if migration is not None:
-            migration_destination = migration[0]
+            destination = migration[0]
+            if is_solana_public_key(destination):
+                migration_destination = destination
+            else:
+                migration_dex_id = _migration_protocol_dex_id(destination)
+    inbox_table_exists = connection.execute(
+        """SELECT 1 FROM sqlite_master
+        WHERE type='table' AND name='pumpportal_migration_event_inbox'"""
+    ).fetchone() is not None
+    if migration_destination is None and inbox_table_exists:
+        pending_event = connection.execute(
+            """SELECT pool FROM pumpportal_migration_event_inbox
+            WHERE mint=? AND processing_status='pending' AND pool IS NOT NULL
+              AND datetime(received_at)<=datetime(?)
+            ORDER BY datetime(received_at) DESC,event_id DESC LIMIT 1""",
+            (mint, observation_ts),
+        ).fetchone()
+        if pending_event is not None:
+            destination = pending_event[0]
+            if is_solana_public_key(destination):
+                migration_destination = destination
+            else:
+                migration_dex_id = _migration_protocol_dex_id(destination)
+    if _profile is not None:
+        _profile["selection_ms"] = (
+            time.monotonic() - selection_started
+        ) * 1000
     valid_pairs = [
         pair for pair in pairs
         if build_pairing_context(mint, pair) is not None
@@ -1877,6 +3138,17 @@ def write_snapshot(
         )
         if pair is not None:
             pair_selection_basis = "verified_migration_destination"
+    if pair is None and migration_dex_id:
+        pair = next(
+            (
+                item for item in valid_pairs
+                if str(item.get("dexId") or "").strip().casefold()
+                == migration_dex_id
+            ),
+            None,
+        )
+        if pair is not None:
+            pair_selection_basis = "verified_migration_destination_protocol"
     if pair is None and previous is not None:
         pair = next(
             (
@@ -1913,13 +3185,20 @@ def write_snapshot(
     h24 = h24 if isinstance(h24, dict) else {}
     info = pair.get("info")
     info = info if isinstance(info, dict) and not quote_side_candidate else {}
-    market_values = pair_market_values(
-        connection, mint, metric_pair, observation_ts, feature_settings or {}
-    )
+    if _profile is None:
+        market_values = pair_market_values(
+            connection, mint, metric_pair, observation_ts,
+            feature_settings or {},
+        )
+    else:
+        market_values = pair_market_values(
+            connection, mint, metric_pair, observation_ts,
+            feature_settings or {}, _profile=_profile,
+        )
     coverage = json.loads(market_values["market_coverage_json"])
     if source_outcome is not None:
         coverage["source_attempt"] = {
-            "provider": "dexscreener",
+            "provider": market_provider,
             "outcome": source_outcome,
             "attempted_at": source_attempt_ts or observation_ts,
             "http_status": source_http_status,
@@ -1969,24 +3248,40 @@ def write_snapshot(
         "pairing_status": pairing["pairing_status"],
         "mcap": parse_mcap(metric_pair),
         "liquidity_usd": liquidity_usd,
-        "price_usd": metric_pair.get("priceUsd"),
+        "price_usd": parse_price_usd(metric_pair),
         "buys_m5": m5.get("buys"),
         "sells_m5": m5.get("sells"),
         "buys_h24": h24.get("buys"),
         "sells_h24": h24.get("sells"),
-        "has_social": (None if quote_side_candidate else
-                        int(bool(info.get("socials") or info.get("websites")))),
+        # Social metadata is sourced from the exact-mint Solana Tracker
+        # token profile. Keep this legacy column NULL for new snapshots.
+        "has_social": None,
         "pair_created_at_ms": pair.get("pairCreatedAt"),
         "raw_json": raw_json,
         **market_values,
     }
     columns = ", ".join(snapshot_values)
     placeholders = ", ".join("?" for _ in snapshot_values)
+    insert_started = time.monotonic()
     cursor = connection.execute(
         f"INSERT INTO snapshots ({columns}) VALUES ({placeholders})",
         tuple(snapshot_values.values()),
     )
+    if _profile is not None:
+        _profile["snapshot_insert_ms"] = (
+            time.monotonic() - insert_started
+        ) * 1000
     pair_address = pair.get("pairAddress")
+    if isinstance(pair_address, str) and pair_address:
+        pools_table_exists = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pools'"
+        ).fetchone()
+        if pools_table_exists:
+            connection.execute(
+                """INSERT OR IGNORE INTO pools
+                (pool_address,mint,first_seen_at) VALUES (?,?,?)""",
+                (pair_address, mint, observation_ts),
+            )
     return cursor.lastrowid, pair_address, liquidity_usd is not None
 
 
@@ -2032,27 +3327,53 @@ def load_market_feature_config():
     return market_features
 
 
+def load_market_data_provider():
+    with (ROOT / "config" / "collection.json").open(
+        encoding="utf-8"
+    ) as config_file:
+        collection_config = json.load(config_file)
+    provider = collection_config.get("market_data_provider", "solana_tracker")
+    if provider != "solana_tracker":
+        raise ValueError(
+            "collection.json market_data_provider must be 'solana_tracker'; "
+            "DexScreener is not enabled for active market collection."
+        )
+    return provider
+
+
 def _run_forever(stop_event):
     connection = None
     snapshot_worker = None
     pumpportal_worker = None
     solana_tracker_worker = None
-    kol_wallet_worker = None
     mint_authority_worker = None
     try:
         market_features = load_market_feature_config()
+        market_data_provider = load_market_data_provider()
+        tracker_keys = configured_solana_tracker_api_keys()
+        if market_data_provider == "solana_tracker" and not tracker_keys:
+            raise RuntimeError(
+                "Solana Tracker is selected for market data, but no active "
+                "API keys are configured; refusing to silently use DexScreener."
+            )
         if stop_event.is_set():
             return
         connection = connect()
-        connection.execute("PRAGMA busy_timeout = 60000")
-        snapshot_worker = SnapshotWorker(market_features)
-        pumpportal_worker = PumpPortalMigrationWorker(stop_event=stop_event)
+        connection.execute(
+            f"PRAGMA busy_timeout = {SQLITE_RUNTIME_BUSY_TIMEOUT_MS}"
+        )
+        snapshot_worker = SnapshotWorker(
+            market_features,
+            enabled=False,
+        )
+        pumpportal_worker = PumpPortalMigrationWorker(
+            stop_event=stop_event,
+        )
         pumpportal_worker.start()
         mint_authority_worker = MintAuthorityWorker(
             db_path=DB_PATH, stop_event=stop_event
         )
         mint_authority_worker.start()
-        tracker_keys = configured_solana_tracker_api_keys()
         if tracker_keys:
             solana_tracker_worker = SolanaTrackerCollectionWorker(
                 db_path=DB_PATH,
@@ -2062,31 +3383,20 @@ def _run_forever(stop_event):
         else:
             _safe_print(
                 "Solana Tracker HTTP collection is not configured; "
-                "set SOLANA_TRACKER_API_KEY to enable it.",
+                "set SOLANA_TRACKER_API_KEY_9, _10, _11, or _12 to enable it.",
                 flush=True,
             )
-        if (
-            tracker_keys
-            or os.getenv("SOLANA_TRACKER_DATASTREAM_API_KEY", "").strip()
-            or os.getenv("SOLANA_TRACKER_WS_URL", "").strip()
-            or os.getenv("SOLANA_TRACKER_DATASTREAM_URL", "").strip()
-        ):
-            kol_wallet_worker = KolWalletTrackerWorker(
-                db_path=DB_PATH, stop_event=stop_event
-            )
-            kol_wallet_worker.start()
-        else:
-            _safe_print(
-                "Solana Tracker KOL wallet streaming is not configured; "
-                "set SOLANA_TRACKER_WS_URL from the dashboard, or configure "
-                "SOLANA_TRACKER_DATASTREAM_API_KEY.",
-                flush=True,
-            )
+        # Solana Tracker is used only for PumpPortal migration enrichment.
+        # Never start its separate KOL Data Stream from this collector.
+        _safe_print(
+            "Solana Tracker KOL wallet streaming is disabled; "
+            "only PumpPortal migration enrichment is enabled.",
+            flush=True,
+        )
     except BaseException:
         stop_event.set()
         for worker in (
             solana_tracker_worker,
-            kol_wallet_worker,
             mint_authority_worker,
             snapshot_worker,
             pumpportal_worker,
@@ -2104,6 +3414,11 @@ def _run_forever(stop_event):
     tick = 0
     try:
         _safe_print("Collector ready.", flush=True)
+        _safe_print(
+            "Market data provider=solana_tracker; "
+            "DexScreener snapshot polling is disabled.",
+            flush=True,
+        )
         with httpx.Client(timeout=20.0, follow_redirects=True) as client:
             while not stop_event.is_set():
                 started = time.monotonic()
@@ -2189,12 +3504,27 @@ def _run_forever(stop_event):
                         f"{snapshot_metrics.get('callout_watch_observed', 0)}, "
                         f"callout_watch_failed="
                         f"{snapshot_metrics.get('callout_watch_failed', 0)}, "
-                        f"passes_skipped={snapshot_metrics['passes_skipped']}",
+                        f"passes_skipped={snapshot_metrics['passes_skipped']}, "
+                        f"passes_skipped_delta="
+                        f"{snapshot_metrics['passes_skipped_delta']}, "
+                        f"snapshot_stage_seconds="
+                        f"{json.dumps(snapshot_metrics.get('stage_seconds', {}), sort_keys=True)}",
                         flush=True,
                     )
-                    remaining = 15 - (time.monotonic() - started)
-                    if remaining > 0:
-                        stop_event.wait(remaining)
+                    remaining = (
+                        COLLECTOR_POLL_INTERVAL_SECONDS
+                        - (time.monotonic() - started)
+                    )
+                    deadline = time.monotonic() + max(0, remaining)
+                    while not stop_event.is_set():
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        if snapshot_worker.wake_event.wait(
+                            min(1.0, remaining)
+                        ):
+                            snapshot_worker.wake_event.clear()
+                            break
                 except Exception:
                     if stop_event.is_set():
                         break
@@ -2209,7 +3539,6 @@ def _run_forever(stop_event):
         clean_shutdown = True
         for worker in (
             solana_tracker_worker,
-            kol_wallet_worker,
             mint_authority_worker,
             snapshot_worker,
             pumpportal_worker,

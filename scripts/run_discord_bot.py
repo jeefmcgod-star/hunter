@@ -1,14 +1,21 @@
-﻿import asyncio
+import asyncio
 import csv
 import io
+import ipaddress
 import json
 import logging
 import math
 import os
+import re
 import sqlite3
+import socket
 import sys
+from datetime import datetime, timezone
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from urllib.parse import urlsplit
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -16,28 +23,197 @@ from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+load_dotenv(ROOT / ".env", override=False)
 
+from app.momentum import resolve_momentum_window
 from app.db import DB_PATH
+from app.runtime_lock import (
+    ProcessAlreadyRunningError,
+    ProcessLock,
+    record_runtime_process,
+    runtime_lock_path,
+)
 from app.callouts import (
     callout_digest,
     get_queued_callouts,
     get_pending_callout_outcome_updates,
-    get_pending_callout_peak_updates,
+    get_pending_callout_thesis_message_updates,
     initialize_callouts,
     mark_callout_delivery_error,
     mark_callout_outcome_message_updated,
-    mark_callout_peak_message_updated,
+    mark_callout_thesis_message_updated,
     mark_callout_render_failed,
     mark_callout_sending,
     mark_callout_sent,
+    process_next_callout_thesis_job,
     scan_new_snapshots,
 )
 from app.thesis import build_candidate_thesis
+from app.token_analysis import kol_wallet_confidence_band
 
 BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 logger = logging.getLogger("hunter.discord")
 CALLOUT_CHANNEL_ID = None
-CALLOUT_SCAN_SECONDS = 30
+# Migration evidence is persisted by the collector in the shared database.
+# Poll promptly so the callout worker re-evaluates that durable recheck without
+# waiting for the next long-interval snapshot sweep.
+try:
+    CALLOUT_SCAN_SECONDS = max(
+        1.0, float(os.getenv("HUNTER_CALLOUT_SCAN_SECONDS", "1"))
+    )
+except ValueError:
+    CALLOUT_SCAN_SECONDS = 1.0
+    logger.warning("Invalid HUNTER_CALLOUT_SCAN_SECONDS; using 1 second.")
+CALLOUT_DISPATCH_SECONDS = 2
+SYSTEM_DNS_TIMEOUT_SECONDS = 1.5
+DOH_PROVIDERS = (
+    {
+        "name": "cloudflare",
+        "ip": "1.1.1.1",
+        "host": "cloudflare-dns.com",
+        "path": "/dns-query",
+        "accept": "application/dns-json",
+    },
+    {
+        "name": "google",
+        "ip": "8.8.8.8",
+        "host": "dns.google",
+        "path": "/resolve",
+        "accept": "application/dns-json",
+    },
+)
+
+
+class DiscordFallbackResolver(aiohttp.abc.AbstractResolver):
+    """Try system DNS first, then DNS-over-HTTPS over outbound port 443."""
+
+    def __init__(self, *, system_resolver=None, doh_session_factory=None):
+        self.system_resolver = system_resolver or aiohttp.ThreadedResolver()
+        self.doh_session_factory = doh_session_factory or aiohttp.ClientSession
+
+    async def resolve(self, host, port=0, family=0):
+        try:
+            return await asyncio.wait_for(
+                self.system_resolver.resolve(host, port, family),
+                timeout=SYSTEM_DNS_TIMEOUT_SECONDS,
+            )
+        except (OSError, asyncio.TimeoutError) as system_error:
+            logger.warning(
+                "System DNS failed for Discord host=%s after %.1fs; "
+                "trying DNS-over-HTTPS fallback error_type=%s error=%s",
+                host,
+                SYSTEM_DNS_TIMEOUT_SECONDS,
+                type(system_error).__name__,
+                system_error,
+            )
+            return await self._resolve_over_doh(host, port, family)
+
+    async def _resolve_over_doh(self, host, port, family):
+        if family in (0, socket.AF_UNSPEC):
+            query_types = (("A", socket.AF_INET), ("AAAA", socket.AF_INET6))
+        elif family == socket.AF_INET6:
+            query_types = (("AAAA", socket.AF_INET6),)
+        else:
+            query_types = (("A", socket.AF_INET),)
+
+        failures = []
+        timeout = aiohttp.ClientTimeout(total=4, connect=2)
+        connector = aiohttp.TCPConnector(force_close=True)
+        async with self.doh_session_factory(
+            connector=connector, timeout=timeout
+        ) as session:
+            for provider in DOH_PROVIDERS:
+                addresses = []
+                provider_errors = []
+                for query_type, address_family in query_types:
+                    try:
+                        async with session.get(
+                            f"https://{provider['ip']}{provider['path']}",
+                            params={"name": host, "type": query_type},
+                            headers={
+                                "accept": provider["accept"],
+                                "host": provider["host"],
+                            },
+                            server_hostname=provider["host"],
+                            allow_redirects=False,
+                        ) as response:
+                            if response.status != 200:
+                                raise OSError(f"DoH HTTP {response.status}")
+                            payload = await response.json(content_type=None)
+                        if payload.get("Status") != 0:
+                            raise OSError(
+                                f"DoH DNS status {payload.get('Status')}"
+                            )
+                        for answer in payload.get("Answer", []):
+                            if answer.get("type") not in (1, 28):
+                                continue
+                            try:
+                                address = ipaddress.ip_address(answer.get("data"))
+                            except (TypeError, ValueError):
+                                continue
+                            if (
+                                address.version == 4
+                                and address_family == socket.AF_INET
+                            ) or (
+                                address.version == 6
+                                and address_family == socket.AF_INET6
+                            ):
+                                addresses.append({
+                                    "hostname": host,
+                                    "host": str(address),
+                                    "port": port,
+                                    "family": address_family,
+                                    "proto": socket.IPPROTO_TCP,
+                                    "flags": socket.AI_NUMERICHOST,
+                                })
+                    except (aiohttp.ClientError, OSError, ValueError) as error:
+                        provider_errors.append(error)
+                if addresses:
+                    logger.warning(
+                        "Discord DNS fallback resolved host=%s provider=%s "
+                        "address_count=%s",
+                        host,
+                        provider["name"],
+                        len(addresses),
+                    )
+                    return addresses
+                failures.extend(provider_errors)
+
+        last_error = failures[-1] if failures else OSError(
+            "DoH providers returned no usable addresses"
+        )
+        logger.error(
+            "All Discord DNS-over-HTTPS providers failed host=%s "
+            "provider_errors=%s",
+            host,
+            "; ".join(
+                f"{type(error).__name__}: {error}" for error in failures
+            ) or "no address records",
+        )
+        raise OSError(
+            f"DNS resolution failed for {host} via system DNS and DoH."
+        ) from last_error
+
+    async def close(self):
+        await self.system_resolver.close()
+
+
+def _configure_logging():
+    log_directory = ROOT / "logs"
+    log_directory.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+        handlers=[
+            logging.StreamHandler(),
+            RotatingFileHandler(
+                log_directory / "discord_runtime.log",
+                maxBytes=5 * 1024 * 1024,
+                backupCount=3,
+                encoding="utf-8",
+            ),
+        ],
+    )
 
 
 def _display(value, unit=""):
@@ -49,6 +225,22 @@ def _display(value, unit=""):
         return f"{value:.4g}{unit}"
     if isinstance(value, str):
         return value
+    return "Unavailable"
+
+
+def _momentum_window_text(metrics, window):
+    resolved = resolve_momentum_window(metrics, window)
+    if resolved["status"] == "conflict":
+        return (
+            f"conflicting (history {_display(resolved['derived'], '%')}; "
+            f"provider {_display(resolved['provider'], '%')})"
+        )
+    if resolved["value"] is not None:
+        label = (
+            "observed history"
+            if resolved["source"] == "observed_history" else "provider"
+        )
+        return f"{_display(resolved['value'], '%')} ({label})"
     return "Unavailable"
 
 
@@ -155,50 +347,6 @@ def _outcome_rule_id(callout):
     return _callout_config(callout).get("rule_id")
 
 
-def _observed_peak_text(callout):
-    entry_mcap = callout.get("entry_mcap")
-    peak_mcap = callout.get("peak_mcap")
-    peak_window_minutes = _callout_window_minutes(
-        callout, "peak_window_minutes", 240
-    )
-    peak_window = _window_text(peak_window_minutes)
-    peak_window_adjective = _window_adjective(peak_window_minutes)
-    window_status = (
-        f"Highest observed mcap in the first {peak_window}"
-        if callout.get("peak_window_elapsed")
-        else (
-            "Highest observed mcap so far "
-            f"({peak_window_adjective} window still open)"
-        )
-    )
-    if (
-        isinstance(entry_mcap, (int, float))
-        and entry_mcap > 0
-        and isinstance(peak_mcap, (int, float))
-    ):
-        change = (peak_mcap / entry_mcap - 1) * 100
-        return (
-            f"{window_status}: {_display(peak_mcap, 'USD')} "
-            f"({change:+.2f}%) at {callout.get('peak_mcap_ts') or 'unknown time'}."
-        )
-    entry_price = callout.get("entry_price")
-    peak_price = callout.get("peak_price")
-    if (
-        isinstance(entry_price, (int, float))
-        and entry_price > 0
-        and isinstance(peak_price, (int, float))
-    ):
-        change = (peak_price / entry_price - 1) * 100
-        return (
-            f"No observed market cap; highest observed price: "
-            f"{_display(peak_price)} "
-            f"({change:+.2f}%) at {callout.get('peak_price_ts') or 'unknown time'}."
-        )
-    return (
-        f"{window_status}: unavailable; no later usable market observation."
-    )
-
-
 def _callout_outcome_text(callout):
     status = callout.get("outcome_status", "not_tracked")
     window_minutes = _callout_window_minutes(
@@ -270,32 +418,19 @@ def _callout_confidence_text(callout):
     except json.JSONDecodeError:
         assessment = {}
     if not isinstance(assessment, dict):
-        return "Qualitative confidence: unavailable."
-    directional = assessment.get("directional_confidence", {})
-    if not isinstance(directional, dict):
-        return "Qualitative confidence: unavailable."
-    label = directional.get("label")
-    if not isinstance(label, str):
-        return "Qualitative confidence: unavailable."
-    return (
-        "Qualitative confidence: "
-        f"{label.replace('_', ' ')} (not a probability)."
-    )
-
-
-def _callout_peak_mcap(callout):
-    peak = _display(callout.get("peak_mcap"), "USD")
-    entry = callout.get("entry_mcap")
-    observed_peak = callout.get("peak_mcap")
-    if (
-        isinstance(entry, (int, float))
-        and not isinstance(entry, bool)
-        and entry > 0
-        and isinstance(observed_peak, (int, float))
-        and not isinstance(observed_peak, bool)
-    ):
-        return peak, (observed_peak / entry - 1) * 100
-    return peak, None
+        assessment = {}
+    thesis = assessment.get("groq_post_callout_thesis", {})
+    thesis = thesis if isinstance(thesis, dict) else {}
+    analysis = thesis.get("analysis", {})
+    analysis = analysis if isinstance(analysis, dict) else {}
+    confidence = analysis.get("confidence", {})
+    confidence = confidence if isinstance(confidence, dict) else {}
+    level = confidence.get("level")
+    if isinstance(level, str):
+        normalized = level.strip().upper().replace("MODERATE", "MEDIUM")
+        if normalized in {"HIGH", "MEDIUM", "LOW"}:
+            return normalized
+    return "PENDING"
 
 
 def _callout_report_csv(records):
@@ -307,13 +442,8 @@ def _callout_report_csv(records):
             "token_ca_mint",
             "callout_market_cap_usd",
             "qualitative_confidence",
-            "maximum_observed_market_cap_within_peak_window_usd",
-            "maximum_observed_market_cap_peak_return_pct",
-            "maximum_observed_token_price_within_peak_window_usd",
-            "maximum_observed_token_price_peak_return_pct",
-            "peak_window_elapsed",
             "outcome_status",
-            "observed_peak_return_pct",
+            "24h_outcome_return_pct",
             "outcome_resolved_at_utc",
         )
     )
@@ -332,29 +462,12 @@ def _callout_report_csv(records):
             if isinstance(directional, dict)
             else None
         )
-        _, peak_change = _callout_peak_mcap(record)
-        peak_price = record.get("peak_price")
-        entry_price = record.get("entry_price")
-        peak_price_change = (
-            (peak_price / entry_price - 1) * 100
-            if isinstance(peak_price, (int, float))
-            and not isinstance(peak_price, bool)
-            and isinstance(entry_price, (int, float))
-            and not isinstance(entry_price, bool)
-            and entry_price > 0
-            else None
-        )
         writer.writerow(
             (
                 record.get("callout_ts"),
                 record.get("mint"),
                 record.get("entry_mcap"),
                 label or "unavailable",
-                record.get("peak_mcap"),
-                peak_change,
-                peak_price,
-                peak_price_change,
-                record.get("peak_window_elapsed", 0),
                 record.get("outcome_status"),
                 record.get("outcome_return_pct"),
                 record.get("outcome_resolved_ts"),
@@ -364,336 +477,126 @@ def _callout_report_csv(records):
 
 
 def _callout_embed(callout):
-    features = json.loads(callout["decision_features_json"])
-    assessment = json.loads(callout["assessment_json"])
-    snapshot = features["snapshot"]
-    mint = callout["mint"]
+    features = json.loads(callout.get("decision_features_json") or "{}")
+    assessment = json.loads(callout.get("assessment_json") or "{}")
+    if not isinstance(features, dict):
+        features = {}
+    if not isinstance(assessment, dict):
+        assessment = {}
+    metrics = features.get("metrics", {})
+    profile = features.get("token_profile", {})
+    snapshot = features.get("snapshot", {})
+    metrics = metrics if isinstance(metrics, dict) else {}
+    profile = profile if isinstance(profile, dict) else {}
+    snapshot = snapshot if isinstance(snapshot, dict) else {}
+    mint = callout.get("mint", "Unavailable")
+    token_name = profile.get("name")
+    token_symbol = profile.get("symbol")
+    target_side = snapshot.get("target_token_side")
+    is_verified_target_pair = (
+        snapshot.get("pairing_status") == "verified_exact_mint"
+        and snapshot.get("target_token_mint") == mint
+    )
+    if is_verified_target_pair:
+        name_field, symbol_field = (
+            ("base_token_name", "base_token_symbol")
+            if target_side == "base"
+            else ("quote_token_name", "quote_token_symbol")
+        )
+        token_name = token_name or snapshot.get(name_field)
+        token_symbol = token_symbol or snapshot.get(symbol_field)
+    if isinstance(token_name, str):
+        token_name = token_name.strip() or None
+        if token_name and token_name.casefold() in {"unknown token", "unknown"}:
+            token_name = None
+    if isinstance(token_symbol, str):
+        token_symbol = token_symbol.strip().lstrip("$") or None
+    if token_name and token_symbol and token_symbol.casefold() != token_name.casefold():
+        token_title = f"{token_name} (${token_symbol})"
+    elif token_name:
+        token_title = token_name
+    elif token_symbol:
+        token_title = f"${token_symbol}"
+    else:
+        token_title = f"Token {mint[:8]}" if isinstance(mint, str) else "Token"
+
     embed = discord.Embed(
-        title=f"Hunter automatic callout â€” {callout['stage']}",
-        description=(
-            f"**Token CA / mint:** `{mint}`\n"
-            f"**Observed at:** {callout['callout_ts']}\n"
-            f"**DEX / pool:** {snapshot.get('dex_id') or 'Unavailable'} / "
-            f"`{snapshot.get('pair_address') or 'Unavailable'}`\n"
-            f"**Pairing:** {snapshot.get('base_token_symbol') or 'Unknown'} "
-            f"(`{snapshot.get('base_token_mint') or 'mint unavailable'}`) / "
-            f"{snapshot.get('quote_token_symbol') or 'Unknown'} "
-            f"(`{snapshot.get('quote_token_mint') or 'mint unavailable'}`); "
-            f"target is {snapshot.get('target_token_side') or 'unknown'}\n"
-            f"**Callout market cap:** {_display(callout.get('entry_mcap'), 'USD')}\n"
-            f"**Target price / pair liquidity:** {_display(callout.get('entry_price'))} / "
-            f"{_display(callout.get('entry_liquidity_usd'), 'USD')}\n\n"
-            f"{_observed_peak_text(callout)}"
-        ),
+        title=token_title[:256],
+        description=f"**Mint:** `{mint}`",
         url=f"https://dexscreener.com/solana/{mint}",
         color=0x4169E1,
     )
-    embed.add_field(
-        name="Live-test outcome / modeled reward",
-        value=(
-            f"{_callout_outcome_rule_text(callout)}\n"
-            f"{_callout_outcome_text(callout)}\n"
-            f"Resolved at: {_display(callout.get('outcome_resolved_ts'))}"
-        )[:1024],
-        inline=False,
+    image_url = profile.get("image_url")
+    if isinstance(image_url, str) and image_url.startswith("https://"):
+        embed.set_thumbnail(url=image_url)
+    thesis = assessment.get("groq_post_callout_thesis")
+    thesis_generated = (
+        isinstance(thesis, dict) and thesis.get("status") == "generated"
     )
-    market_preference = assessment.get("market_preference", {})
-    preference_status = market_preference.get("status")
-    preference_ratio = market_preference.get("ratio")
-    if preference_status == "high_preference":
-        preference_text = (
-            f"HIGH PREFERENCE â€” 24-hour pair volume is "
-            f"{preference_ratio:.2f}× market cap "
-            f"(threshold {market_preference['threshold']:.1f}×)."
-        )
-    elif preference_status == "standard":
-        preference_text = (
-            f"Standard preference â€” 24-hour pair volume is "
-            f"{preference_ratio:.2f}× market cap, below the "
-            f"{market_preference['threshold']:.1f}× preference threshold."
+    analysis = thesis.get("analysis", {}) if thesis_generated else {}
+    thesis_confidence = analysis.get("confidence", {})
+    if isinstance(thesis_confidence, dict) and thesis_confidence.get("level"):
+        confidence_level = str(thesis_confidence["level"]).strip().upper()
+        if confidence_level == "MODERATE":
+            confidence_level = "MEDIUM"
+        confidence_text = (
+            confidence_level
+            if confidence_level in {"HIGH", "MEDIUM", "LOW"}
+            else "PENDING"
         )
     else:
-        preference_text = (
-            "Unavailable â€” current 24-hour volume-to-market-cap data is "
-            "missing or stale."
-        )
-    preference_text += " Informational only; not an eligibility requirement."
-    embed.add_field(
-        name="Non-compulsory callout preference",
-        value=preference_text[:1024],
-        inline=False,
-    )
-    security = features.get("security_observation") or {}
-    security_status = (
-        features.get("coverage", {}).get("security_observation_status", "unknown")
-    )
-    security_items = [
-        f"status: {security_status}",
-        f"RugCheck HTTP / parse / semantic: "
-        f"{_display(security.get('http_status'))} / "
-        f"{_display(security.get('report_parse_status'))} / "
-        f"{_display(security.get('report_semantic_status'))}",
-        f"RugCheck observed / source time: "
-        f"{_display(security.get('observed_at'))} / "
-        f"{_display(security.get('source_timestamp'))}",
-        f"RugCheck score: {_display(security.get('score'))}",
-        f"normalized score: {_display(security.get('score_normalised'))}",
-        f"rugged flag: {_display(security.get('rugged'))}",
-        f"reported holders: {_display(security.get('total_holders'))}",
-        f"creator balance: {_display(security.get('creator_balance_pct'), '%')}",
-        f"danger / warning risks: "
-        f"{_display(security.get('danger_risk_count'))} / "
-        f"{_display(security.get('warn_risk_count'))}",
-        f"LP providers / graph insiders: "
-        f"{_display(security.get('total_lp_providers'))} / "
-        f"{_display(security.get('graph_insiders'))}",
-        f"pool held / top non-pool holders: "
-        f"{_display(security.get('pool_held_pct'), '%')} / "
-        f"{_display(security.get('top1_nonpool_pct'), '%')}, "
-        f"{_display(security.get('top5_nonpool_pct'), '%')}, "
-        f"{_display(security.get('top10_nonpool_pct'), '%')}",
-        f"authority state: {_authority_summary(security)}",
-    ]
-    security_items.extend(
-        f"â€¢ {item}"
-        for item in assessment.get("rug_risk_observations", [])
-    )
-    embed.add_field(
-        name="Security / rug-risk observations",
-        value="\n".join(security_items)[:1024],
-        inline=False,
-    )
-    lp_lock_items = assessment.get("lp_lock_observations", [])
-    embed.add_field(
-        name="RugCheck LP-lock claims",
-        value=(
-            "\n".join(f"â€¢ {item}" for item in lp_lock_items)[:1024]
-            if lp_lock_items
-            else "No valid, identity-matched RugCheck LP-lock claim available."
-        ),
-        inline=False,
-    )
-    lifecycle = assessment.get("lifecycle_evidence", {})
-    if lifecycle:
-        lifecycle_items = [
-            f"status / source: {_display(lifecycle.get('status'))} / "
-            f"{_display(lifecycle.get('source'))}",
-            f"launchpad / observed: {_display(lifecycle.get('launchpad'))} / "
-            f"{_display(lifecycle.get('observed_at'))}",
-            f"migration signature: {_display(lifecycle.get('migration_signature'))}",
-            f"destination pool: {_display(lifecycle.get('destination_pool'))}",
-            "verified completion and migration instruction: "
-            f"{_display(lifecycle.get('migration_evidence_verified'))}",
-        ]
-        embed.add_field(
-            name="Verified lifecycle evidence",
-            value="\n".join(lifecycle_items)[:1024],
-            inline=False,
-        )
-    metric_groups = (
-        assessment.get("metric_observations", {}).get("groups", {})
-    )
-    for group_name, group in metric_groups.items():
-        observed = group.get("observed", {})
-        missing = group.get("missing_fields", [])
-        lines = [
-            f"{key}: {_display(value, 'USD' if key.endswith('_usd') else '%' if key.endswith('_pct') else '')}"
-            for key, value in observed.items()
-        ]
-        lines.insert(0, f"Coverage status: {group.get('status', 'unknown')}")
-        if missing:
-            lines.append(f"Unavailable fields: {len(missing)}")
-        if not lines:
-            continue
-        chunks = []
-        current = []
-        current_length = 0
-        for line in lines:
-            line_length = len(line) + (1 if current else 0)
-            if current and current_length + line_length > 950:
-                chunks.append("\n".join(current))
-                current = []
-                current_length = 0
-                line_length = len(line)
-            current.append(line)
-            current_length += line_length
-        if current:
-            chunks.append("\n".join(current))
-        for chunk_index, chunk in enumerate(chunks, start=1):
-            suffix = f" ({chunk_index}/{len(chunks)})" if len(chunks) > 1 else ""
-            embed.add_field(
-                name=f"Steps 1-4 {group_name}{suffix}"[:256],
-                value=chunk,
-                inline=False,
+        confidence_text = _callout_confidence_text(callout)
+    embed.add_field(name="Confidence", value=confidence_text[:1024], inline=False)
+
+    if thesis_generated:
+        positive_points = analysis.get("positive_points")
+        downside = analysis.get("downside")
+        if isinstance(positive_points, list) and positive_points:
+            lines = [
+                f"â€¢ {item.get('text')}"
+                for item in positive_points[:4]
+                if isinstance(item, dict) and item.get("text")
+            ]
+            downside_text = (
+                downside.get("text") if isinstance(downside, dict) else None
             )
-    directional = assessment.get("directional_confidence", {})
-    directional_counts = directional.get("counts", {})
-    directional_items = [
-        (
-            "Qualitative confidence label (not a probability): "
-            f"{directional.get('label', 'unavailable').replace('_', ' ')}"
-        ),
-        f"Market data: {directional.get('market_data_status', 'unknown')}",
-        (
-            "Groups â€” bullish: "
-            f"{directional_counts.get('bullish_groups', 0)}, bearish: "
-            f"{directional_counts.get('bearish_groups', 0)}, mixed: "
-            f"{directional_counts.get('mixed_groups', 0)}, unknown: "
-            f"{directional_counts.get('unknown_groups', 0)}"
-        ),
-    ]
-    directional_items.extend(
-        f"{group.get('name', 'signal')}: {group.get('state', 'unknown')}"
-        for group in directional.get("groups", [])
-    )
-    directional_items.append(
-        "Qualitative signal tally; not a probability or prediction."
-    )
-    embed.add_field(
-        name="Confidence / directional evidence (not a probability)",
-        value="\n".join(directional_items)[:1024],
-        inline=False,
-    )
-    market_risks = assessment.get("market_risk_observations", [])
-    embed.add_field(
-        name="Market risk observations",
-        value=(
-            "\n".join(f"â€¢ {item}" for item in market_risks)[:1024]
-            if market_risks
-            else "No separate market-risk observation reported."
-        ),
-        inline=False,
-    )
-    pro_buyer = assessment.get("kol_wallet_observation") or assessment.get("pro_buyer_observation", {})
-    pro_count = pro_buyer.get("distinct_buyer_count", pro_buyer.get("qualified_wallet_count"))
-    pro_status = pro_buyer.get("status", "unavailable")
-    if isinstance(pro_count, int) and not isinstance(pro_count, bool) and pro_count >= 0:
-        if pro_count >= 7:
-            activity = "Positive signal (7+ distinct wallets)"
-        elif pro_count >= 2:
-            activity = "Neutral range (2-6 distinct wallets)"
+            if downside_text:
+                lines.append(f"â€¢ {downside_text}")
+            thesis_text = "\n".join(lines) or "Thesis text unavailable."
         else:
-            activity = "Below 2 observed; coverage is incomplete"
-        count_text = str(pro_count)
+            core_thesis = analysis.get("core_thesis")
+            thesis_text = (
+                core_thesis.get("text")
+                if isinstance(core_thesis, dict) else core_thesis
+            ) or "No thesis text was returned."
+    elif callout.get("narrative_status") == "failed":
+        thesis_text = "Thesis unavailable after bounded retries."
     else:
-        activity = "Insufficient data; not zero"
-        count_text = "Unavailable"
-    wallet_activity = pro_buyer.get("last_activity_by_wallet", [])
-    last_wallets = ", ".join(
-        f"{item.get('name') or item.get('wallet')} {item.get('side')}"
-        for item in wallet_activity[-4:] if isinstance(item, dict)
-    )
+        thesis_text = "Thesis is being generated."
+    thesis_text = str(thesis_text)
+    if len(thesis_text) > 850:
+        thesis_text = thesis_text[:847].rstrip() + "..."
+    embed.add_field(name="Thesis", value=thesis_text, inline=False)
     embed.add_field(
-        name="Tracked KOL wallet activity (informational)",
-        value=(
-            f"24h distinct buyers: {count_text} — {activity}\n"
-            f"Last activity: {pro_buyer.get('last_activity_at') or 'unavailable'}\n"
-            f"Recent wallets: {last_wallets or 'none observed'}\n"
-            f"Holding status: {pro_buyer.get('holding_status', 'unknown_not_fetched')}; "
-            f"coverage: {pro_status}. Not an eligibility check."
-        )[:1024],
+        name="Market cap",
+        value=_display(callout.get("entry_mcap"), "USD"),
         inline=False,
     )
-    bundler = assessment.get("bundler_observation", {})
-    bundler_pct = bundler.get("total_percentage")
-    bundler_display = (
-        f"{bundler_pct:g}% ({bundler.get('risk_band', 'uncategorized')})"
-        if isinstance(bundler_pct, (int, float)) and not isinstance(bundler_pct, bool)
-        else "Unavailable"
-    )
     embed.add_field(
-        name="Bundler supply exposure (informational)",
+        name="Motion (5m / 1h)",
         value=(
-            f"Coordinated wallet share: {bundler_display}; "
-            f"wallets: {bundler.get('count', 'unknown')}; "
-            f"observed: {bundler.get('observed_at') or 'unavailable'}; "
-            f"data status: {bundler.get('status', 'unavailable')}. "
-            "Not an eligibility check."
-        )[:1024], inline=False,
-    )
-    runner_items = assessment.get("supporting_evidence", [])[:4]
-    conflict_items = assessment.get("conflicting_evidence", [])[:4]
-    embed.add_field(
-        name="Bullish supporting evidence",
-        value=(
-            "\n".join(f"â€¢ {item}" for item in runner_items)
-            if runner_items
-            else "No supporting directional evidence available."
-        )[:1024],
-        inline=True,
-    )
-    embed.add_field(
-        name="Conflicting evidence",
-        value=(
-            "\n".join(f"â€¢ {item}" for item in conflict_items)
-            if conflict_items
-            else "No conflicting directional evidence available."
-        )[:1024],
-        inline=True,
-    )
-    coverage_items = []
-    for group, state in assessment.get("metric_coverage", {}).items():
-        status = state.get("status", "unknown")
-        missing = state.get("missing_fields", [])
-        suffix = f"; missing: {', '.join(missing[:4])}" if missing else ""
-        coverage_items.append(f"{group}: {status}{suffix}")
-    for group, state in assessment.get("collection_coverage", {}).items():
-        coverage_items.append(
-            f"{group} collection: {state.get('status', 'unknown')}"
-        )
-    coverage_items.extend(assessment.get("coverage_caveats", []))
-    embed.add_field(
-        name="Coverage caveats",
-        value=(
-            "\n".join(f"â€¢ {item}" for item in coverage_items)
-            if coverage_items
-            else "No additional group-level coverage caveats reported."
-        )[:1024],
+            f"5m: {_momentum_window_text(metrics, 'm5')}\n"
+            f"1h: {_momentum_window_text(metrics, 'h1')}"
+        ),
         inline=False,
     )
-    links = [
-        f"[DexScreener](https://dexscreener.com/solana/{mint})",
-        f"[Bubblemaps](https://app.bubblemaps.io/sol/token/{mint})",
-        f"[Axiom](https://axiom.trade/t/{mint})",
-    ]
-    links.extend(
-        f"[Social evidence {index}]({url})"
-        for index, url in enumerate(features.get("social_links", []), start=1)
-    )
-    if not features.get("social_links"):
-        links.append("Social evidence links: unavailable.")
-    embed.add_field(
-        name="Links / narrative",
-        value=" â€¢ ".join(links)[:1024],
-        inline=False,
-    )
-    groq_analysis = assessment.get("groq_narrative_thesis", {})
-    if groq_analysis:
-        groq_lines = [f"Status: {groq_analysis.get('status', 'unknown')} (AI analysis; not verified fact)"]
-        if groq_analysis.get("website_status"):
-            groq_lines.append(f"Website: {groq_analysis['website_status']}")
-        if groq_analysis.get("thesis"):
-            groq_lines.append(f"Thesis: {groq_analysis['thesis']}")
-        if groq_analysis.get("attention"):
-            groq_lines.append(f"Attention: {groq_analysis['attention']}")
-        for item in groq_analysis.get("counterarguments", [])[:2]:
-            groq_lines.append(f"Counter: {item.get('text', '')}")
-        if groq_analysis.get("missing_information"):
-            groq_lines.append("Missing: " + "; ".join(groq_analysis["missing_information"][:2]))
-        groq_lines.append("Evidence IDs: " + (", ".join(groq_analysis.get("evidence_ids", [])[:8]) or "none"))
-        embed.add_field(name="Groq narrative / thesis (AI interpretation)", value="\n".join(groq_lines)[:1024], inline=False)
-    embed.set_footer(
-        text=(
-            "Research only â€¢ observed values are not a final lifetime high â€¢ "
-            "no predicted ceiling or trading instruction"
-        )
-    )
+
     return embed
 
 
 def _callout_digest_text(digest=None):
     recent, best, outcome_stats, _ = digest or callout_digest()
-    lines = ["**Live-test scorecard â€” all tracked delivered callouts**"]
+    lines = ["**Live-test scorecard Ã¢â‚¬â€ all tracked delivered callouts**"]
     win_rate = outcome_stats["win_rate_pct"]
     if win_rate is None:
         lines.append(
@@ -711,50 +614,35 @@ def _callout_digest_text(digest=None):
         f"Pending={outcome_stats['pending']}; insufficient coverage="
         f"{outcome_stats['insufficient_coverage']} (excluded from win-rate denominator)."
     )
-    average_return = outcome_stats["average_peak_return_pct"]
+    average_return = outcome_stats.get("average_24h_outcome_return_pct")
     lines.append(
-        "Average observed 24-hour peak return: "
+        "Average observed 24-hour outcome return: "
         + (
             f"**{average_return:+.2f}%** across scorable outcomes; not realized P&L."
             if average_return is not None
             else "unavailable until a scorable outcome resolves."
         )
     )
+    median_latency = outcome_stats.get(
+        "median_migration_to_callout_seconds"
+    )
+    p95_latency = outcome_stats.get("p95_migration_to_callout_seconds")
+    speed_samples = outcome_stats.get("callout_speed_sample_count", 0)
+    if median_latency is not None:
+        lines.append(
+            "Migration-to-callout speed: "
+            f"median {median_latency:.0f}s, p95 {p95_latency:.0f}s "
+            f"({speed_samples} verified migrations)."
+        )
     lines.append("\n**Latest individual callouts**")
     if not recent:
         lines.append("No delivered automatic callouts yet.")
     for record in recent:
-        peak_mcap, peak_change = _callout_peak_mcap(record)
-        peak_window = _window_text(
-            _callout_window_minutes(record, "peak_window_minutes", 240)
-        )
-        peak_text = (
-            f"max observed mcap in first {peak_window} {peak_mcap}"
-            if record.get("peak_window_elapsed")
-            else f"max observed mcap so far {peak_mcap} ({peak_window} window open)"
-        )
-        if peak_change is not None:
-            peak_text += f" ({peak_change:+.2f}%)"
         lines.append(
-            f"â€¢ {record['callout_ts']} â€” `{record['mint']}` â€” "
+            f"Ã¢â‚¬Â¢ {record['callout_ts']} Ã¢â‚¬â€ `{record['mint']}` Ã¢â‚¬â€ "
             f"callout mcap {_display(record['entry_mcap'], 'USD')}; "
             f"{_callout_confidence_text(record)} "
-            f"{_callout_outcome_text(record)}; {peak_text}"
-        )
-    lines.append(
-        "\n**Highest-performing coin among elapsed 24-hour windows**"
-    )
-    if best is None:
-        lines.append("Unavailable: no comparable callout market data.")
-    else:
-        performance, basis, record = best
-        lines.append(
-            f"`{record['mint']}` ({record['stage']}): observed peak "
-            f"{performance:+.2f}% by {basis} in the first 24 hours, based on "
-            f"samples through "
-            f"{record.get('peak_mcap_ts') or record.get('peak_price_ts') or 'unknown time'}. "
-            f"Callout mcap: {_display(record.get('entry_mcap'), 'USD')}. "
-            "This is not a guaranteed final lifetime high."
+            f"{_callout_outcome_text(record)}"
         )
     return "\n".join(lines)[:1900]
 
@@ -792,30 +680,88 @@ class HunterBot(commands.Bot):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.callout_task = None
+        self.callout_scan_task = None
+        self.thesis_task = None
         self.callout_channel = None
+        self._dns_resolver = None
+
+    async def login(self, token):
+        # discord.py otherwise relies on Windows getaddrinfo alone. Install a
+        # resolver that falls back to direct DNS before the first login HTTP
+        # request, while keeping normal OS DNS as the primary path.
+        if not isinstance(self.http.connector, aiohttp.BaseConnector):
+            self._dns_resolver = DiscordFallbackResolver()
+            self.http.connector = aiohttp.TCPConnector(
+                resolver=self._dns_resolver,
+                ttl_dns_cache=30,
+            )
+        await super().login(token)
 
     async def setup_hook(self):
         await self.tree.sync()
         if os.getenv("HUNTER_SUPERVISED") != "1":
             await asyncio.to_thread(initialize_callouts)
+        self.callout_scan_task = asyncio.create_task(
+            self._callout_scan_loop(), name="hunter-callout-scan"
+        )
         self.callout_task = asyncio.create_task(
             self._callout_dispatch_loop(), name="hunter-callout-dispatch"
         )
+        self.thesis_task = asyncio.create_task(
+            self._thesis_enrichment_loop(), name="hunter-thesis-enrichment"
+        )
+
+    async def on_ready(self):
+        logger.info(
+            "Discord bot connected user_id=%s.",
+            self.user.id if self.user is not None else "unknown",
+        )
 
     async def close(self):
-        if self.callout_task is not None:
-            self.callout_task.cancel()
+        for task in (
+            self.callout_scan_task,
+            self.callout_task,
+            self.thesis_task,
+        ):
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+        try:
+            await super().close()
+        finally:
+            resolver = self._dns_resolver
+            self._dns_resolver = None
+            if resolver is not None:
+                await resolver.close()
+
+    async def _thesis_enrichment_loop(self):
+        await self.wait_until_ready()
+        while not self.is_closed():
             try:
-                await self.callout_task
-            except asyncio.CancelledError:
-                pass
-        await super().close()
+                processed = await asyncio.to_thread(
+                    process_next_callout_thesis_job
+                )
+            except Exception:
+                logger.exception("Post-callout thesis worker failed.")
+                processed = False
+            await asyncio.sleep(10 if processed else 5)
+
+    async def _callout_scan_loop(self):
+        await self.wait_until_ready()
+        while not self.is_closed():
+            try:
+                await asyncio.to_thread(scan_new_snapshots)
+            except Exception:
+                logger.exception("Automatic callout scan failed.")
+            await asyncio.sleep(CALLOUT_SCAN_SECONDS)
 
     async def _callout_dispatch_loop(self):
         await self.wait_until_ready()
         while not self.is_closed():
             try:
-                await asyncio.to_thread(scan_new_snapshots)
                 pending = await asyncio.to_thread(get_queued_callouts)
                 if self.callout_channel is None:
                     self.callout_channel = self.get_channel(CALLOUT_CHANNEL_ID)
@@ -823,6 +769,11 @@ class HunterBot(commands.Bot):
                         self.callout_channel = await self.fetch_channel(
                             CALLOUT_CHANNEL_ID
                         )
+                    logger.info(
+                        "Discord callout channel ready channel_id=%s type=%s.",
+                        CALLOUT_CHANNEL_ID,
+                        type(self.callout_channel).__name__,
+                    )
                 for callout in pending:
                     try:
                         embed = _callout_embed(callout)
@@ -842,8 +793,50 @@ class HunterBot(commands.Bot):
                     )
                     if not sending:
                         continue
+                    loop = asyncio.get_running_loop()
+                    send_started = loop.time()
+                    queued_at_ms = None
+                    try:
+                        created_at = datetime.fromisoformat(
+                            callout["created_at"].replace("Z", "+00:00")
+                        )
+                        if created_at.tzinfo is None:
+                            created_at = created_at.replace(tzinfo=timezone.utc)
+                        queued_at_ms = max(
+                            0.0,
+                            (datetime.now(timezone.utc) - created_at)
+                            .total_seconds() * 1000,
+                        )
+                    except (KeyError, TypeError, ValueError):
+                        pass
+                    logger.info(
+                        "Discord callout send started callout_id=%s "
+                        "queue_wait_ms=%s",
+                        callout["id"],
+                        round(queued_at_ms, 1) if queued_at_ms is not None else "unknown",
+                    )
                     try:
                         message = await self.callout_channel.send(embed=embed)
+                    except aiohttp.ClientConnectorError as error:
+                        # Connector failures occur before an HTTP connection
+                        # can deliver the message, so retrying cannot duplicate
+                        # a Discord post. Keep the durable queue item retryable.
+                        os_error = getattr(error, "os_error", None)
+                        await asyncio.to_thread(
+                            mark_callout_delivery_error,
+                            callout["id"],
+                            f"Discord connection failed before delivery: "
+                            f"{type(error).__name__}: {os_error}",
+                            True,
+                        )
+                        logger.warning(
+                            "Discord callout connection failed before delivery; "
+                            "queued safe retry callout_id=%s error_type=%s "
+                            "os_error=%s",
+                            callout["id"],
+                            type(error).__name__,
+                            os_error,
+                        )
                     except discord.HTTPException as error:
                         retryable = getattr(error, "status", None) == 429
                         await asyncio.to_thread(
@@ -869,9 +862,29 @@ class HunterBot(commands.Bot):
                             callout["id"],
                         )
                     else:
-                        await asyncio.to_thread(
+                        discord_send_ms = (loop.time() - send_started) * 1000
+                        marked_sent = await asyncio.to_thread(
                             mark_callout_sent, callout["id"], message.id
                         )
+                        if not marked_sent:
+                            logger.error(
+                                "Discord accepted callout id=%s message_id=%s, "
+                                "but Hunter did not persist its delivery state.",
+                                callout["id"],
+                                message.id,
+                            )
+                        else:
+                            logger.info(
+                                "Discord callout delivered callout_id=%s "
+                                "message_id=%s channel_id=%s queue_wait_ms=%s "
+                                "discord_send_ms=%.1f",
+                                callout["id"],
+                                message.id,
+                                CALLOUT_CHANNEL_ID,
+                                round(queued_at_ms, 1)
+                                if queued_at_ms is not None else "unknown",
+                                discord_send_ms,
+                            )
                 outcome_updates = await asyncio.to_thread(
                     get_pending_callout_outcome_updates
                 )
@@ -881,7 +894,19 @@ class HunterBot(commands.Bot):
                             int(callout["discord_message_id"])
                         )
                         await message.edit(embed=_callout_embed(callout))
-                    except (discord.NotFound, discord.Forbidden) as error:
+                    except discord.NotFound:
+                        logger.info(
+                            "Discord message for matured outcome is missing "
+                            "or deleted; marking update terminally for "
+                            "callout id=%s.",
+                            callout["id"],
+                        )
+                        await asyncio.to_thread(
+                            mark_callout_outcome_message_updated,
+                            callout["id"],
+                            True,
+                        )
+                    except discord.Forbidden as error:
                         logger.error(
                             "Could not update matured outcome on Discord for "
                             "callout id=%s: %s",
@@ -916,24 +941,36 @@ class HunterBot(commands.Bot):
                             mark_callout_outcome_message_updated,
                             callout["id"],
                         )
-                peak_updates = await asyncio.to_thread(
-                    get_pending_callout_peak_updates
+                thesis_updates = await asyncio.to_thread(
+                    get_pending_callout_thesis_message_updates
                 )
-                for callout in peak_updates:
+                for callout in thesis_updates:
                     try:
                         message = await self.callout_channel.fetch_message(
                             int(callout["discord_message_id"])
                         )
                         await message.edit(embed=_callout_embed(callout))
-                    except (discord.NotFound, discord.Forbidden) as error:
+                    except discord.NotFound:
+                        logger.info(
+                            "Discord message for post-callout thesis is "
+                            "missing or deleted; marking update terminally "
+                            "for callout id=%s.",
+                            callout["id"],
+                        )
+                        await asyncio.to_thread(
+                            mark_callout_thesis_message_updated,
+                            callout["id"],
+                            True,
+                        )
+                    except discord.Forbidden as error:
                         logger.error(
-                            "Could not update the observed peak on Discord "
+                            "Could not update post-callout thesis on Discord "
                             "for callout id=%s: %s",
                             callout["id"],
                             error,
                         )
                         await asyncio.to_thread(
-                            mark_callout_peak_message_updated,
+                            mark_callout_thesis_message_updated,
                             callout["id"],
                             True,
                         )
@@ -944,27 +981,27 @@ class HunterBot(commands.Bot):
                             error,
                         )
                         await asyncio.to_thread(
-                            mark_callout_peak_message_updated,
+                            mark_callout_thesis_message_updated,
                             callout["id"],
                             True,
                         )
                     except discord.HTTPException as error:
                         logger.warning(
-                            "Discord peak update will be retried for "
+                            "Post-callout thesis update will be retried for "
                             "callout id=%s, status=%s.",
                             callout["id"],
                             getattr(error, "status", "unknown"),
                         )
                     else:
                         await asyncio.to_thread(
-                            mark_callout_peak_message_updated,
+                            mark_callout_thesis_message_updated,
                             callout["id"],
                         )
             except asyncio.CancelledError:
                 raise
             except Exception:
-                logger.exception("Automatic callout scan or dispatch failed.")
-            await asyncio.sleep(CALLOUT_SCAN_SECONDS)
+                logger.exception("Automatic callout dispatch failed.")
+            await asyncio.sleep(CALLOUT_DISPATCH_SECONDS)
 
 
 bot = HunterBot(
@@ -1088,12 +1125,37 @@ def main():
         raise RuntimeError(
             "HUNTER_CALLOUT_CHANNEL_ID must be a positive Discord channel ID."
         )
-    logging.basicConfig(level=logging.INFO)
-    bot.run(token)
+    _configure_logging()
+    lock_path = runtime_lock_path(ROOT, "discord-bot")
+    lock = ProcessLock(lock_path)
+    try:
+        lock.acquire()
+    except ProcessAlreadyRunningError as error:
+        record_runtime_process(
+            ROOT, "discord-bot", DB_PATH, lock_path, "rejected",
+            error=error,
+        )
+        raise
+    record_runtime_process(
+        ROOT, "discord-bot", DB_PATH, lock_path, "acquired"
+    )
+    try:
+        try:
+            # Let the Hunter supervisor restart the Discord child after a
+            # transient gateway failure. discord.py 2.7 can dereference
+            # self.ws.sequence when DNS fails before its first websocket is
+            # assigned and its internal reconnect loop retries.
+            bot.run(token, reconnect=False)
+        except (aiohttp.ClientConnectorError, asyncio.TimeoutError) as error:
+            logger.exception(
+                "Discord gateway connection failed before it became ready; "
+                "supervisor will retry service error_type=%s",
+                type(error).__name__,
+            )
+            raise SystemExit(75) from error
+    finally:
+        lock.close()
 
 
 if __name__ == "__main__":
     main()
-
-
-

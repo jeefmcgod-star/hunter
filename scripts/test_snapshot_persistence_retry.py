@@ -13,9 +13,9 @@ from app.collector import (
 
 class SnapshotPersistenceRetryTests(unittest.TestCase):
     def test_migration_discovery_retry_backoff_is_bounded(self):
-        self.assertEqual(_migration_retry_delay(1), 60)
-        self.assertEqual(_migration_retry_delay(2), 120)
-        self.assertEqual(_migration_retry_delay(99), 1800)
+        self.assertEqual(_migration_retry_delay(1), 15)
+        self.assertEqual(_migration_retry_delay(2), 30)
+        self.assertEqual(_migration_retry_delay(99), 300)
 
     def test_migration_retry_records_outcome_and_does_not_drop_event(self):
         connection = sqlite3.connect(":memory:")
@@ -30,6 +30,7 @@ class SnapshotPersistenceRetryTests(unittest.TestCase):
             """INSERT INTO pumpportal_migration_event_inbox
             VALUES ('event','mint','pending',0,NULL,NULL,NULL)"""
         )
+        connection.commit()
         _mark_migration_discovery_attempt(
             connection, "mint", "2026-10-16T00:00:00+00:00",
             "success_empty", "no matching pool",
@@ -41,7 +42,7 @@ class SnapshotPersistenceRetryTests(unittest.TestCase):
         ).fetchone()
         self.assertEqual(row[0], "pending")
         self.assertEqual(row[1], 1)
-        self.assertTrue(row[2].startswith("2026-10-16T00:01:00"))
+        self.assertTrue(row[2].startswith("2026-10-16T00:00:15"))
         self.assertEqual(row[3], "no matching pool")
         self.assertEqual(row[4], "provider_returned_no_market_pair")
         connection.close()

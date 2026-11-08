@@ -22,6 +22,7 @@ from app.providers.solana_tracker import configured_solana_tracker_api_keys
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ROSTER_PATH = ROOT / "config" / "kol_wallets.json"
 STREAM_URL = "wss://datastream.solanatracker.io/{}"
+KOL_TRADE_ROOM = "transaction:kol"
 LOGGER = logging.getLogger(__name__)
 
 
@@ -100,7 +101,7 @@ def load_wallet_roster(path=DEFAULT_ROSTER_PATH):
 
 
 def normalize_wallet_trade(message, *, expected_wallet=None):
-    """Parse a Datastream wallet event; only infer side from mint direction."""
+    """Parse one Datastream trade; only infer side from mint direction."""
     if not isinstance(message, dict):
         return None
     data = message.get("data", message)
@@ -112,17 +113,24 @@ def normalize_wallet_trade(message, *, expected_wallet=None):
     side = data.get("type")
     if side not in {"buy", "sell"}:
         return None
-    from_leg, to_leg = data.get("from"), data.get("to")
+    token = data.get("token")
+    token = token if isinstance(token, dict) else {}
+    metadata = data.get("meta")
+    metadata = metadata if isinstance(metadata, dict) else {}
+    from_leg = data.get("from") or token.get("from") or metadata.get("from")
+    to_leg = data.get("to") or token.get("to") or metadata.get("to")
     if not isinstance(from_leg, dict) or not isinstance(to_leg, dict):
         return None
-    from_mint, to_mint = from_leg.get("address"), to_leg.get("address")
+    from_mint = from_leg.get("address") or from_leg.get("mint")
+    to_mint = to_leg.get("address") or to_leg.get("mint")
     if side == "buy":
         mint, token_leg = to_mint, to_leg
     else:
         mint, token_leg = from_mint, from_leg
-    token = token_leg.get("token") if isinstance(token_leg, dict) else None
-    if isinstance(token, dict):
-        mint = token.get("address") or mint
+    nested_token = token_leg.get("token")
+    if isinstance(nested_token, dict):
+        mint = nested_token.get("address") or mint
+    mint = mint or data.get("mint")
     signature = data.get("tx")
     timestamp = data.get("time")
     if not is_solana_public_key(mint) or not isinstance(signature, str) or not signature:
@@ -136,10 +144,10 @@ def normalize_wallet_trade(message, *, expected_wallet=None):
         ).isoformat()
     except (OverflowError, OSError, ValueError):
         return None
-    amount = token_leg.get("amount")
+    amount = token_leg.get("amount", data.get("amount"))
     amount = _finite_number(amount)
     volume = data.get("volume")
-    volume_usd = volume.get("usd") if isinstance(volume, dict) else None
+    volume_usd = volume.get("usd") if isinstance(volume, dict) else volume
     volume_usd = _finite_number(volume_usd)
     return {
         "mint": mint,
@@ -151,6 +159,22 @@ def normalize_wallet_trade(message, *, expected_wallet=None):
         "volume_usd": volume_usd,
         "raw_json": json.dumps(message, ensure_ascii=False, separators=(",", ":")),
     }
+
+
+def normalize_kol_datastream_message(message, *, tracked_wallets):
+    """Extract configured wallets from the provider's shared KOL trade room."""
+    if not isinstance(message, dict):
+        return []
+    if message.get("type") != "message" or message.get("room") != KOL_TRADE_ROOM:
+        return []
+    payload = message.get("data")
+    trades = payload if isinstance(payload, list) else [payload]
+    normalized = []
+    for item in trades:
+        trade = normalize_wallet_trade(item)
+        if trade is not None and trade["wallet"] in tracked_wallets:
+            normalized.append(trade)
+    return normalized
 
 
 def _finite_number(value):
@@ -251,11 +275,9 @@ class KolWalletTrackerWorker:
                     self.websocket_url, ping_interval=20, ping_timeout=20,
                     close_timeout=5, max_size=2 * 1024 * 1024,
                 ) as websocket:
-                    for wallet in roster:
-                        await websocket.send(json.dumps({
-                            "type": "join", "room": f"wallet:{wallet}"
-                        }))
-                        await asyncio.sleep(0.02)
+                    await websocket.send(json.dumps({
+                        "type": "join", "room": KOL_TRADE_ROOM
+                    }))
                     self._set_state("connected", connected_since=connected_since)
                     while not self.stop_event.is_set():
                         try:
@@ -268,8 +290,9 @@ class KolWalletTrackerWorker:
                             continue
                         if await reply_to_datastream_ping(websocket, message):
                             continue
-                        trade = normalize_wallet_trade(message)
-                        if trade is not None and trade["wallet"] in roster:
+                        for trade in normalize_kol_datastream_message(
+                            message, tracked_wallets=roster
+                        ):
                             for attempt in range(3):
                                 try:
                                     await asyncio.to_thread(self._persist_trade, trade)

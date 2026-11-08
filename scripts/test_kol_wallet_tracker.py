@@ -1,13 +1,17 @@
 import asyncio
+import os
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from app.kol_wallet_tracker import (
     KolWalletTrackerWorker,
+    KOL_TRADE_ROOM,
     build_datastream_url,
     load_wallet_roster,
+    normalize_kol_datastream_message,
     normalize_wallet_trade,
     reply_to_datastream_ping,
 )
@@ -24,16 +28,35 @@ class KolWalletTrackerTests(unittest.TestCase):
         self.assertEqual(roster[self.WALLET], "Nosh")
 
     def test_dashboard_websocket_url_is_preferred_and_validated(self):
-        self.assertEqual(
-            build_datastream_url(websocket_url="wss://stream.example/key?auth=secret"),
-            "wss://stream.example/key?auth=secret",
-        )
-        self.assertEqual(
-            build_datastream_url(datastream_api_key="key/with space"),
-            "wss://datastream.solanatracker.io/key%2Fwith%20space",
-        )
-        with self.assertRaisesRegex(ValueError, "valid wss://"):
-            build_datastream_url(websocket_url="https://stream.example/key")
+        isolated_config = {
+            "SOLANA_TRACKER_WS_URL": "",
+            "SOLANA_TRACKER_DATASTREAM_URL": "",
+            "SOLANA_TRACKER_DATASTREAM_API_KEY": "",
+        }
+        with patch.dict(os.environ, isolated_config), patch(
+            "app.kol_wallet_tracker.load_dotenv"
+        ):
+            self.assertEqual(
+                build_datastream_url(
+                    websocket_url="wss://stream.example/key?auth=secret"
+                ),
+                "wss://stream.example/key?auth=secret",
+            )
+            self.assertEqual(
+                build_datastream_url(datastream_api_key="key/with space"),
+                "wss://datastream.solanatracker.io/key%2Fwith%20space",
+            )
+            with self.assertRaisesRegex(ValueError, "valid wss://"):
+                build_datastream_url(websocket_url="https://stream.example/key")
+
+        with patch.dict(
+            os.environ,
+            {**isolated_config, "SOLANA_TRACKER_WS_URL": "wss://env.example/key"},
+        ), patch("app.kol_wallet_tracker.load_dotenv"):
+            self.assertEqual(
+                build_datastream_url(websocket_url="wss://explicit.example/key"),
+                "wss://explicit.example/key",
+            )
 
     def test_json_ping_gets_pong_reply(self):
         class FakeSocket:
@@ -74,6 +97,62 @@ class KolWalletTrackerTests(unittest.TestCase):
         self.assertEqual(normalize_wallet_trade(sell)["side"], "sell")
         self.assertIsNone(normalize_wallet_trade(buy, expected_wallet="11111111111111111111111111111111"))
         self.assertIsNone(normalize_wallet_trade({"data": {**buy["data"], "type": "transfer"}}))
+
+    def test_normalizes_documented_kol_room_batch_and_filters_to_configured_wallets(self):
+        message = {
+            "type": "message",
+            "room": KOL_TRADE_ROOM,
+            "data": [
+                {
+                    "tx": "kol-buy-signature",
+                    "type": "buy",
+                    "wallet": self.WALLET,
+                    "time": 1792100000000,
+                    "amount": 10,
+                    "volume": 50,
+                    "token": {
+                        "from": {"address": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"},
+                        "to": {"address": self.MINT, "amount": 10},
+                    },
+                },
+                {
+                    "tx": "untracked-buy-signature",
+                    "type": "buy",
+                    "wallet": "11111111111111111111111111111111",
+                    "time": 1792100000000,
+                    "token": {
+                        "from": {"address": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"},
+                        "to": {"address": self.MINT, "amount": 10},
+                    },
+                },
+                {
+                    "tx": "kol-sell-signature",
+                    "type": "sell",
+                    "wallet": self.WALLET,
+                    "time": 1792100000000,
+                    "meta": {
+                        "from": {"address": self.MINT, "amount": 5},
+                        "to": {"address": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"},
+                    },
+                },
+            ],
+        }
+        trades = normalize_kol_datastream_message(
+            message, tracked_wallets={self.WALLET}
+        )
+        self.assertEqual(len(trades), 2)
+        self.assertEqual(trades[0]["mint"], self.MINT)
+        self.assertEqual(trades[0]["wallet"], self.WALLET)
+        self.assertEqual(trades[0]["volume_usd"], 50)
+        self.assertEqual(trades[1]["side"], "sell")
+        self.assertEqual(trades[1]["mint"], self.MINT)
+        self.assertEqual(
+            normalize_kol_datastream_message(
+                {**message, "room": "wallet:" + self.WALLET},
+                tracked_wallets={self.WALLET},
+            ),
+            [],
+        )
 
     def test_persists_wallet_roster_and_deduplicates_trade_signatures(self):
         with tempfile.TemporaryDirectory() as temp_dir:

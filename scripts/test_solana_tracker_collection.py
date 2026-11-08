@@ -4,15 +4,35 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
-from app.db import connect
+from app.db import (
+    SQLITE_RUNTIME_BUSY_TIMEOUT_MS,
+    connect as connect_hunter_database,
+    initialize_callout_schema,
+)
 from app.providers.solana_tracker import SolanaTrackerError
 from app.solana_tracker_collection import (
-    TOKEN_INFO_INTERVAL_SECONDS,
-    TOKEN_INFO_RETRY_SECONDS,
+    CALLOUT_WATCH_INTERVAL_SECONDS,
+    MAX_CALLOUT_WATCH_TOKEN_INFO_ATTEMPTS_PER_MINT,
+    MAX_MIGRATION_POOL_STATS_FAILURES,
+    MAX_MIGRATION_TOKEN_INFO_ATTEMPTS_PER_MINT,
     SolanaTrackerCollectionWorker,
     _token_authority_evidence,
+    _token_profile_metadata,
 )
+
+
+def connect(path):
+    initialized = connect_hunter_database(path)
+    initialized.close()
+    schema_connection = sqlite3.connect(path)
+    initialize_callout_schema(schema_connection)
+    schema_connection.commit()
+    schema_connection.close()
+    return sqlite3.connect(
+        path, timeout=SQLITE_RUNTIME_BUSY_TIMEOUT_MS / 1000
+    )
 
 
 class FakeSolanaTrackerClient:
@@ -21,8 +41,22 @@ class FakeSolanaTrackerClient:
         self.latest_payload = []
         self.latest_error = None
         self.token_info_error = None
+        self.pool_stats_error = None
+        self.pool_stats_payload = {}
         self.token_info_payload = {
-            "token": {"mint": "mint-1"},
+            "token": {
+                "mint": "mint-1",
+                "name": "Test Token",
+                "symbol": "TEST",
+                "description": "Provider profile description.",
+                "image": "https://cdn.example/test.png",
+                "strictSocials": {
+                    "twitter": "https://x.com/test?tracking=ignored",
+                    "telegram": {"url": "https://t.me/test"},
+                    "website": "http://insecure.example/test",
+                    "invalid": "https://user:pass@example.com/test",
+                },
+            },
             "pools": [{
                 "poolId": "pool-1",
                 "tokenAddress": "mint-1",
@@ -53,15 +87,33 @@ class FakeSolanaTrackerClient:
             raise self.token_info_error
         return self.token_info_payload
 
+    def get_pool_stats(self, mint, pool_id):
+        self.calls.append(("pool_stats", mint, pool_id))
+        if self.pool_stats_error is not None:
+            raise self.pool_stats_error
+        return self.pool_stats_payload
+
 
 
 
 
 class SolanaTrackerCollectionTests(unittest.TestCase):
+    def test_callout_watch_does_not_spend_solana_tracker_requests(self):
+        self.assertEqual(CALLOUT_WATCH_INTERVAL_SECONDS, 60 * 60)
+        self.assertEqual(MAX_CALLOUT_WATCH_TOKEN_INFO_ATTEMPTS_PER_MINT, 0)
+
+    def test_migration_market_data_uses_one_request_per_endpoint(self):
+        self.assertEqual(MAX_MIGRATION_TOKEN_INFO_ATTEMPTS_PER_MINT, 1)
+        self.assertEqual(MAX_MIGRATION_POOL_STATS_FAILURES, 1)
+
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.db_path = Path(self.temp_dir.name) / "hunter.db"
-        self.now = datetime(2026, 10, 15, 3, 0, tzinfo=timezone.utc)
+        # Leave a small future margin so the worker's real request-completion
+        # timestamps remain before the deterministic simulated retry times.
+        self.now = (
+            datetime.now(timezone.utc) + timedelta(seconds=10)
+        ).replace(microsecond=0)
         self.mint = "mint-1"
         connection = connect(self.db_path)
         connection.execute(
@@ -82,6 +134,10 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         connection.commit()
         connection.close()
         self.api = FakeSolanaTrackerClient()
+        self.rugcheck_gate_patch = patch(
+            "app.callouts._rug_risk_gate", return_value={"status": "PASS"}
+        )
+        self.rugcheck_gate_patch.start()
         self.worker = SolanaTrackerCollectionWorker(
             self.api,
             db_path=self.db_path,
@@ -89,6 +145,7 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         )
 
     def tearDown(self):
+        self.rugcheck_gate_patch.stop()
         self.temp_dir.cleanup()
 
     def _insert_lifecycle(
@@ -130,8 +187,8 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
             result,
             {
                 "eligible_tokens": 1,
-                "discovery_requests": 1,
-                "discovery_status": "completed",
+                "discovery_requests": 0,
+                "discovery_status": "disabled",
                 "discovery_records": 0,
                 "discovery_candidates_added": 0,
                 "token_info_requests": 1,
@@ -140,13 +197,14 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         )
         self.assertEqual(
             self.api.calls,
-            [("latest", 1), ("token_info", self.mint)],
+            [("token_info", self.mint)],
         )
         connection = sqlite3.connect(self.db_path)
         row = connection.execute(
             """SELECT mint,snapshot_id,status,risk_fee_total,risk_fees_json,
                       authority_status,authority_evidence_json,bundler_status,
-                      bundler_count,bundler_total_percentage,risk_bundlers_json
+                      bundler_count,bundler_total_percentage,risk_bundlers_json,
+                      token_profile_json
             FROM solana_tracker_token_info_observations"""
         ).fetchone()
         scheduled = connection.execute(
@@ -159,6 +217,18 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         self.assertEqual(json.loads(row[4]), {"total": 12.5, "network": 2})
         self.assertEqual(row[7:10], ("observed", 3, 8.25))
         self.assertEqual(json.loads(row[10])["wallets"][0]["address"], "wallet-1")
+        profile = json.loads(row[11])
+        self.assertEqual(profile["status"], "available")
+        self.assertEqual(profile["mint"], self.mint)
+        self.assertEqual(profile["description"], "Provider profile description.")
+        self.assertEqual(profile["image_url"], "https://cdn.example/test.png")
+        self.assertEqual(
+            profile["social_links"],
+            [
+                {"platform": "twitter", "url": "https://x.com/test"},
+                {"platform": "telegram", "url": "https://t.me/test"},
+            ],
+        )
         authority = json.loads(row[6])
         self.assertEqual(row[5], "valid")
         self.assertEqual(
@@ -170,9 +240,97 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         )
         self.assertEqual(scheduled[0], self.now.isoformat())
         self.assertEqual(
-            scheduled[1],
-            (self.now + timedelta(seconds=TOKEN_INFO_INTERVAL_SECONDS)).isoformat(),
+            datetime.fromisoformat(scheduled[1]).year, 9999
         )
+
+    def test_exact_pumpswap_recovery_is_eligible_for_fee_observation(self):
+        connection = connect(self.db_path)
+        evidence = {
+            "migration_market_recovery": True,
+            "provider": "dexscreener",
+            "dex_id": "pumpswap",
+            "pair_address": "pool-1",
+            "market_source_ts": self.now.isoformat(),
+            "pairing_context": {
+                "pairing_status": "verified_exact_mint",
+                "target_token_mint": self.mint,
+            },
+        }
+        connection.execute(
+            """UPDATE token_lifecycle_observations
+            SET source='dexscreener_pumpswap',migration_signature=NULL,
+                evidence_json=? WHERE snapshot_id=?""",
+            (json.dumps(evidence), self.snapshot_id),
+        )
+        eligible = self.worker._eligible_tokens(connection, self.now)
+        connection.close()
+        self.assertEqual(
+            [(row["snapshot_id"], row["mint"]) for row in eligible],
+            [(self.snapshot_id, self.mint)],
+        )
+
+    def test_token_profile_requires_exact_mint_and_filters_unsafe_links(self):
+        mismatched = _token_profile_metadata(
+            {"token": {"mint": "different-mint", "description": "Wrong token"}},
+            self.mint,
+        )
+        self.assertEqual(mismatched["status"], "identity_mismatch")
+        self.assertEqual(mismatched["social_links"], [])
+
+        profile = _token_profile_metadata(
+            {
+                "token": {
+                    "mint": self.mint,
+                    "description": "d" * 1300,
+                    "strictSocials": {
+                        "valid": "https://example.com/profile?secret=ignored",
+                        "direct_tweet": "https://x.com/dev/status/2111577001563693181",
+                        "http": "http://example.com/profile",
+                        "credentials": "https://user:pass@example.com/profile",
+                        "malformed": "https://[broken",
+                        "oversized": "https://example.com/" + "x" * 1000,
+                    },
+                }
+            },
+            self.mint,
+        )
+        self.assertEqual(len(profile["description"]), 1200)
+        self.assertEqual(
+            profile["social_links"],
+            [
+                {"platform": "valid", "url": "https://example.com/profile"},
+                {
+                    "platform": "direct_tweet",
+                    "url": "https://x.com/dev/status/2111577001563693181",
+                },
+            ],
+        )
+
+    def test_discovery_recovers_after_persistent_database_lock(self):
+        blocker = sqlite3.connect(self.db_path, timeout=0)
+        blocker.execute("PRAGMA journal_mode=WAL")
+        blocker.execute("BEGIN IMMEDIATE")
+        blocker.execute(
+            "INSERT INTO candidates (mint,first_seen_at) VALUES ('lock-holder',?)",
+            (self.now.isoformat(),),
+        )
+        try:
+            with patch("app.db.SQLITE_RUNTIME_BUSY_TIMEOUT_MS", 1):
+                with patch("app.db.time.sleep"):
+                    deferred = self.worker.discover_if_due(now=self.now)
+            self.assertEqual(deferred["status"], "deferred_database_lock")
+            self.assertEqual(self.api.calls, [])
+        finally:
+            blocker.rollback()
+            blocker.close()
+
+        self.api.latest_payload = [{
+            "token": {"mint": "So11111111111111111111111111111111111111112", "symbol": "SOL"},
+            "pools": [],
+        }]
+        result = self.worker.discover_if_due(now=self.now)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(self.api.calls, [("latest", 1)])
 
     def test_authority_parser_fails_closed_for_missing_or_malformed_fields(self):
         base = {
@@ -252,7 +410,7 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
             evidence["fields"]["freeze_authority"]["status"], "absent"
         )
 
-    def test_excluded_mint_is_not_eligible_for_token_info(self):
+    def test_confirmed_migration_overrides_old_candidate_exclusion(self):
         connection = connect(self.db_path)
         connection.execute(
             """INSERT INTO candidate_tracking_exclusions
@@ -264,13 +422,12 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         eligible = self.worker._eligible_tokens(connection, self.now)
         connection.close()
 
-        self.assertEqual(eligible, [])
+        self.assertEqual([row["mint"] for row in eligible], [self.mint])
 
-    def test_unmigrated_unsocial_low_cap_and_unverified_pairs_are_not_requested(self):
+    def test_only_verified_migrated_pairs_are_requested_even_below_market_cap(self):
         connection = connect(self.db_path)
         for index, updates in enumerate((
             {"status": "CURVE_ACTIVE"},
-            {"status": "MIGRATED_CONFIRMED", "has_social": 0},
             {"status": "MIGRATED_CONFIRMED", "market_cap_usd": 19_999},
             {"status": "MIGRATED_CONFIRMED", "pairing_status": "unverified"},
         ), start=2):
@@ -316,54 +473,264 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         self.assertEqual(result["token_info_requests"], 1)
         self.assertEqual(
             [call for call in self.api.calls if call[0] == "token_info"],
-            [("token_info", self.mint)],
+            [("token_info", "mint-3")],
         )
 
-    def test_successful_requests_are_limited_to_daily_interval(self):
-        self.worker.collect_once(now=self.now)
-        before_due = self.worker.collect_once(now=self.now + timedelta(hours=23))
-        next_day = self.now + timedelta(days=1)
+    def test_token_info_is_requested_even_when_legacy_dex_social_flag_is_null(self):
         connection = connect(self.db_path)
         connection.execute(
-            "UPDATE snapshots SET ts=?,market_source_ts=? WHERE id=?",
-            (next_day.isoformat(), next_day.isoformat(), self.snapshot_id),
-        )
-        connection.execute(
-            """UPDATE token_lifecycle_observations
-            SET observed_at=?,evidence_json=json_set(
-                evidence_json,'$.received_at',?
-            ) WHERE snapshot_id=?""",
-            (next_day.isoformat(), next_day.isoformat(), self.snapshot_id),
+            "UPDATE snapshots SET has_social=NULL WHERE id=?",
+            (self.snapshot_id,),
         )
         connection.commit()
         connection.close()
+
+        result = self.worker.collect_once(now=self.now)
+
+        self.assertEqual(result["eligible_tokens"], 1)
+        self.assertEqual(result["token_info_requests"], 1)
+        self.assertIn(("token_info", self.mint), self.api.calls)
+
+    def test_successful_candidate_request_is_not_repeated_next_day(self):
+        self.worker.collect_once(now=self.now)
+        next_day = self.now + timedelta(days=2)
         due = self.worker.collect_once(now=next_day)
 
-        self.assertEqual(before_due["token_info_requests"], 0)
-        self.assertEqual(due["token_info_requests"], 1)
+        self.assertEqual(due["token_info_requests"], 0)
         self.assertEqual(
             [call[0] for call in self.api.calls].count("token_info"),
-            2,
+            1,
         )
 
-    def test_failed_request_retries_after_one_hour(self):
+    def test_failed_request_is_not_retried(self):
         self.api.token_info_error = SolanaTrackerError("temporary failure")
         first = self.worker.collect_once(now=self.now)
-        too_soon = self.worker.collect_once(now=self.now + timedelta(minutes=59))
+        later = self.worker.collect_once(now=self.now + timedelta(days=2))
         self.api.token_info_error = None
-        retry = self.worker.collect_once(now=self.now + timedelta(hours=1))
 
         self.assertEqual(first["token_info_failures"], 1)
-        self.assertEqual(too_soon["token_info_requests"], 0)
-        self.assertEqual(retry["token_info_requests"], 1)
-        self.assertEqual(TOKEN_INFO_RETRY_SECONDS, 60 * 60)
+        self.assertEqual(later["token_info_requests"], 0)
+        self.assertEqual(
+            [call[0] for call in self.api.calls].count("token_info"), 1
+        )
         connection = sqlite3.connect(self.db_path)
         statuses = connection.execute(
             """SELECT status FROM solana_tracker_token_info_observations
             ORDER BY id"""
         ).fetchall()
         connection.close()
-        self.assertEqual(statuses, [("failed",), ("success",)])
+        self.assertEqual(statuses, [("failed",)])
+
+    def test_market_stats_failure_keeps_fee_result_without_retry(self):
+        self.api.token_info_payload["pools"] = [{
+            "poolId": "11111111111111111111111111111111",
+            "tokenAddress": self.mint,
+            "quoteToken": "So11111111111111111111111111111111111111112",
+            "market": "pumpswap",
+            "price": {"usd": 0.01},
+            "tokenSupply": 1000000,
+            "liquidity": {"usd": 10000},
+        }]
+        self.api.pool_stats_error = SolanaTrackerError("temporary stats failure")
+        connection = connect(self.db_path)
+        connection.execute(
+            """INSERT INTO migration_enrichment_jobs
+            (event_id,mint,pool,event_received_at,created_at,updated_at)
+            VALUES ('event-1',?,'pump-amm',?,?,?)""",
+            (self.mint, self.now.isoformat(), self.now.isoformat(),
+             self.now.isoformat()),
+        )
+        connection.commit()
+        connection.close()
+
+        result = self.worker.collect_once(now=self.now)
+        connection = sqlite3.connect(self.db_path)
+        observation = connection.execute(
+            """SELECT status,market_stats_status FROM
+            solana_tracker_token_info_observations ORDER BY id DESC LIMIT 1"""
+        ).fetchone()
+        job = connection.execute(
+            """SELECT fee_status,dex_status,dex_attempt_count,
+                      dex_next_attempt_at,dex_last_error
+            FROM migration_enrichment_jobs WHERE event_id='event-1'"""
+        ).fetchone()
+        connection.close()
+
+        self.assertEqual(result["token_info_failures"], 0)
+        self.assertEqual(observation, ("success", "failed"))
+        self.assertEqual(job[:3], ("complete", "failed", 1))
+        self.assertIsNone(job[3])
+        self.assertIn("remained unavailable", job[4])
+
+        self.assertEqual(
+            [call[0] for call in self.api.calls].count("pool_stats"), 1
+        )
+
+    def test_migration_stats_are_skipped_when_token_info_fee_gate_fails(self):
+        pool_id = "11111111111111111111111111111111"
+        self.api.token_info_payload["risk"]["fees"]["total"] = 0.1
+        self.api.token_info_payload["pools"] = [{
+            "poolId": pool_id,
+            "tokenAddress": self.mint,
+            "quoteToken": "So11111111111111111111111111111111111111112",
+            "market": "pumpswap",
+            "price": {"usd": 0.01},
+            "tokenSupply": 1_000_000,
+            "marketCap": {"usd": 10_000},
+            "liquidity": {"usd": 10_000},
+        }]
+        self.api.pool_stats_payload = {
+            "24h": {"buys": 60, "sells": 40, "volume": {"total": 500}},
+        }
+        connection = connect(self.db_path)
+        connection.execute(
+            """INSERT INTO migration_enrichment_jobs
+            (event_id,mint,pool,event_received_at,created_at,updated_at)
+            VALUES ('event-fee-fail',?,'pump-amm',?,?,?)""",
+            (self.mint, self.now.isoformat(), self.now.isoformat(),
+             self.now.isoformat()),
+        )
+        connection.commit()
+        connection.close()
+
+        result = self.worker.collect_once(now=self.now)
+
+        self.assertEqual(result["token_info_failures"], 0)
+        self.assertNotIn(("pool_stats", self.mint, pool_id), self.api.calls)
+        connection = sqlite3.connect(self.db_path)
+        observation = connection.execute(
+            """SELECT market_stats_status FROM
+            solana_tracker_token_info_observations ORDER BY id DESC LIMIT 1"""
+        ).fetchone()
+        job = connection.execute(
+            "SELECT dex_status FROM migration_enrichment_jobs "
+            "WHERE event_id='event-fee-fail'"
+        ).fetchone()
+        snapshot = connection.execute(
+            "SELECT buys_h24,sells_h24,volume_h24_usd FROM snapshots "
+            "WHERE id=(SELECT MAX(id) FROM snapshots WHERE mint=?)",
+            (self.mint,),
+        ).fetchone()
+        connection.close()
+        self.assertEqual(observation, ("skipped_preeligibility",))
+        self.assertEqual(job, ("skipped_ineligible",))
+        self.assertEqual(snapshot, (None, None, None))
+
+    def test_migration_waits_for_rugcheck_pass_before_tracker_request(self):
+        connection = connect(self.db_path)
+        connection.execute(
+            """INSERT INTO migration_enrichment_jobs
+            (event_id,mint,pool,event_received_at,created_at,updated_at)
+            VALUES ('event-rugcheck-pending',?,'pump-amm',?,?,?)""",
+            (self.mint, self.now.isoformat(), self.now.isoformat(),
+             self.now.isoformat()),
+        )
+        connection.commit()
+        connection.close()
+
+        with patch(
+            "app.callouts._rug_risk_gate",
+            return_value={"status": "UNSUPPORTED", "reason": "not_observed"},
+        ):
+            result = self.worker.collect_once(now=self.now)
+
+        self.assertEqual(result["token_info_requests"], 0)
+        self.assertEqual(self.api.calls, [])
+
+    def test_legacy_failed_migration_is_not_retried(self):
+        pool_id = "11111111111111111111111111111111"
+        self.api.token_info_payload["pools"] = [{
+            "poolId": pool_id,
+            "tokenAddress": self.mint,
+            "quoteToken": "So11111111111111111111111111111111111111112",
+            "market": "pumpswap",
+            "price": {"usd": 0.01},
+            "tokenSupply": 1_000_000,
+            "marketCap": {"usd": 10_000},
+            "liquidity": {"usd": 10_000},
+        }]
+        self.api.pool_stats_payload = {
+            "24h": {"buys": 60, "sells": 40},
+        }
+        connection = connect(self.db_path)
+        connection.execute(
+            """INSERT INTO migration_enrichment_jobs
+            (event_id,mint,pool,event_received_at,fee_status,fee_attempt_count,
+             dex_status,dex_attempt_count,dex_last_error,created_at,updated_at)
+            VALUES ('legacy-event',?,'pump-amm',?,'complete',2,'failed',2,?,?,?)""",
+            (
+                self.mint, self.now.isoformat(),
+                "Solana Tracker exact migration market remained unavailable "
+                "after 2 attempts; market fields remain unknown.",
+                self.now.isoformat(), self.now.isoformat(),
+            ),
+        )
+        connection.execute(
+            """INSERT INTO solana_tracker_token_info_schedule
+            (mint,last_attempt_at,next_attempt_at,updated_at)
+            VALUES (?,?,?,?)""",
+            (
+                self.mint,
+                self.now.isoformat(),
+                "9999-12-31T23:59:59+00:00",
+                self.now.isoformat(),
+            ),
+        )
+        connection.commit()
+        connection.close()
+
+        result = self.worker.collect_once(now=self.now)
+
+        self.assertEqual(result["token_info_requests"], 0)
+        self.assertNotIn(("pool_stats", self.mint, pool_id), self.api.calls)
+        connection = sqlite3.connect(self.db_path)
+        job = connection.execute(
+            "SELECT dex_status,dex_attempt_count,dex_last_error "
+            "FROM migration_enrichment_jobs WHERE event_id='legacy-event'"
+        ).fetchone()
+        connection.close()
+        self.assertEqual(job[:2], ("failed", 2))
+        self.assertIn("remained unavailable", job[2])
+
+    def test_market_stats_without_h24_buy_sell_counts_remain_incomplete(self):
+        pool_id = "11111111111111111111111111111111"
+        self.api.token_info_payload["pools"] = [{
+            "poolId": pool_id,
+            "tokenAddress": self.mint,
+            "quoteToken": "So11111111111111111111111111111111111111112",
+            "market": "pumpswap",
+            "price": {"usd": 0.01},
+            "tokenSupply": 1_000_000,
+            "liquidity": {"usd": 10_000},
+        }]
+        self.api.pool_stats_payload = {"1h": {"buys": 10, "sells": 2}}
+        connection = connect(self.db_path)
+        connection.execute(
+            """INSERT INTO migration_enrichment_jobs
+            (event_id,mint,pool,event_received_at,created_at,updated_at)
+            VALUES ('event-missing-h24',?,'pump-amm',?,?,?)""",
+            (self.mint, self.now.isoformat(), self.now.isoformat(),
+             self.now.isoformat()),
+        )
+        connection.commit()
+        connection.close()
+
+        self.worker.collect_once(now=self.now)
+
+        connection = sqlite3.connect(self.db_path)
+        observation = connection.execute(
+            """SELECT market_stats_status,market_stats_error FROM
+            solana_tracker_token_info_observations ORDER BY id DESC LIMIT 1"""
+        ).fetchone()
+        job = connection.execute(
+            "SELECT dex_status,dex_next_attempt_at FROM migration_enrichment_jobs "
+            "WHERE event_id='event-missing-h24'"
+        ).fetchone()
+        connection.close()
+        self.assertEqual(observation[0], "failed")
+        self.assertIn("required 24h buy/sell counts", observation[1])
+        self.assertEqual(job[0], "failed")
+        self.assertIsNone(job[1])
 
     def test_invalid_fee_payload_counts_as_failure_and_retries(self):
         self.api.token_info_payload = {"risk": {"fees": {"total": "unknown"}}}
@@ -439,13 +806,61 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         connection.close()
         self.assertIsNone(pool)
 
+    def test_latest_tokens_reactivates_dormant_exact_mint_at_threshold(self):
+        mint = "So11111111111111111111111111111111111111112"
+        connection = connect(self.db_path)
+        connection.execute(
+            "INSERT INTO candidates(mint,first_seen_at) VALUES (?,?)",
+            (mint, self.now.isoformat()),
+        )
+        connection.execute(
+            """INSERT INTO candidate_tracking_exclusions
+            (mint,excluded_at,snapshot_id,failed_criteria_json,exclusion_type)
+            VALUES (?,?,?,?,'below_market_cap')""",
+            (
+                mint, self.now.isoformat(), self.snapshot_id,
+                '{"threshold_usd":20000}',
+            ),
+        )
+        connection.commit()
+        connection.close()
+        self.api.latest_payload = [
+            {
+                "token": {"mint": mint, "symbol": "SOL"},
+                "pools": [{
+                    "poolId": "pool-reactivated",
+                    "tokenAddress": mint,
+                    "marketCap": {"usd": 25000.0},
+                }],
+            }
+        ]
+
+        result = self.worker.discover_if_due(now=self.now)
+
+        self.assertEqual(result["candidates_added"], 0)
+        connection = connect(self.db_path)
+        try:
+            self.assertIsNone(connection.execute(
+                "SELECT 1 FROM candidate_tracking_exclusions WHERE mint=?",
+                (mint,),
+            ).fetchone())
+            self.assertEqual(
+                connection.execute(
+                    "SELECT mint FROM pools WHERE pool_address='pool-reactivated'"
+                ).fetchone()[0],
+                mint,
+            )
+        finally:
+            connection.close()
+
     def test_discovery_is_rate_limited_and_budget_rejections_are_not_http_requests(self):
         first = self.worker.discover_if_due(now=self.now)
-        second = self.worker.discover_if_due(now=self.now + timedelta(minutes=29))
+        second = self.worker.discover_if_due(now=self.now + timedelta(minutes=4))
         self.api.latest_error = SolanaTrackerError(
-            "Solana Tracker monthly request budget is exhausted."
+            "Solana Tracker monthly request budget is exhausted.",
+            quota_exhausted=True,
         )
-        rejected = self.worker.discover_if_due(now=self.now + timedelta(minutes=31))
+        rejected = self.worker.discover_if_due(now=self.now + timedelta(minutes=30))
 
         self.assertEqual(first["requests"], 1)
         self.assertEqual(second["status"], "not_due")
@@ -473,7 +888,7 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         self.assertEqual(retry["status"], "failed")
         self.assertEqual([call[0] for call in self.api.calls].count("latest"), 2)
 
-    def test_token_info_429_retry_after_overrides_normal_interval(self):
+    def test_token_info_429_is_not_retried(self):
         self.api.token_info_error = SolanaTrackerError(
             "rate limited",
             http_status=429,
@@ -481,19 +896,13 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         )
 
         first = self.worker.collect_once(now=self.now)
-        before_retry = self.worker.collect_once(
-            now=self.now + timedelta(seconds=119)
-        )
-        retry = self.worker.collect_once(
-            now=self.now + timedelta(seconds=120)
-        )
+        retry = self.worker.collect_once(now=self.now + timedelta(days=1))
 
         self.assertEqual(first["token_info_failures"], 1)
-        self.assertEqual(before_retry["token_info_requests"], 0)
-        self.assertEqual(retry["token_info_failures"], 1)
+        self.assertEqual(retry["token_info_requests"], 0)
         self.assertEqual(
             [call[0] for call in self.api.calls].count("token_info"),
-            2,
+            1,
         )
 
 

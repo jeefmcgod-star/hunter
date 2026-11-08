@@ -1,8 +1,14 @@
 import json
 import logging
 import math
+import os
+import random
+import re
 import sqlite3
+import statistics
+import time
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -13,17 +19,47 @@ from app.token_filters import (
 )
 from app.db import (
     DB_PATH,
-    SQLITE_RUNTIME_BUSY_TIMEOUT_MS,
+    connect_runtime as connect_hunter_database,
+    coordinate_database_writes,
     initialize_callout_schema,
+    run_write_transaction,
+    runtime_schema_is_bootstrapped,
 )
-from app.thesis import MAX_MARKET_EVIDENCE_AGE, build_candidate_thesis
+from app.ml_pipeline import (
+    capture_eligible_decision,
+    process_ml_pipeline,
+)
+from app.thesis import (
+    MAX_MARKET_EVIDENCE_AGE,
+    assess_callout_with_groq,
+    build_candidate_thesis,
+    generate_token_thesis,
+)
+from app.social_research import (
+    SocialAnalysisError,
+    _safe_groq_text,
+    _get_groq_client,
+    configured_groq_api_keys,
+    configured_groq_api_key_slot,
+    configured_groq_models,
+    next_configured_groq_api_key,
+)
+from app.groq_key_manager import (
+    next_eligible_at as groq_next_eligible_at,
+    record_failure as record_groq_failure,
+)
 from app.token_creation import is_solana_public_key
+from app.momentum import resolve_momentum_window
 from app.token_analysis import (
     METRIC_GROUPS,
+    kol_wallet_confidence_band,
+    load_token_analysis,
     _pairing_context,
     _authority_resolution,
-    load_token_analysis,
+    _solana_tracker_token_profile,
 )
+from app.x_social_scraper import scrape_x_evidence
+from app.migration_enrichment import MAX_MIGRATION_HOLDER_ATTEMPTS
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,10 +70,25 @@ LOGGER = logging.getLogger(__name__)
 LEGACY_CALLOUT_OUTCOME_RULE_ID = "price_1_2x_within_120m_v1"
 CALLOUT_OUTCOME_RULE_ID = "market_cap_1_2x_within_24h_v2"
 CALLOUT_OUTCOME_WINDOW_MINUTES = 1440
-LEGACY_CALLOUT_PEAK_WINDOW_MINUTES = 240
-CALLOUT_PEAK_WINDOW_MINUTES = 1440
+CALLOUT_OUTCOME_MAX_GAP_MINUTES = 75
 CALLOUT_HIGH_VOLUME_TO_MARKET_CAP_PREFERENCE = 1.7
 CALLOUT_FEE_MAX_AGE = timedelta(hours=25)
+CALLOUT_SECURITY_MAX_AGE = timedelta(minutes=10)
+CALLOUT_HOLDER_CONCENTRATION_LIMITS_PCT = {
+    "top1_nonpool_pct": 35.0,
+    "top5_nonpool_pct": 65.0,
+    "top10_nonpool_pct": 70.0,
+}
+RECENT_SAME_PAIR_MIN_GAP_SECONDS = 60
+RECENT_SAME_PAIR_MAX_GAP_SECONDS = 300
+CALLOUT_THESIS_MAX_ATTEMPTS = 2
+CALLOUT_THESIS_MAX_RECOVERIES = 1
+CALLOUT_THESIS_RETRY_SECONDS = 60
+CALLOUT_THESIS_MAX_RETRY_SECONDS = 24 * 60 * 60
+CALLOUT_THESIS_LEASE_SECONDS = 120
+CALLOUT_THESIS_TIMEOUT_SECONDS = 20.0
+CALLOUT_THESIS_ERROR_DETAILS_MAX_CHARS = 6000
+CALLOUT_GROQ_GATE_MAX_ATTEMPTS = 2
 
 
 def _now():
@@ -55,6 +106,127 @@ def _json(value):
     )
 
 
+def _callout_thesis_error_json(error, diagnostics):
+    diagnostic_fields = (
+        "error_type", "http_status", "provider_code", "provider_type",
+        "provider_message", "stage", "model", "attempt", "retryable",
+        "validation_stage", "failure_location", "validation_error",
+        "response_excerpt",
+        "api_key_slot", "estimated_total_tokens", "limit_tokens",
+        "local_failure_type", "finish_reason", "correction_attempt",
+        "output_token_limit", "completion_tokens", "token_limit_reached",
+        "key_failovers", "quota_scope",
+    )
+    bounded_diagnostics = {}
+    known_stages = {
+        "post extraction",
+        "token metrics thesis",
+        "token metrics thesis validation",
+        "provider JSON-mode validation",
+        "persisted-analysis narrative generation",
+    }
+    for field in diagnostic_fields:
+        value = diagnostics.get(field)
+        if isinstance(value, str):
+            if field in {"stage", "validation_stage"} and value in known_stages:
+                bounded_diagnostics[field] = value
+            else:
+                bounded_diagnostics[field] = _safe_groq_text(
+                    value,
+                    800 if field == "response_excerpt" else
+                    300 if field in {"validation_error", "provider_message"} else
+                    100,
+                )
+        elif isinstance(value, (int, float, bool)) or value is None:
+            if field in diagnostics:
+                bounded_diagnostics[field] = value
+    attempted_slots = diagnostics.get("key_slots_attempted")
+    if isinstance(attempted_slots, list):
+        bounded_diagnostics["key_slots_attempted"] = [
+            _safe_groq_text(slot, 40)
+            for slot in attempted_slots[:9]
+            if isinstance(slot, str)
+        ]
+    selected_slots = diagnostics.get("key_slots_selected")
+    if isinstance(selected_slots, list):
+        bounded_diagnostics["key_slots_selected"] = [
+            _safe_groq_text(slot, 40)
+            for slot in selected_slots[:9]
+            if isinstance(slot, str)
+        ]
+    response_headers = diagnostics.get("response_headers")
+    if isinstance(response_headers, dict):
+        safe_headers = {}
+        for name, value in response_headers.items():
+            normalized_name = str(name).lower()
+            if (
+                normalized_name == "retry-after"
+                or normalized_name.startswith(
+                    ("ratelimit-", "x-ratelimit-")
+                )
+            ):
+                safe_headers[normalized_name] = _safe_groq_text(value, 100)
+        if safe_headers:
+            bounded_diagnostics["response_headers"] = safe_headers
+    failover_events = diagnostics.get("key_failover_events")
+    if isinstance(failover_events, list):
+        bounded_diagnostics["key_failover_events"] = [
+            {
+                field: (
+                    {
+                        str(name).lower(): _safe_groq_text(value, 100)
+                        for name, value in event[field].items()
+                        if (
+                            str(name).lower() == "retry-after"
+                            or str(name).lower().startswith(
+                                ("ratelimit-", "x-ratelimit-")
+                            )
+                        )
+                    }
+                    if field == "response_headers"
+                    and isinstance(event.get(field), dict)
+                    else _safe_groq_text(event[field], 200)
+                    if isinstance(event.get(field), str)
+                    else event.get(field)
+                )
+                for field in (
+                    "from_key_slot", "to_key_slot", "http_status",
+                    "error_type", "provider_code", "provider_type",
+                    "provider_message", "response_headers",
+                )
+                if field in event
+            }
+            for event in failover_events[-3:]
+            if isinstance(event, dict)
+        ]
+
+    payload = {
+        "error_type": type(error).__name__[:80],
+        "message": _safe_groq_text(error, 500),
+        "diagnostics": bounded_diagnostics,
+    }
+    serialized = json.dumps(
+        payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")
+    )
+    if len(serialized) > CALLOUT_THESIS_ERROR_DETAILS_MAX_CHARS:
+        payload["message"] = _safe_groq_text(error, 250)
+        payload["diagnostics"].pop("provider_message", None)
+        payload["diagnostics"].pop("model", None)
+        serialized = json.dumps(
+            payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")
+        )
+    if len(serialized) > CALLOUT_THESIS_ERROR_DETAILS_MAX_CHARS:
+        payload = {
+            "error_type": type(error).__name__[:80],
+            "message": "Error details exceeded the storage limit.",
+            "diagnostics": {},
+        }
+        serialized = json.dumps(
+            payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")
+        )
+    return serialized
+
+
 def _number(value):
     if not _finite_numeric(value):
         return None
@@ -68,6 +240,82 @@ def _finite_numeric(value):
         return math.isfinite(value)
     except OverflowError:
         return False
+
+
+def _retry_delay_from_diagnostics(diagnostics, attempt):
+    status = diagnostics.get("http_status")
+    error_type = diagnostics.get("error_type")
+    provider_code = diagnostics.get("provider_code")
+    if (
+        provider_code == "json_validate_failed"
+        or diagnostics.get("local_failure_type") == "output_validation"
+        or error_type == "JSONDecodeError"
+    ):
+        return CALLOUT_THESIS_RETRY_SECONDS
+    if (
+        error_type == "request_budget_exceeded"
+        or isinstance(status, int) and status < 500 and status != 429
+           and not (status == 401 and diagnostics.get("key_specific_retryable"))
+        or diagnostics.get("retryable") is False
+    ):
+        return None
+
+    headers = diagnostics.get("response_headers")
+    headers = headers if isinstance(headers, dict) else {}
+    authoritative_delay = None
+    for name in (
+        "retry-after", "x-ratelimit-reset-tokens",
+        "x-ratelimit-reset-requests",
+    ):
+        value = headers.get(name)
+        if not isinstance(value, str) or not value.strip():
+            continue
+        value = value.strip()
+        try:
+            authoritative_delay = max(0, math.ceil(float(value)))
+        except ValueError:
+            try:
+                retry_at = parsedate_to_datetime(value)
+            except (TypeError, ValueError, OverflowError):
+                retry_at = None
+            if retry_at is not None and retry_at.tzinfo is not None:
+                authoritative_delay = max(
+                    0,
+                    math.ceil(
+                        (retry_at.astimezone(UTC)
+                         - datetime.now(UTC)).total_seconds()
+                    ),
+                )
+            else:
+                parts = re.findall(
+                    r"(\d+(?:\.\d+)?)\s*([hms])", value.casefold()
+                )
+                if parts:
+                    scale = {"h": 3600, "m": 60, "s": 1}
+                    authoritative_delay = math.ceil(
+                        sum(float(amount) * scale[unit] for amount, unit in parts)
+                    )
+        if authoritative_delay is not None:
+            break
+    if authoritative_delay is not None:
+        return min(
+            CALLOUT_THESIS_MAX_RETRY_SECONDS,
+            max(1, authoritative_delay),
+        )
+
+    if status == 429 or diagnostics.get("retryable") is True:
+        base_delay = min(
+            CALLOUT_THESIS_MAX_RETRY_SECONDS,
+            CALLOUT_THESIS_RETRY_SECONDS * (2 ** min(attempt - 1, 10)),
+        )
+        return max(
+            1,
+            min(
+                CALLOUT_THESIS_MAX_RETRY_SECONDS,
+                round(base_delay * random.uniform(0.8, 1.2)),
+            ),
+        )
+    return CALLOUT_THESIS_RETRY_SECONDS
 
 
 def _decoded_json(value):
@@ -99,13 +347,244 @@ def _load_callout_outcome_config():
         "rule_id": CALLOUT_OUTCOME_RULE_ID,
         "target_multiple": 1.2,
         "window_minutes": CALLOUT_OUTCOME_WINDOW_MINUTES,
-        "max_gap_minutes": 10,
-        "peak_window_minutes": CALLOUT_PEAK_WINDOW_MINUTES,
+        # Outcome sampling is deliberately hourly to cap provider requests.
+        # Allow normal scheduler/HTTP jitter while still rejecting stale gaps.
+        "max_gap_minutes": CALLOUT_OUTCOME_MAX_GAP_MINUTES,
+    }
+
+
+def _load_callout_timing_config():
+    path = ROOT / "config" / "collection.json"
+    with path.open(encoding="utf-8") as source:
+        config = json.load(source).get("callout_timing", {})
+    if not isinstance(config, dict):
+        raise ValueError("collection.json callout_timing must be an object")
+    return config
+
+
+def _pre_dispatch_timing_assessment(
+    snapshot, metrics, config=None, now=None, same_pair_recent=None,
+):
+    """Defer measured declines and source conflicts; unknown data stays explicit."""
+    config = config or _load_callout_timing_config()
+    if not config.get("enabled", True):
+        return {"status": "pass", "reason": "timing_gate_disabled"}
+    snapshot_time = _profile_time(snapshot.get("ts"))
+    source_time = _market_source_time(snapshot.get("market_source_ts"))
+    if snapshot_time is None or source_time is None or source_time > snapshot_time:
+        return {"status": "unknown", "reason": "market_timestamp_missing_or_future"}
+    max_age = _number(config.get("max_market_data_age_seconds"))
+    if max_age is None or max_age < 0:
+        return {"status": "unknown", "reason": "invalid_freshness_configuration"}
+    if (snapshot_time - source_time).total_seconds() > max_age:
+        return {"status": "unknown", "reason": "market_data_stale"}
+    liquidity = _number(snapshot.get("liquidity_usd"))
+    if liquidity is None or liquidity <= 0:
+        return {"status": "unknown", "reason": "liquidity_missing"}
+    current = _number(snapshot.get("price_usd"))
+    if current is None or current <= 0:
+        return {"status": "unknown", "reason": "price_missing"}
+    m5_resolved = resolve_momentum_window(metrics, "m5")
+    h1_resolved = resolve_momentum_window(metrics, "h1")
+    m5 = m5_resolved["value"]
+    h1 = h1_resolved["value"]
+    m5_source = m5_resolved["source"]
+    h1_source = h1_resolved["source"]
+    recent_elapsed_seconds = None
+    if m5 is None and m5_resolved["status"] == "unknown" and isinstance(same_pair_recent, dict):
+        recent_change = _number(same_pair_recent.get("change_pct"))
+        recent_elapsed_seconds = _number(
+            same_pair_recent.get("elapsed_seconds")
+        )
+        if (
+            recent_change is not None
+            and recent_elapsed_seconds is not None
+            and snapshot.get("market_source") in {
+                "dexscreener", "solana_tracker"
+            }
+            and snapshot.get("market_data_status") == "complete"
+            and snapshot.get("pairing_status") == "verified_exact_mint"
+            and isinstance(snapshot.get("pair_address"), str)
+            and snapshot["pair_address"]
+            and RECENT_SAME_PAIR_MIN_GAP_SECONDS
+            <= recent_elapsed_seconds
+            <= RECENT_SAME_PAIR_MAX_GAP_SECONDS
+            and same_pair_recent.get("source") == "same_pair_observations"
+        ):
+            m5 = recent_change
+            m5_source = "same_pair_observations"
+        else:
+            recent_elapsed_seconds = None
+    h6 = _number(metrics.get("price_return_h6_pct"))
+    h6_source = "derived" if h6 is not None else "unavailable"
+    if h1 is None and h1_resolved["status"] == "unknown":
+        h1 = _number(metrics.get("price_change_h1_pct"))
+        if h1 is not None:
+            h1_source = "provider"
+    if h6 is None:
+        h6 = _number(metrics.get("price_change_h6_pct"))
+        if h6 is not None:
+            h6_source = "provider"
+    history_sources = {
+        "m5": m5_source,
+        "h1": h1_source,
+        "h6": h6_source,
+    }
+    short_window = {
+        "change_pct": m5,
+        "source": m5_source,
+        "observed_window_seconds": recent_elapsed_seconds,
+    }
+    momentum_status = (
+        "available"
+        if m5 is not None and (h1 is not None or h6 is not None)
+        else "unknown"
+    )
+    conflicting_windows = [
+        name for name, result in (("m5", m5_resolved), ("h1", h1_resolved))
+        if result["status"] == "conflict"
+    ]
+    if conflicting_windows:
+        return {
+            "status": "defer",
+            "reason": "conflicting_price_momentum_sources",
+            "momentum_status": "conflicting",
+            "history_sources": history_sources,
+            "conflicting_windows": conflicting_windows,
+            "momentum_resolution": {"m5": m5_resolved, "h1": h1_resolved},
+        }
+    # A negative return by itself is not evidence of a sustained downtrend.
+    # Newly migrated pairs often show small negative moves due to early
+    # volatility, and provider windows can overlap or be based on very few
+    # trades. Defer only when there is a material short-term decline with
+    # confirmation from a broader window, or a material decline in both
+    # broader windows. Missing windows remain unknown rather than counting
+    # as confirmation.
+    downtrend_windows = [
+        name for name, value in (("m5", m5), ("h1", h1), ("h6", h6))
+        if value is not None and value < 0
+    ]
+    material_m5_decline = (
+        m5 is not None
+        and m5 <= float(config.get("downtrend_m5_pct", -12))
+    )
+    material_h1_decline = (
+        h1 is not None
+        and h1 <= float(config.get("downtrend_h1_pct", -15))
+    )
+    material_h6_decline = (
+        h6 is not None
+        and h6 <= float(config.get("downtrend_h6_pct", -25))
+    )
+    confirmed_downtrend = (
+        material_m5_decline and (material_h1_decline or material_h6_decline)
+    ) or (material_h1_decline and material_h6_decline)
+    if confirmed_downtrend:
+        return {
+            "status": "defer",
+            "reason": "price_momentum_downtrend",
+            "momentum_status": momentum_status,
+            "history_sources": history_sources,
+            "downtrend_windows": downtrend_windows,
+            "confirmed_downtrend_windows": [
+                name for name, material in (
+                    ("m5", material_m5_decline),
+                    ("h1", material_h1_decline),
+                    ("h6", material_h6_decline),
+                ) if material
+            ],
+            "observed": {
+                "price_return_m5_pct": m5,
+                "price_return_h1_pct": h1,
+                "price_return_h6_pct": h6,
+                "short_window": short_window,
+            },
+        }
+    drawdown_h1 = _number(metrics.get("max_drawdown_h1_pct"))
+    drawdown_h6 = _number(metrics.get("max_drawdown_h6_pct"))
+    liquidity_h1 = _number(metrics.get("liquidity_change_h1_pct"))
+    short_decline = (
+        m5 is not None
+        and m5 <= float(config.get("sharp_decline_m5_pct", -8))
+    )
+    # A sharp five-minute drawdown can be the start of a post-migration dump
+    # while h1/h6 still look positive from the launch spike. Defer for the
+    # configured short observation interval and re-evaluate before delivery.
+    if short_decline:
+        return {
+            "status": "defer",
+            "reason": "sharp_short_window_decline",
+            "momentum_status": momentum_status,
+            "observed": {
+                "short_window": short_window,
+                "threshold_pct": float(
+                    config.get("sharp_decline_m5_pct", -8)
+                ),
+                "price_return_h1_pct": h1,
+                "price_return_h6_pct": h6,
+                "history_sources": history_sources,
+            },
+        }
+    decline = (
+        h1 is not None and h1 <= float(config.get("sharp_decline_h1_pct", -25))
+    ) or (
+        h6 is not None and h6 <= float(config.get("sharp_decline_h6_pct", -40))
+    ) or (
+        drawdown_h1 is not None
+        and drawdown_h1 >= abs(float(config.get("sharp_decline_h1_pct", -25)))
+    ) or (
+        drawdown_h6 is not None
+        and drawdown_h6 >= abs(float(config.get("sharp_decline_h6_pct", -40)))
+    )
+    if decline:
+        rebound = (
+            m5 is not None
+            and m5 <= float(config.get("weak_rebound_m5_max_pct", 5))
+            and m5 >= float(config.get("recovery_m5_min_pct", 0))
+            and h1 is not None
+            and h1 < float(config.get("recovery_h1_min_pct", 0))
+            and (liquidity_h1 is None or liquidity_h1 < float(
+                config.get("recovery_liquidity_change_h1_min_pct", -10)
+            ))
+        )
+        if rebound:
+            return {
+                "status": "defer",
+                "reason": "sharp_decline_weak_rebound",
+                "momentum_status": momentum_status,
+                "observed": {
+                    "short_window": short_window,
+                    "price_return_h1_pct": h1,
+                    "price_return_h6_pct": h6,
+                    "max_drawdown_h1_pct": drawdown_h1,
+                    "max_drawdown_h6_pct": drawdown_h6,
+                    "liquidity_change_h1_pct": liquidity_h1,
+                    "history_sources": history_sources,
+                },
+            }
+    if momentum_status == "unknown":
+        return {
+            "status": "unknown",
+            "reason": "momentum_unknown",
+            "momentum_status": momentum_status,
+            "confidence_adjustment": "reduced_due_to_missing_short_window_history",
+            "blocks_callout": False,
+            "history_sources": history_sources,
+            "short_window": short_window,
+        }
+    return {
+        "status": "pass",
+        "reason": "no_sharp_decline_weak_rebound",
+        "momentum_status": momentum_status,
+        "history_sources": history_sources,
+        "short_window": short_window,
     }
 
 
 def _resolve_legacy_callout_outcome(callout, observations, now, config):
-    entry_time = _profile_time(callout["callout_ts"])
+    entry_time = _profile_time(
+        callout.get("discord_sent_at") or callout["callout_ts"]
+    )
     entry_price = _number(callout["entry_price"])
     if (
         entry_time is None
@@ -202,10 +681,15 @@ def _resolve_24h_callout_outcome(callout, observations, now, config):
         return "insufficient_coverage", None, now.isoformat()
 
     window_end = entry_time + timedelta(minutes=window_minutes)
-    max_gap = timedelta(minutes=max_gap_minutes)
+    # Outcome watches sample hourly to limit API usage. Enforce the current
+    # bounded cadence even when older records store a shorter gap threshold.
+    max_gap = timedelta(minutes=max(
+        max_gap_minutes, CALLOUT_OUTCOME_MAX_GAP_MINUTES
+    ))
     previous_time = entry_time
     peak_market_cap = None
     last_time = None
+    has_coverage_gap = False
     valid_observations = []
     for observation in observations:
         if (
@@ -233,7 +717,13 @@ def _resolve_24h_callout_outcome(callout, observations, now, config):
         if observed_time > window_end:
             break
         if observed_time - previous_time > max_gap:
-            return "insufficient_coverage", None, observed_time.isoformat()
+            has_coverage_gap = True
+        if market_cap >= entry_market_cap * target_multiple:
+            return (
+                "win",
+                (market_cap / entry_market_cap - 1) * 100,
+                observed_time.isoformat(),
+            )
         peak_market_cap = (
             market_cap if peak_market_cap is None
             else max(peak_market_cap, market_cap)
@@ -246,17 +736,18 @@ def _resolve_24h_callout_outcome(callout, observations, now, config):
     if (
         last_time is None
         or peak_market_cap is None
+        or has_coverage_gap
         or window_end - last_time > max_gap
     ):
         return "insufficient_coverage", None, now.isoformat()
 
-    peak_return_pct = (peak_market_cap / entry_market_cap - 1) * 100
+    outcome_return_pct = (peak_market_cap / entry_market_cap - 1) * 100
     outcome = (
         "win"
         if peak_market_cap >= entry_market_cap * target_multiple
         else "loss"
     )
-    return outcome, peak_return_pct, window_end.isoformat()
+    return outcome, outcome_return_pct, window_end.isoformat()
 
 
 def _resolve_callout_outcome(callout, observations, now):
@@ -449,14 +940,28 @@ def _mandatory_rule_checks(rule, values):
     return checks
 
 
-def _persist_eligibility_decision(connection, snapshot, stage, checks):
+def _effective_eligibility_check_status(check):
+    status = check.get("status")
+    if (
+        status == "UNKNOWN"
+        and check.get("unknown_age_policy") == "allow_callout"
+    ):
+        return "PASS"
+    return status
+
+
+def _persist_eligibility_decision(
+    connection, snapshot, stage, checks, *, decision_status=None
+):
     if connection is None or snapshot.get("id") is None:
         return
     flattened_statuses = []
     for item in checks.values():
         if not isinstance(item, dict):
             continue
-        flattened_statuses.append(item.get("status"))
+        status = _effective_eligibility_check_status(item)
+        if status is not None:
+            flattened_statuses.append(status)
         criteria = item.get("criteria")
         if isinstance(criteria, dict):
             flattened_statuses.extend(
@@ -464,7 +969,8 @@ def _persist_eligibility_decision(connection, snapshot, stage, checks):
                 for criterion in criteria.values()
                 if isinstance(criterion, dict)
             )
-    status = (
+
+    status = decision_status or (
         "ELIGIBLE"
         if all(
             value in {"PASS", "NOT_CONFIGURED", "ELIGIBLE"}
@@ -472,20 +978,234 @@ def _persist_eligibility_decision(connection, snapshot, stage, checks):
         )
         else "INELIGIBLE"
     )
+    def persist():
+        evaluated_at = _now()
+        connection.execute(
+            """INSERT INTO callout_eligibility_decisions
+            (snapshot_id,mint,stage,decision_status,checks_json,evaluated_at)
+            VALUES (?,?,?,?,?,?)
+            ON CONFLICT(snapshot_id) DO UPDATE SET
+                mint=excluded.mint,stage=excluded.stage,
+                decision_status=excluded.decision_status,
+                checks_json=excluded.checks_json,
+                evaluated_at=excluded.evaluated_at""",
+            (
+                snapshot["id"], snapshot.get("mint") or "", stage, status,
+                _json(checks), evaluated_at,
+            ),
+        )
+        connection.execute(
+            """UPDATE migration_enrichment_jobs
+            SET eligibility_evaluated_at=?,
+                eligibility_evaluation_count=eligibility_evaluation_count+1,
+                updated_at=?
+            WHERE event_id=(SELECT event_id FROM migration_enrichment_jobs
+                WHERE mint=? ORDER BY datetime(event_received_at) DESC,event_id DESC
+                LIMIT 1)""",
+            (evaluated_at, evaluated_at, snapshot.get("mint") or ""),
+        )
+        profile_check = checks.get("profile", {})
+        frozen_check = checks.get("frozen_rule", {})
+        rugcheck_check = checks.get("rug_risk_gate", {})
+        def required_check_passed(name):
+            item = checks.get(name)
+            return isinstance(item, dict) and item.get("status") == "PASS"
+
+        needs_fresh_rugcheck = (
+            stage == "post-migration"
+            and isinstance(profile_check, dict)
+            and profile_check.get("status") == "ELIGIBLE"
+            and required_check_passed("hard_market_cap_minimum")
+            and required_check_passed("hard_market_cap_maximum")
+            and isinstance(frozen_check, dict)
+            and frozen_check.get("status") == "PASS"
+            and isinstance(rugcheck_check, dict)
+            and rugcheck_check.get("status") == "UNSUPPORTED"
+            and rugcheck_check.get("reason") in {
+                "no_exact_mint_rugcheck_observation_as_of_decision",
+                "rugcheck_observation_invalid_or_stale",
+            }
+        )
+        if needs_fresh_rugcheck:
+            connection.execute(
+                """UPDATE migration_enrichment_jobs
+                SET holder_status='pending',holder_next_attempt_at=?,
+                    holder_last_error='fresh_rugcheck_required_for_eligibility',
+                    updated_at=?
+                WHERE event_id=(SELECT event_id FROM migration_enrichment_jobs
+                    WHERE mint=? ORDER BY datetime(event_received_at) DESC,event_id DESC
+                    LIMIT 1)
+                  AND holder_attempt_count<?
+                  AND (holder_status='complete' OR
+                       (holder_status='pending' AND
+                        (holder_next_attempt_at IS NULL OR
+                         datetime(holder_next_attempt_at)<=datetime(?))))""",
+                (
+                    evaluated_at, evaluated_at, snapshot.get("mint") or "",
+                    MAX_MIGRATION_HOLDER_ATTEMPTS, evaluated_at,
+                ),
+            )
+
+    run_write_transaction(
+        connection,
+        "persist_callout_eligibility_decision",
+        persist,
+        component="callout_scan",
+    )
+
+
+def _persist_groq_gate_decision(connection, snapshot, stage, gate):
+    def persist():
+        row = connection.execute(
+            "SELECT decision_status,checks_json "
+            "FROM callout_eligibility_decisions WHERE snapshot_id=?",
+            (snapshot["id"],),
+        ).fetchone()
+        checks = _decoded_json(row["checks_json"]) if row is not None else {}
+        if not isinstance(checks, dict):
+            checks = {}
+        decision = gate.get("decision", {})
+        if not isinstance(decision, dict):
+            decision = {}
+        gate_status = (
+            "PASS" if gate.get("status") == "assessed"
+            and decision.get("decision") == "approve"
+            else "FAIL" if gate.get("status") == "assessed"
+            else "UNAVAILABLE"
+        )
+        checks["groq_final_gate"] = {
+            "status": gate_status,
+            "reason": decision.get("reason") or gate.get("reason"),
+            "evidence_ids": decision.get("evidence_ids", []),
+            "social_evidence_status": gate.get("social_evidence_status"),
+            "diagnostics": gate.get("diagnostics", {}),
+        }
+        flattened = []
+        for item in checks.values():
+            if not isinstance(item, dict):
+                continue
+            status = _effective_eligibility_check_status(item)
+            if status is not None:
+                flattened.append(status)
+            criteria = item.get("criteria")
+            if isinstance(criteria, dict):
+                flattened.extend(
+                    criterion.get("status")
+                    for criterion in criteria.values()
+                    if isinstance(criterion, dict)
+                )
+        status = (
+            "BLOCKED"
+            if gate_status == "UNAVAILABLE"
+            else "ELIGIBLE" if all(
+                value in {"PASS", "NOT_CONFIGURED", "ELIGIBLE"}
+                for value in flattened
+            ) else "INELIGIBLE"
+        )
+        connection.execute(
+            """INSERT INTO callout_eligibility_decisions
+            (snapshot_id,mint,stage,decision_status,checks_json,evaluated_at)
+            VALUES (?,?,?,?,?,?)
+            ON CONFLICT(snapshot_id) DO UPDATE SET
+                mint=excluded.mint,stage=excluded.stage,
+                decision_status=excluded.decision_status,
+                checks_json=excluded.checks_json,
+                evaluated_at=excluded.evaluated_at""",
+            (
+                snapshot["id"], snapshot.get("mint") or "", stage, status,
+                _json(checks), _now(),
+            ),
+        )
+
+    run_write_transaction(
+        connection,
+        "persist_groq_gate_decision",
+        persist,
+        component="callout_scan",
+    )
+
+
+def _persist_callout_dispatch_outcome(
+    connection, snapshot_id, outcome, reason, *, details=None
+):
+    def persist():
+        row = connection.execute(
+            """SELECT checks_json FROM callout_eligibility_decisions
+            WHERE snapshot_id=?""",
+            (snapshot_id,),
+        ).fetchone()
+        if row is None:
+            LOGGER.warning(
+                "Cannot persist callout dispatch outcome without an eligibility "
+                "record (snapshot_id=%s outcome=%s).",
+                snapshot_id,
+                outcome,
+            )
+            return
+        checks = _decoded_json(row["checks_json"])
+        if not isinstance(checks, dict):
+            checks = {}
+        checks["callout_dispatch"] = {
+            "outcome": outcome,
+            "reason": reason,
+            "observed_at": _now(),
+            "details": details if isinstance(details, dict) else {},
+        }
+        connection.execute(
+            """UPDATE callout_eligibility_decisions
+            SET checks_json=?,evaluated_at=? WHERE snapshot_id=?""",
+            (_json(checks), _now(), snapshot_id),
+        )
+
+    return run_write_transaction(
+        connection,
+        "persist_callout_dispatch_outcome",
+        persist,
+        component="callout_scan",
+    )
+
+
+def _delete_callout_snapshot_recheck(
+    connection, snapshot_id, *, expected_created_at=None,
+):
+    """Delete only the recheck version this scan actually processed."""
+    if expected_created_at is None:
+        return None
+    return run_write_transaction(
+        connection,
+        "delete_callout_snapshot_recheck",
+        lambda: connection.execute(
+            """DELETE FROM callout_snapshot_rechecks
+            WHERE snapshot_id=? AND created_at=?""",
+            (snapshot_id, expected_created_at),
+        ),
+        component="callout_scan",
+    )
+
+
+def _persist_callout_timing_hold(
+    connection, mint, observed_at, now, interval_seconds, reason
+):
+    next_observation_at = (
+        observed_at + timedelta(seconds=interval_seconds)
+    ).isoformat()
     connection.execute(
-        """INSERT INTO callout_eligibility_decisions
-        (snapshot_id,mint,stage,decision_status,checks_json,evaluated_at)
-        VALUES (?,?,?,?,?,?)
-        ON CONFLICT(snapshot_id) DO UPDATE SET
-            mint=excluded.mint,stage=excluded.stage,
-            decision_status=excluded.decision_status,
-            checks_json=excluded.checks_json,
-            evaluated_at=excluded.evaluated_at""",
+        """INSERT INTO callout_timing_holds
+        (mint,first_deferred_at,last_deferred_at,next_observation_at,reason)
+        VALUES (?,?,?,?,?)
+        ON CONFLICT(mint) DO UPDATE SET
+            last_deferred_at=excluded.last_deferred_at,
+            next_observation_at=excluded.next_observation_at,
+            reason=excluded.reason""",
         (
-            snapshot["id"], snapshot.get("mint") or "", stage, status,
-            _json(checks), _now(),
+            mint,
+            now.isoformat(),
+            now.isoformat(),
+            next_observation_at,
+            reason,
         ),
     )
+    return next_observation_at
 
 
 def _stage(snapshot):
@@ -507,15 +1227,64 @@ def _stage(snapshot):
         evidence = json.loads(snapshot.get("lifecycle_evidence_json") or "{}")
     except (TypeError, json.JSONDecodeError):
         return None
-    if source != "pumpportal":
-        return None
     if snapshot.get("lifecycle_launchpad") != "pump.fun":
         return None
     if status == "MIGRATED_CONFIRMED":
-        verified, _ = _verified_migration_evidence(snapshot, evidence)
+        if source == "pumpportal":
+            verified, _ = _verified_migration_evidence(snapshot, evidence)
+        elif source == "dexscreener_pumpswap":
+            verified, _ = _verified_pumpswap_migration_evidence(
+                snapshot, evidence
+            )
+        else:
+            verified = False
         if verified:
             return "post-migration"
     return None
+
+
+def _verified_pumpswap_migration_evidence(snapshot, evidence):
+    """Validate exact-mint PumpSwap corroboration used after feed gaps."""
+    if not isinstance(evidence, dict):
+        return False, "invalid_pumpswap_migration_evidence"
+    pairing = evidence.get("pairing_context")
+    dex_id = str(evidence.get("dex_id") or "").strip().lower()
+    allowed_dex_ids = {"pumpswap", "pump-amm", "pump_amm"}
+    mint = snapshot.get("mint")
+    pair_address = snapshot.get("pair_address")
+    if (
+        evidence.get("migration_market_recovery") is not True
+        or evidence.get("provider") != "dexscreener"
+        or evidence.get("pumpportal_migration_event") is not False
+        or dex_id not in allowed_dex_ids
+        or not isinstance(pairing, dict)
+        or pairing.get("pairing_status") != "verified_exact_mint"
+        or pairing.get("target_token_mint") != mint
+        or pairing.get("pair_address") != pair_address
+        or str(pairing.get("dex_id") or "").strip().lower() != dex_id
+        or evidence.get("pair_address") != pair_address
+        or snapshot.get("pairing_status") != "verified_exact_mint"
+        or snapshot.get("target_token_mint") != mint
+        or not isinstance(mint, str)
+        or not isinstance(pair_address, str)
+    ):
+        return False, "pumpswap_migration_evidence_missing_or_mismatched"
+    observed_at = _profile_time(snapshot.get("lifecycle_observed_at"))
+    snapshot_time = _profile_time(snapshot.get("ts"))
+    market_time = _profile_time(evidence.get("market_source_ts"))
+    snapshot_market_time = _profile_time(snapshot.get("market_source_ts"))
+    if (
+        observed_at is None
+        or snapshot_time is None
+        or market_time is None
+        or snapshot_market_time is None
+        or observed_at != market_time
+        or observed_at > snapshot_time
+        or snapshot_market_time < observed_at
+        or snapshot_market_time > snapshot_time
+    ):
+        return False, "pumpswap_migration_observation_time_invalid"
+    return True, "verified_exact_mint_pumpswap_market_evidence"
 
 
 def _verified_migration_evidence(snapshot, evidence):
@@ -557,9 +1326,11 @@ def _verified_migration_evidence(snapshot, evidence):
 
 
 def _filter_profile_for_stage(stage):
-    if stage != "post-migration":
-        raise ValueError(f"Unsupported callout stage: {stage!r}")
-    return "post_bond"
+    if stage == "almost-bonded":
+        return "almost_bonded"
+    if stage == "post-migration":
+        return "post_bond"
+    raise ValueError(f"Unsupported callout stage: {stage!r}")
 
 
 def _profile_time(value):
@@ -596,6 +1367,63 @@ def _market_data_is_as_of(snapshot):
     )
 
 
+def _recent_same_pair_price_change(connection, snapshot):
+    """Return a labeled price change from a recent prior exact-pair sample."""
+    if (
+        snapshot.get("market_source") not in {
+            "dexscreener", "solana_tracker"
+        }
+        or snapshot.get("market_data_status") != "complete"
+        or snapshot.get("pairing_status") != "verified_exact_mint"
+        or not isinstance(snapshot.get("pair_address"), str)
+        or not snapshot["pair_address"]
+    ):
+        return None
+    current_price = _number(snapshot.get("price_usd"))
+    current_time = _market_source_time(snapshot.get("market_source_ts"))
+    snapshot_id = snapshot.get("id")
+    mint = snapshot.get("mint")
+    if (
+        current_price is None or current_price <= 0
+        or current_time is None
+        or not isinstance(snapshot_id, int) or isinstance(snapshot_id, bool)
+        or not isinstance(mint, str) or not mint
+    ):
+        return None
+    previous = connection.execute(
+        """SELECT market_source_ts,price_usd
+        FROM snapshots
+        WHERE mint=? AND pair_address=? AND id<? AND found=1
+          AND market_source IN ('dexscreener','solana_tracker')
+          AND market_data_status='complete'
+          AND pairing_status='verified_exact_mint'
+          AND price_usd>0 AND market_source_ts IS NOT NULL
+          AND datetime(market_source_ts)<=datetime(?)
+        ORDER BY datetime(market_source_ts) DESC,id DESC
+        LIMIT 1""",
+        (mint, snapshot["pair_address"], snapshot_id,
+         current_time.isoformat()),
+    ).fetchone()
+    if previous is None:
+        return None
+    previous_time = _market_source_time(previous["market_source_ts"])
+    previous_price = _number(previous["price_usd"])
+    if previous_time is None or previous_price is None or previous_price <= 0:
+        return None
+    elapsed_seconds = (current_time - previous_time).total_seconds()
+    if not (
+        RECENT_SAME_PAIR_MIN_GAP_SECONDS
+        <= elapsed_seconds
+        <= RECENT_SAME_PAIR_MAX_GAP_SECONDS
+    ):
+        return None
+    return {
+        "change_pct": (current_price / previous_price - 1) * 100,
+        "elapsed_seconds": elapsed_seconds,
+        "source": "same_pair_observations",
+    }
+
+
 def _profile_log_value(value):
     if isinstance(value, float) and not math.isfinite(value):
         return repr(value)
@@ -629,7 +1457,10 @@ def _tracker_fee_observation(connection, snapshot):
         WHERE mint=?
           AND datetime(observed_at)<=datetime(?)
         ORDER BY datetime(observed_at) DESC,id DESC LIMIT 1""",
-        (snapshot.get("mint"), snapshot.get("ts")),
+        (
+            snapshot.get("mint"),
+            snapshot.get("eligibility_as_of", snapshot.get("ts")),
+        ),
     ).fetchone()
     if row is None:
         return ObservedField(
@@ -649,10 +1480,20 @@ def _tracker_fee_observation(connection, snapshot):
                 f"{row['status']}: {detail}"
             ),
         )
+    if row["risk_fee_total"] is None:
+        return ObservedField(
+            None,
+            observed_at=row["observed_at"],
+            unavailable_reason=(
+                "Solana Tracker token-info observation has no risk fee value."
+            ),
+        )
     value = _number(row["risk_fee_total"])
     observed_at = row["observed_at"]
     observed_time = _profile_time(observed_at)
-    snapshot_time = _profile_time(snapshot.get("ts"))
+    snapshot_time = _profile_time(
+        snapshot.get("eligibility_as_of", snapshot.get("ts"))
+    )
     if value is None or value < 0 or observed_time is None:
         return ObservedField(
             row["risk_fee_total"],
@@ -672,8 +1513,227 @@ def _tracker_fee_observation(connection, snapshot):
     )
 
 
+def _rug_risk_gate(connection, snapshot):
+    """Fail closed on missing/stale RugCheck evidence and strong rug signals.
+
+    RugCheck's score scale is undocumented, so only its explicit rugged flag,
+    danger labels, and measured non-pool holder concentration are used here.
+    """
+    as_of = _profile_time(
+        snapshot.get("eligibility_as_of", snapshot.get("ts"))
+    )
+    mint = snapshot.get("mint")
+    row = None
+    if connection is not None and isinstance(mint, str) and as_of is not None:
+        row = connection.execute(
+            """SELECT observed_at,http_status,report_parse_status,
+                      report_semantic_status,rugged,danger_risk_count,
+                      warn_risk_count,top1_nonpool_pct,top5_nonpool_pct,
+                      top10_nonpool_pct,risks_json,top_holders_json
+               FROM security_observations
+               WHERE mint=? AND datetime(observed_at)<=datetime(?)
+               ORDER BY datetime(observed_at) DESC,id DESC LIMIT 1""",
+            (mint, as_of.isoformat()),
+        ).fetchone()
+    if row is None:
+        return {
+            "status": "UNSUPPORTED",
+            "holder_concentration_gate": {
+                "status": "UNSUPPORTED",
+                "reason": "no_exact_mint_rugcheck_observation_as_of_decision",
+                "limits_pct": CALLOUT_HOLDER_CONCENTRATION_LIMITS_PCT,
+            },
+            "reason": "no_exact_mint_rugcheck_observation_as_of_decision",
+        }
+    observed_at = _profile_time(row["observed_at"])
+    age_seconds = (
+        (as_of - observed_at).total_seconds()
+        if observed_at is not None else None
+    )
+    if (
+        row["http_status"] != 200
+        or row["report_parse_status"] != "valid"
+        # A report can be partial because an unrelated RugCheck field is
+        # malformed or undocumented. Its exact-mint holder evidence remains
+        # usable when the holder payload itself is present and complete; the
+        # concentration checks below validate that evidence independently.
+        or row["report_semantic_status"] not in {"valid", "partial"}
+        or age_seconds is None
+        or age_seconds < 0
+        or age_seconds > CALLOUT_SECURITY_MAX_AGE.total_seconds()
+    ):
+        return {
+            "status": "UNSUPPORTED",
+            "holder_concentration_gate": {
+                "status": "UNSUPPORTED",
+                "reason": "rugcheck_observation_invalid_or_stale",
+                "observed_at": row["observed_at"],
+                "limits_pct": CALLOUT_HOLDER_CONCENTRATION_LIMITS_PCT,
+            },
+            "observed_at": row["observed_at"],
+            "age_seconds": age_seconds,
+            "reason": "rugcheck_observation_invalid_or_stale",
+        }
+
+    # The stored top-N percentages are not sufficient by themselves: older
+    # parser versions summed only the first ten raw holders, including pools.
+    # Recompute from the retained holder list and require ten known non-pool
+    # balances so the top-ten maximum cannot pass on partial coverage.
+    try:
+        holders = json.loads(row["top_holders_json"] or "null")
+    except (TypeError, json.JSONDecodeError):
+        holders = None
+    owner_percentages = {}
+    unidentified_nonpool_count = 0
+    invalid_nonpool_percentage_count = 0
+    if isinstance(holders, list):
+        for holder in holders:
+            if not isinstance(holder, dict) or holder.get("pool") is not False:
+                continue
+            percentage = _number(holder.get("pct"))
+            if percentage is None or percentage < 0 or percentage > 100:
+                invalid_nonpool_percentage_count += 1
+                continue
+            owner = holder.get("owner")
+            if not isinstance(owner, str) or not owner.strip():
+                unidentified_nonpool_count += 1
+                continue
+            owner = owner.strip()
+            owner_percentages[owner] = (
+                owner_percentages.get(owner, 0.0) + percentage
+            )
+    nonpool_percentages = list(owner_percentages.values())
+    nonpool_percentages.sort(reverse=True)
+    incomplete_holder_rows = (
+        unidentified_nonpool_count + invalid_nonpool_percentage_count
+    )
+    required_counts = {
+        "top1_nonpool_pct": 1,
+        "top5_nonpool_pct": 5,
+        "top10_nonpool_pct": 10,
+    }
+    concentrations = {}
+    missing_coverage = {}
+    violations = {}
+    for field, required_count in required_counts.items():
+        available_count = min(required_count, len(nonpool_percentages))
+        partial_value = (
+            sum(nonpool_percentages[:available_count])
+            if available_count else None
+        )
+        if available_count < required_count or incomplete_holder_rows:
+            # A partial sum can prove a violation, but cannot prove a pass.
+            if (
+                partial_value is not None
+                and partial_value > CALLOUT_HOLDER_CONCENTRATION_LIMITS_PCT[field]
+            ):
+                violations[field] = {
+                    "observed_lower_bound_pct": partial_value,
+                    "maximum_pct": CALLOUT_HOLDER_CONCENTRATION_LIMITS_PCT[field],
+                    "coverage_count": available_count,
+                    "required_count": required_count,
+                    "incomplete_holder_rows": incomplete_holder_rows,
+                }
+            else:
+                missing_coverage[field] = {
+                    "available_count": available_count,
+                    "required_count": required_count,
+                    "observed_lower_bound_pct": partial_value,
+                    "incomplete_holder_rows": incomplete_holder_rows,
+                }
+            continue
+        concentrations[field] = partial_value
+        limit = CALLOUT_HOLDER_CONCENTRATION_LIMITS_PCT[field]
+        if partial_value > limit:
+            violations[field] = {
+                "observed_pct": partial_value,
+                "maximum_pct": limit,
+            }
+    holder_gate_status = (
+        "FAIL" if violations else "UNSUPPORTED" if missing_coverage else "PASS"
+    )
+    holder_gate_reason = (
+        "holder_concentration_exceeds_maximum" if violations
+        else "holder_concentration_coverage_incomplete" if missing_coverage
+        else "all_holder_concentration_maxima_passed"
+    )
+    holder_gate = {
+        "status": holder_gate_status,
+        "reason": holder_gate_reason,
+        "observed_nonpool_holder_count": len(nonpool_percentages),
+        "unidentified_nonpool_holder_rows": unidentified_nonpool_count,
+        "invalid_nonpool_percentage_rows": invalid_nonpool_percentage_count,
+        "observed_pct": concentrations,
+        "limits_pct": CALLOUT_HOLDER_CONCENTRATION_LIMITS_PCT,
+        "required_coverage": required_counts,
+        "missing_coverage": missing_coverage,
+        "violations": violations,
+        "observed_at": row["observed_at"],
+    }
+    reasons = []
+    rugged = row["rugged"]
+    if rugged in (1, True):
+        reasons.append("rugcheck_explicitly_marks_token_rugged")
+    danger_count = row["danger_risk_count"]
+    if isinstance(danger_count, (int, float)) and danger_count > 0:
+        reasons.append("rugcheck_reports_danger_level_risks")
+    if holder_gate["status"] == "FAIL":
+        reasons.append("holder_concentration_exceeds_configured_maximum")
+    try:
+        risk_items = json.loads(row["risks_json"] or "[]")
+    except (TypeError, json.JSONDecodeError):
+        risk_items = []
+    explicit_concentration_warning = any(
+        isinstance(item, dict)
+        and str(item.get("level", "")).lower() in {"warn", "danger"}
+        and any(
+            phrase in str(item.get("name", "")).lower()
+            for phrase in ("single holder ownership", "high holder concentration")
+        )
+        for item in risk_items
+    ) if isinstance(risk_items, list) else False
+    if explicit_concentration_warning:
+        reasons.append("rugcheck_flags_holder_concentration")
+    if reasons:
+        return {
+            "status": "FAIL",
+            "holder_concentration_gate": holder_gate,
+            "observed_at": row["observed_at"],
+            "rugged": rugged,
+            "danger_risk_count": danger_count,
+            "warn_risk_count": row["warn_risk_count"],
+            "concentration_pct": concentrations,
+            "limits_pct": CALLOUT_HOLDER_CONCENTRATION_LIMITS_PCT,
+            "reasons": reasons,
+        }
+    if holder_gate["status"] != "PASS":
+        return {
+            "status": "UNSUPPORTED",
+            "holder_concentration_gate": holder_gate,
+            "observed_at": row["observed_at"],
+            "rugged": rugged,
+            "danger_risk_count": danger_count,
+            "warn_risk_count": row["warn_risk_count"],
+            "concentration_pct": concentrations,
+            "limits_pct": CALLOUT_HOLDER_CONCENTRATION_LIMITS_PCT,
+            "reason": holder_gate["reason"],
+        }
+    return {
+        "status": "PASS",
+        "holder_concentration_gate": holder_gate,
+        "observed_at": row["observed_at"],
+        "rugged": rugged,
+        "danger_risk_count": danger_count,
+        "warn_risk_count": row["warn_risk_count"],
+        "concentration_pct": concentrations,
+        "limits_pct": CALLOUT_HOLDER_CONCENTRATION_LIMITS_PCT,
+        "reason": "no_configured_rug_or_concentration_veto_observed",
+    }
+
+
 def _filter_profile_observation(
-    row, snapshot, fee_observation=None, authority_evidence=None
+    row, snapshot, fee_observation=None, authority_evidence=None,
+    token_profile=None,
 ):
     market_as_of = _market_data_is_as_of(snapshot)
     market_unavailable = (
@@ -683,7 +1743,9 @@ def _filter_profile_observation(
     )
     observation = {
         "mint": snapshot.get("mint"),
-        "as_of": snapshot.get("ts"),
+        "as_of": snapshot.get(
+            "eligibility_as_of", snapshot.get("ts")
+        ),
         "authority_evidence": authority_evidence,
         "market_cap_usd": ObservedField(
             snapshot["market_cap_usd"],
@@ -694,60 +1756,93 @@ def _filter_profile_observation(
             None,
             unavailable_reason=(
                 "Solana Tracker risk.fees.total is unavailable; the "
-                "configured 5-unit minimum cannot be evaluated."
+                "configured 3-unit minimum cannot be evaluated."
             ),
         ),
     }
-    social_value = snapshot["has_social"]
-    if social_value == 1:
-        observation["has_social"] = 1
-    elif social_value == 0:
-        social_evidence = None
-        if isinstance(snapshot["raw_json"], str):
-            try:
-                pair = json.loads(snapshot["raw_json"])
-            except json.JSONDecodeError:
-                pair = None
-            info = pair.get("info") if isinstance(pair, dict) else None
-            if isinstance(info, dict):
-                socials = info.get("socials")
-                websites = info.get("websites")
-                if (
-                    isinstance(socials, list)
-                    and isinstance(websites, list)
-                ):
-                    social_evidence = not socials and not websites
-        if social_evidence is False:
+    profile = token_profile if isinstance(token_profile, dict) else {}
+    links = profile.get("social_links")
+    profile_mint = profile.get("mint")
+    profile_source = profile.get("source")
+    profile_time = _profile_time(profile.get("observed_at"))
+    snapshot_time = _profile_time(
+        snapshot.get("eligibility_as_of", snapshot.get("ts"))
+    )
+    exact_tracker_profile = (
+        profile_source == "solana_tracker_token_info"
+        and profile_mint == snapshot.get("mint")
+        and profile_time is not None
+        and snapshot_time is not None
+        and profile_time <= snapshot_time
+    )
+    if exact_tracker_profile and isinstance(links, list):
+        if links:
             observation["has_social"] = 1
-        elif social_evidence is True:
-            observation["has_social"] = 0
         else:
             observation["has_social"] = ObservedField(
-                0,
+                None,
+                observed_at=profile.get("observed_at"),
                 unavailable_reason=(
-                    "Stored has_social is false, but this snapshot lacks "
-                    "complete social/websites evidence to distinguish no "
-                    "links from missing metadata."
+                    "Solana Tracker exact-mint profile was observed without "
+                    "social links."
                 ),
             )
+    elif exact_tracker_profile:
+        observation["has_social"] = ObservedField(
+            None,
+            observed_at=profile.get("observed_at"),
+            unavailable_reason=(
+                "Solana Tracker token profile has no valid social-link list."
+            ),
+        )
     else:
         observation["has_social"] = ObservedField(
-            social_value,
+            None,
+            observed_at=profile.get("observed_at"),
             unavailable_reason=(
-                "Stored has_social is NULL or unavailable; social presence "
-                "cannot be established."
+                "No valid exact-mint Solana Tracker token profile with "
+                "social links was available by this snapshot."
             ),
         )
 
     return observation
 
 
+def _pumpportal_creation_seen_before(connection, mint, snapshot_time):
+    if not isinstance(mint, str) or snapshot_time is None:
+        return False
+    row = connection.execute(
+        """SELECT event_json FROM pumpportal_token_creation_event_inbox
+        WHERE mint=? AND datetime(received_at)<=datetime(?)
+          AND processing_status='candidate_saved'
+        ORDER BY datetime(received_at),event_id LIMIT 1""",
+        (mint, snapshot_time.isoformat()),
+    ).fetchone()
+    if row is None:
+        return False
+    try:
+        event = json.loads(row["event_json"])
+    except (TypeError, json.JSONDecodeError):
+        return False
+    return (
+        isinstance(event, dict)
+        and event.get("txType") == "create"
+        and event.get("mint") == mint
+    )
+
+
 def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
     market_cap = _number(snapshot.get("market_cap_usd"))
     checks = {
-        "verified_pumpportal_migration": {
-            "status": "PASS",
-            "observed_value": "verified by scanner stage gate",
+        "verified_pump_migration": {
+            "status": "PASS" if stage == "post-migration" else "NOT_APPLICABLE",
+            "observed_value": (
+                "PumpPortal migration event"
+                if snapshot.get("lifecycle_source") == "pumpportal"
+                else "exact-mint PumpSwap recovery"
+                if snapshot.get("lifecycle_source") == "dexscreener_pumpswap"
+                else "awaiting_verified_migration"
+            ),
         },
         "hard_market_cap_minimum": {
             "status": (
@@ -763,7 +1858,170 @@ def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
                 else "configured_threshold_satisfied"
             ),
         },
+        "hard_market_cap_maximum": {
+            "status": (
+                "UNSUPPORTED" if market_cap is None
+                else "FAIL" if market_cap > 100_000
+                else "PASS"
+            ),
+            "observed_value": market_cap,
+            "required": {"operator": "<=", "value_usd": 100_000},
+            "source": "snapshots.market_cap_usd",
+            "reason": (
+                "market_cap_missing" if market_cap is None
+                else "market_cap_above_maximum" if market_cap > 100_000
+                else "configured_threshold_satisfied"
+            ),
+        },
+        "token_age": {
+            "status": "NOT_CONFIGURED",
+            "eligibility_gate": False,
+            "reason": "token_age_is_not_a_callout_eligibility_requirement",
+        },
     }
+    if stage == "almost-bonded":
+        checks["social_analysis"] = {
+            "status": "DEFERRED",
+            "reason": "social_analysis_runs_only_after_verified_migration",
+        }
+        checks["callout"] = {
+            "status": "NOT_ELIGIBLE_AT_PRE_MIGRATION_STAGE",
+            "reason": "pre_migration_screen_only",
+        }
+        pairing = _pairing_context(snapshot, snapshot.get("mint"))
+        checks["exact_mint_pairing"] = {
+            "status": "PASS" if pairing.get("pairing_status") == "verified_exact_mint" else "FAIL",
+            "observed_value": pairing.get("pairing_status"),
+            "reason": pairing.get("pairing_reason"),
+        }
+        profile_name = "almost_bonded"
+        curve_row = connection.execute(
+            """SELECT initial_virtual_sol,virtual_sol_reserves,
+                      estimated_progress_pct,trade_count,buy_count,sell_count,
+                      pre_migration_checks_json,last_trade_at
+            FROM pumpportal_curve_tracking
+            WHERE mint=? AND migration_seen=0
+              AND datetime(last_trade_at)<=datetime(?)""",
+            (snapshot.get("mint"), snapshot.get("ts")),
+        ).fetchone()
+        curve_config = json.loads(
+            (ROOT / "config" / "collection.json").read_text(encoding="utf-8")
+        ).get("pumpportal_curve_tracking", {})
+        curve_progress = (
+            curve_row["estimated_progress_pct"] if curve_row is not None else None
+        )
+        near_bonded_minimum = _number(
+            curve_config.get("near_bonded_min_progress_pct", 85.0)
+        ) if isinstance(curve_config, dict) else 85.0
+        near_bonded_minimum = near_bonded_minimum or 85.0
+        checks["near_bonded_curve_progress"] = {
+            "status": (
+                "UNSUPPORTED" if curve_progress is None
+                else "PASS" if curve_progress >= near_bonded_minimum
+                else "FAIL"
+            ),
+            "observed_progress_pct": curve_progress,
+            "required_minimum_pct": near_bonded_minimum,
+            "source": "pumpportal_curve_tracking.estimated_progress_pct",
+            "reason": (
+                "no_as_of_curve_trade_observation"
+                if curve_progress is None else "configured_near_bonded_threshold"
+            ),
+        }
+        checks["pre_migration_trade_activity"] = {
+            "status": (
+                "UNSUPPORTED" if curve_row is None
+                else "PASS" if curve_row["trade_count"] >= 100
+                else "FAIL"
+            ),
+            "observed_trade_count": (
+                curve_row["trade_count"] if curve_row is not None else None
+            ),
+            "required_minimum": 100,
+            "source": "PumpPortal buys and sells since creation",
+        }
+        if pairing.get("pairing_status") != "verified_exact_mint":
+            checks["profile"] = {"status": "NOT_EVALUATED"}
+            _persist_eligibility_decision(
+                connection, snapshot, stage, checks,
+                decision_status="INELIGIBLE",
+            )
+            return False
+        evaluation = evaluate_profile(
+            profile_name,
+            {
+                "mint": snapshot.get("mint"),
+                "dex_id": snapshot.get("dex_id"),
+                "launchpad": snapshot.get("profile_launchpad"),
+                "market_cap_usd": ObservedField(
+                    market_cap,
+                    observed_at=snapshot.get("market_source_ts"),
+                    unavailable_reason=None if _market_data_is_as_of(snapshot) else "market_data_not_as_of_snapshot",
+                ),
+                "transactions_h24": ObservedField(
+                    snapshot.get("txns_h24"),
+                    observed_at=snapshot.get("market_source_ts"),
+                    unavailable_reason=None if _market_data_is_as_of(snapshot) else "market_data_not_as_of_snapshot",
+                ),
+                "has_social": ObservedField(
+                    None,
+                    unavailable_reason="deferred_until_verified_migration",
+                ),
+            },
+        )
+        checks["profile"] = {
+            "status": evaluation.status.value,
+            "provisional": True,
+            "criteria": {
+                name: {
+                    "status": result.status.value,
+                    "configured_value": _profile_log_value(result.configured_value),
+                    "observed_value": _profile_log_value(result.observed_value),
+                    "source_field": result.source_field,
+                    "reason": result.reason,
+                }
+                for name, result in evaluation.criteria.items()
+            },
+        }
+        market_cap_eligible = (
+            market_cap is not None
+            and 20_000 <= market_cap <= 100_000
+            and _market_data_is_as_of(snapshot)
+        )
+        curve_eligible = (
+            curve_progress is not None
+            and curve_progress >= near_bonded_minimum
+            and curve_row is not None
+            and curve_row["trade_count"] >= 100
+        )
+        explicitly_excluded = (
+            connection is not None
+            and connection.execute(
+                "SELECT 1 FROM candidate_tracking_exclusions WHERE mint=?",
+                (snapshot.get("mint"),),
+            ).fetchone() is not None
+        )
+        checks["candidate_tracking_exclusion"] = {
+            "status": "FAIL" if explicitly_excluded else "PASS",
+            "reason": (
+                "mint_is_explicitly_excluded"
+                if explicitly_excluded else "mint_not_excluded"
+            ),
+        }
+        _persist_eligibility_decision(
+            connection, snapshot, stage, checks,
+            decision_status=(
+                "INELIGIBLE" if not age_pass or not market_cap_eligible
+                or not curve_eligible
+                or explicitly_excluded
+                or pairing.get("pairing_status") != "verified_exact_mint"
+                else "PROVISIONAL"
+            ),
+        )
+        return (
+            age_pass and market_cap_eligible and curve_eligible
+            and not explicitly_excluded
+        )
     mint = snapshot.get("mint")
     if connection is not None and isinstance(mint, str):
         excluded = connection.execute(
@@ -802,7 +2060,7 @@ def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
     authority_evidence = _authority_resolution(
         connection,
         snapshot.get("mint"),
-        snapshot.get("ts"),
+        snapshot.get("eligibility_as_of", snapshot.get("ts")),
     )
     evaluation = evaluate_profile(
         profile_name,
@@ -811,6 +2069,11 @@ def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
             snapshot,
             _tracker_fee_observation(connection, snapshot),
             authority_evidence,
+            _solana_tracker_token_profile(
+                connection,
+                snapshot.get("mint"),
+                snapshot.get("eligibility_as_of", snapshot.get("ts")),
+            ),
         ),
     )
     checks["profile"] = {
@@ -838,10 +2101,22 @@ def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
         ),
         "criteria": frozen_results,
     }
+    checks["rug_risk_gate"] = _rug_risk_gate(connection, snapshot)
+    checks["holder_concentration_gate"] = checks["rug_risk_gate"].get(
+        "holder_concentration_gate",
+        {
+            "status": "UNSUPPORTED",
+            "reason": "holder_concentration_gate_result_missing",
+            "limits_pct": CALLOUT_HOLDER_CONCENTRATION_LIMITS_PCT,
+        },
+    )
     eligible = (
         evaluation.status is OverallStatus.ELIGIBLE
         and checks["hard_market_cap_minimum"]["status"] == "PASS"
+        and checks["hard_market_cap_maximum"]["status"] == "PASS"
         and checks["frozen_rule"]["status"] == "PASS"
+        and checks["rug_risk_gate"]["status"] == "PASS"
+        and checks["holder_concentration_gate"]["status"] == "PASS"
     )
     _persist_eligibility_decision(connection, snapshot, stage, checks)
     if not eligible:
@@ -1053,13 +2328,14 @@ def _directional_assessment(metrics, security=None, kol=None, bundler=None):
 
     kol = kol if isinstance(kol, dict) else {}
     kol_count = kol.get("distinct_buyer_count")
-    kol_complete = kol.get("coverage_complete") is True
-    kol_direction = (
-        1 if kol_count >= 7 else 0 if kol_count >= 2
-        else -1 if kol_count < 2 and kol_complete else None
-    ) if isinstance(kol_count, int) and not isinstance(kol_count, bool) and kol_count >= 0 else None
+    kol_band = kol_wallet_confidence_band(kol_count)
+    kol_direction = {
+        "high": 1,
+        "normal": 0,
+        "low": -1,
+    }.get(kol_band)
     groups.append(_directional_group("tracked_kol_wallet_buys_24h", [(
-        f"distinct_wallets={kol_count}",
+        f"pro_buy_confidence={kol_band}; distinct_wallets={kol_count}",
         float(kol_count) if kol_direction is not None else None,
         kol_direction,
     )]))
@@ -1530,15 +2806,11 @@ def _snapshot_features(connection, row):
         connection,
         snapshot["mint"],
         snapshot_id=snapshot["id"],
-        generate_groq_thesis=True,
+        evidence_as_of=snapshot.get("eligibility_as_of", snapshot["ts"]),
     )
     analysis = thesis["token_analysis"]
     narrative_analysis = thesis["narrative_analysis"]
     assessment = _assessment(analysis, narrative_analysis)
-    assessment["groq_narrative_thesis"] = thesis.get("groq_narrative_thesis", {
-        "status": "unavailable",
-        "reason": "Groq narrative analysis was not available.",
-    })
     lifecycle_evidence = _decoded_json(
         snapshot.get("lifecycle_evidence_json")
     )
@@ -1557,6 +2829,33 @@ def _snapshot_features(connection, row):
     if isinstance(security_observation, dict):
         security_observation = dict(security_observation)
         security_observation.pop("lp_lock_evidence_json", None)
+    token_profile = analysis.get("token_profile", {})
+    token_profile = token_profile if isinstance(token_profile, dict) else {}
+    profile_as_of = snapshot.get("eligibility_as_of", snapshot["ts"])
+    current_token_profile = _solana_tracker_token_profile(
+        connection, snapshot["mint"], profile_as_of
+    )
+    if isinstance(current_token_profile, dict):
+        # A Solana Tracker profile may arrive after the market snapshot. Use
+        # the latest exact-mint profile available at the callout decision time,
+        # keeping prior non-empty metadata as a fallback if a later response
+        # omitted a field.
+        token_profile = {
+            **token_profile,
+            **current_token_profile,
+            **{
+                field: token_profile.get(field)
+                for field in ("name", "symbol", "image_url")
+                if not current_token_profile.get(field)
+                and token_profile.get(field)
+            },
+        }
+    market_pair = _decoded_json(snapshot.get("raw_json"))
+    market_pair = market_pair if isinstance(market_pair, dict) else {}
+    base_pair_token = market_pair.get("baseToken")
+    quote_pair_token = market_pair.get("quoteToken")
+    base_pair_token = base_pair_token if isinstance(base_pair_token, dict) else {}
+    quote_pair_token = quote_pair_token if isinstance(quote_pair_token, dict) else {}
     features = {
         "snapshot": {
             **{
@@ -1577,6 +2876,8 @@ def _snapshot_features(connection, row):
                     "lifecycle_destination_pool",
                 )
             },
+            "base_token_name": base_pair_token.get("name"),
+            "quote_token_name": quote_pair_token.get("name"),
             "lifecycle_evidence": lifecycle_evidence,
             "pairing_context": analysis.get("pairing_context", {}),
             # Preserve the legacy payload key without forwarding the
@@ -1585,18 +2886,24 @@ def _snapshot_features(connection, row):
         },
         "metrics": analysis.get("metrics", {}),
         "security_observation": security_observation,
+        "token_profile": token_profile,
         "coverage": analysis.get("coverage", {}),
         "narrative_analysis": narrative_analysis,
         "eligibility_rules": {
             "verified_pump_fun_migration_required": True,
             "market_cap_usd_minimum": 20_000,
-            "risk_fees_total_sol_proxy_minimum": 5,
+            "market_cap_usd_maximum": 100_000,
+            "token_age_is_eligibility_gate": False,
+            "risk_fees_total_sol_proxy_minimum": 3,
             "at_least_one_social_link_required": True,
+            "social_links_source": "Solana Tracker exact-mint token.strictSocials",
             "mint_authority_must_be_verified_absent": True,
             "freeze_authority_must_be_verified_absent": True,
         },
         "social_links": _social_links_before(
-            connection, snapshot["mint"], snapshot["ts"]
+            connection,
+            snapshot["mint"],
+            snapshot.get("eligibility_as_of", snapshot["ts"]),
         ),
     }
     return features, assessment
@@ -1640,21 +2947,119 @@ def _social_links_before(connection, mint, as_of):
     return urls
 
 
+def _collect_callout_x_social_evidence(connection, mint, as_of):
+    profile_started = time.perf_counter()
+    try:
+        profile = _solana_tracker_token_profile(connection, mint, as_of)
+    except Exception as error:
+        result = {
+            "status": "unavailable",
+            "source_url": None,
+            "observed_at": _now(),
+            "posts": [],
+            "extraction_method": None,
+            "failure_reason": f"solana_tracker_profile_{type(error).__name__}",
+            "elapsed_ms": 0.0,
+            "tracker_profile_observed_at": None,
+            "tracker_profile_freshness": "unknown",
+            "tracker_profile_elapsed_ms": round(
+                (time.perf_counter() - profile_started) * 1000, 1
+            ),
+        }
+        LOGGER.warning(
+            "Solana Tracker X-link lookup unavailable mint=%s error_type=%s.",
+            mint,
+            type(error).__name__,
+        )
+        return result
+    profile_elapsed_ms = round(
+        (time.perf_counter() - profile_started) * 1000, 1
+    )
+    unavailable = {
+        "status": "unavailable",
+        "source_url": None,
+        "observed_at": _now(),
+        "posts": [],
+        "extraction_method": None,
+        "failure_reason": "solana_tracker_x_link_unavailable",
+        "elapsed_ms": 0.0,
+        "tracker_profile_observed_at": profile.get("observed_at"),
+        "tracker_profile_freshness": profile.get("freshness", "unknown"),
+        "tracker_profile_elapsed_ms": profile_elapsed_ms,
+    }
+    if profile.get("status") != "available":
+        LOGGER.info(
+            "X social extraction skipped mint=%s reason=solana_tracker_profile_%s.",
+            mint,
+            profile.get("status", "unknown"),
+        )
+        return unavailable
+    if profile.get("freshness") != "fresh":
+        unavailable["failure_reason"] = "solana_tracker_profile_stale_or_unknown"
+        LOGGER.info(
+            "X social extraction skipped mint=%s reason=%s.",
+            mint,
+            unavailable["failure_reason"],
+        )
+        return unavailable
+    source_url = None
+    for link in profile.get("social_links", []):
+        if not isinstance(link, dict) or not isinstance(link.get("url"), str):
+            continue
+        host = (urlparse(link["url"]).hostname or "").lower().removeprefix("www.")
+        if host in {"x.com", "twitter.com"}:
+            source_url = link["url"]
+            break
+    if source_url is None:
+        unavailable["failure_reason"] = "solana_tracker_x_link_missing"
+        LOGGER.info(
+            "X social extraction skipped mint=%s reason=%s.",
+            mint,
+            unavailable["failure_reason"],
+        )
+        return unavailable
+    try:
+        result = scrape_x_evidence(source_url)
+    except Exception as error:
+        result = {
+            **unavailable,
+            "source_url": source_url,
+            "failure_reason": f"scraper_{type(error).__name__}",
+        }
+    result["tracker_profile_observed_at"] = profile.get("observed_at")
+    result["tracker_profile_freshness"] = profile.get("freshness")
+    result["tracker_profile_elapsed_ms"] = profile_elapsed_ms
+    if result.get("status") != "available":
+        LOGGER.warning(
+            "X social extraction unavailable mint=%s reason=%s elapsed_ms=%s.",
+            mint,
+            result.get("failure_reason", "unknown"),
+            result.get("elapsed_ms", 0),
+        )
+    else:
+        LOGGER.info(
+            "X social extraction completed mint=%s posts=%s "
+            "profile_description=%s elapsed_ms=%s.",
+            mint,
+            len(result.get("posts", [])),
+            result.get("x_profile", {}).get("status", "unavailable"),
+            result.get("elapsed_ms", 0),
+        )
+    return result
+
+
 def _open_database():
     if not DB_PATH.is_file():
         raise FileNotFoundError(f"Hunter database not found: {DB_PATH}")
-    connection = sqlite3.connect(
-        DB_PATH, timeout=SQLITE_RUNTIME_BUSY_TIMEOUT_MS / 1000
+    connection = connect_hunter_database(
+        DB_PATH, validate_schema=runtime_schema_is_bootstrapped()
     )
     connection.row_factory = sqlite3.Row
-    connection.execute(
-        f"PRAGMA busy_timeout = {SQLITE_RUNTIME_BUSY_TIMEOUT_MS}"
-    )
     return connection
 
 
 def initialize_callouts():
-    connection = _open_database()
+    connection = connect_hunter_database(DB_PATH, validate_schema=False)
     try:
         available_tables = {
             row[0]
@@ -1666,28 +3071,41 @@ def initialize_callouts():
             raise RuntimeError(
                 "Hunter database must have initialized snapshots and candidates tables."
             )
-        initialize_callout_schema(connection)
-        existing_state = connection.execute(
-            "SELECT 1 FROM automatic_callout_scan_state WHERE id=1"
-        ).fetchone()
-        if existing_state is None:
-            latest_snapshot = connection.execute(
-                "SELECT COALESCE(MAX(id), 0) FROM snapshots"
-            ).fetchone()[0]
+        with coordinate_database_writes(
+            connection,
+            component="callout_schema",
+            operation="initialize_callout_schema",
+        ):
+            initialize_callout_schema(connection)
+            connection.commit()
+        def persist_initial_state():
+            existing_state = connection.execute(
+                "SELECT 1 FROM automatic_callout_scan_state WHERE id=1"
+            ).fetchone()
+            if existing_state is None:
+                latest_snapshot = connection.execute(
+                    "SELECT COALESCE(MAX(id), 0) FROM snapshots"
+                ).fetchone()[0]
+                connection.execute(
+                    """INSERT INTO automatic_callout_scan_state
+                    (id, last_snapshot_id, updated_at) VALUES (1, ?, ?)""",
+                    (latest_snapshot, _now()),
+                )
             connection.execute(
-                """INSERT INTO automatic_callout_scan_state
-                (id, last_snapshot_id, updated_at) VALUES (1, ?, ?)""",
-                (latest_snapshot, _now()),
+                """UPDATE automatic_callouts
+                SET delivery_status='delivery_uncertain',
+                    last_error='process_interrupted_during_discord_delivery',
+                    updated_at=?
+                WHERE delivery_status='sending'""",
+                (_now(),),
             )
-        connection.execute(
-            """UPDATE automatic_callouts
-            SET delivery_status='delivery_uncertain',
-                last_error='process_interrupted_during_discord_delivery',
-                updated_at=?
-            WHERE delivery_status='sending'""",
-            (_now(),),
+
+        run_write_transaction(
+            connection,
+            "initialize_callout_state",
+            persist_initial_state,
+            component="callout_scan",
         )
-        connection.commit()
     finally:
         connection.close()
 
@@ -1726,6 +3144,16 @@ def scan_new_snapshots():
             if "market_source_ts" in snapshot_columns
             else "NULL AS market_source_ts"
         )
+        market_source_sql = (
+            "s.market_source"
+            if "market_source" in snapshot_columns
+            else "NULL AS market_source"
+        )
+        market_data_status_sql = (
+            "s.market_data_status"
+            if "market_data_status" in snapshot_columns
+            else "NULL AS market_data_status"
+        )
         parse_status_sql = (
             "so.report_parse_status" if "report_parse_status" in security_columns
             else "NULL"
@@ -1748,10 +3176,22 @@ def scan_new_snapshots():
         )
         rows = connection.execute(
             f"""SELECT s.id,s.mint,s.ts,s.found,s.dex_id,s.pair_address,
-                      {pairing_columns_sql},{market_source_ts_sql},s.mcap,
+                      EXISTS (
+                          SELECT 1 FROM callout_snapshot_rechecks r
+                          WHERE r.snapshot_id=s.id
+                            AND r.attempts<{CALLOUT_GROQ_GATE_MAX_ATTEMPTS}
+                            AND (r.next_attempt_at IS NULL
+                                 OR datetime(r.next_attempt_at)<=datetime(?))
+                      ) AS is_due_recheck,
+                      (SELECT r.created_at FROM callout_snapshot_rechecks r
+                       WHERE r.snapshot_id=s.id) AS recheck_created_at,
+                      (SELECT r.attempts FROM callout_snapshot_rechecks r
+                       WHERE r.snapshot_id=s.id) AS recheck_attempts,
+                      {pairing_columns_sql},{market_source_ts_sql},
+                      {market_source_sql},{market_data_status_sql},s.mcap,
                       s.market_cap_usd,s.fdv_usd,s.price_usd,s.liquidity_usd,
                       s.buys_h24,s.sells_h24,s.txns_h24,
-                      s.pair_created_at_ms,s.has_social,s.raw_json,
+                      s.pair_created_at_ms,s.raw_json,
                       so.snapshot_id AS profile_security_snapshot_id,
                       so.http_status AS profile_http_status,
                       {parse_status_sql} AS profile_report_parse_status,
@@ -1775,27 +3215,93 @@ def scan_new_snapshots():
             FROM snapshots s
             JOIN candidates c ON c.mint=s.mint
             LEFT JOIN security_observations so ON so.snapshot_id=s.id
-            LEFT JOIN token_lifecycle_observations lo ON lo.snapshot_id=s.id
+            LEFT JOIN token_lifecycle_observations lo
+              ON lo.snapshot_id=(
+                  SELECT migration.snapshot_id
+                  FROM token_lifecycle_observations migration
+                  WHERE migration.mint=s.mint
+                    AND migration.launchpad='pump.fun'
+                    AND migration.status='MIGRATED_CONFIRMED'
+                    AND migration.destination_pool IS NOT NULL
+                    AND datetime(migration.observed_at)<=datetime(s.ts)
+                    AND (
+                      (migration.source='pumpportal'
+                       AND migration.migration_signature IS NOT NULL)
+                      OR
+                      (migration.source='dexscreener_pumpswap'
+                       AND migration.migration_signature IS NULL
+                       AND json_valid(migration.evidence_json)
+                       AND json_type(
+                           migration.evidence_json,
+                           '$.migration_market_recovery'
+                       )='true'
+                       AND json_extract(
+                           migration.evidence_json,'$.provider'
+                       )='dexscreener'
+                       AND json_extract(
+                           migration.evidence_json,
+                           '$.pairing_context.pairing_status'
+                       )='verified_exact_mint'
+                       AND json_extract(
+                           migration.evidence_json,
+                           '$.pairing_context.target_token_mint'
+                       )=migration.mint
+                       AND json_extract(
+                           migration.evidence_json,'$.pair_address'
+                       )=migration.destination_pool
+                       AND json_extract(
+                           migration.evidence_json,'$.market_source_ts'
+                       )=migration.observed_at)
+                    )
+                  ORDER BY datetime(migration.observed_at),
+                           migration.snapshot_id
+                  LIMIT 1
+              )
             WHERE s.id > ? OR EXISTS (
                 SELECT 1 FROM callout_snapshot_rechecks r
                 WHERE r.snapshot_id=s.id
+                  AND r.attempts<{CALLOUT_GROQ_GATE_MAX_ATTEMPTS}
                   AND (r.next_attempt_at IS NULL
                        OR datetime(r.next_attempt_at)<=datetime(?))
             )
-            ORDER BY s.id
+            ORDER BY is_due_recheck DESC,s.id
             LIMIT ?""",
-            (state[0], _now(), SCAN_BATCH_SIZE),
+            (_now(), state[0], _now(), SCAN_BATCH_SIZE),
         ).fetchall()
         if not rows:
+            _process_ml_shadow_cycle(connection)
             return 0
 
         outcome_config = None
         inserted = 0
         freshness_cutoff = datetime.now(UTC) - timedelta(minutes=3)
+        scan_now = _now()
         for row in rows:
             try:
                 snapshot = dict(row)
+                def clear_callout_recheck(snapshot_id):
+                    return _delete_callout_snapshot_recheck(
+                        connection,
+                        snapshot_id,
+                        expected_created_at=snapshot.get("recheck_created_at"),
+                    )
+                # A migration recheck can target a snapshot newer than the
+                # main scan cursor. Treat it as a recheck for retry and cleanup
+                # semantics regardless of its snapshot ID.
+                is_recheck = bool(snapshot["is_due_recheck"])
+                if is_recheck:
+                    # Recheck with current eligibility evidence while the
+                    # underlying market snapshot remains within freshness.
+                    snapshot["eligibility_as_of"] = scan_now
+                try:
+                    recheck_attempts = max(
+                        0, int(snapshot.get("recheck_attempts") or 0)
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    recheck_attempts = 0
                 if snapshot["found"] != 1:
+                    if is_recheck:
+                        clear_callout_recheck(snapshot["id"])
                     continue
                 try:
                     snapshot_time = datetime.fromisoformat(
@@ -1805,77 +3311,541 @@ def scan_new_snapshots():
                         snapshot_time = snapshot_time.replace(tzinfo=UTC)
                 except (AttributeError, ValueError):
                     if snapshot["id"] <= state[0]:
-                        connection.execute(
-                            "DELETE FROM callout_snapshot_rechecks WHERE snapshot_id=?",
-                            (row["id"],),
-                        )
+                        clear_callout_recheck(row["id"])
                     continue
                 if snapshot_time < freshness_cutoff:
                     if snapshot["id"] <= state[0]:
-                        connection.execute(
-                            "DELETE FROM callout_snapshot_rechecks WHERE snapshot_id=?",
-                            (row["id"],),
-                        )
-                    continue
-                if row["lifecycle_observed_at"] is None:
+                        clear_callout_recheck(row["id"])
                     continue
                 stage = _stage(snapshot)
-                if snapshot.get("mint") is None or stage is None:
+                if snapshot.get("mint") is None:
+                    if is_recheck:
+                        clear_callout_recheck(snapshot["id"])
+                    continue
+                if stage is None:
+                    if (
+                        snapshot.get("lifecycle_status") is not None
+                        or snapshot.get("lifecycle_observed_at") is not None
+                    ):
+                        if is_recheck:
+                            clear_callout_recheck(snapshot["id"])
+                        continue
+                    if not _pumpportal_creation_seen_before(
+                        connection,
+                        snapshot.get("mint"),
+                        _profile_time(snapshot.get("ts")),
+                    ):
+                        if is_recheck:
+                            clear_callout_recheck(snapshot["id"])
+                        continue
+                    stage = "almost-bonded"
+                if stage == "almost-bonded":
+                    if not _filter_profile_allows_snapshot(
+                        connection, row, snapshot, stage
+                    ) and is_recheck:
+                        clear_callout_recheck(snapshot["id"])
                     continue
                 if stage != "post-migration":
+                    if is_recheck:
+                        clear_callout_recheck(snapshot["id"])
+                    continue
+                # Migration callouts must be based on the Solana Tracker
+                # market observation. DexScreener snapshots may still be
+                # collected for tracking, but cannot create a callout; the
+                # Solana Tracker worker queues a fresh recheck when its exact
+                # mint/pool snapshot is persisted.
+                if snapshot.get("market_source") != "solana_tracker":
+                    if is_recheck:
+                        clear_callout_recheck(snapshot["id"])
                     continue
                 if not _filter_profile_allows_snapshot(
                     connection, row, snapshot, stage
                 ):
+                    if is_recheck:
+                        clear_callout_recheck(snapshot["id"])
                     continue
+                # Read only the already-collected metrics for the momentum
+                # timing gate. Do not build narrative/social analysis until
+                # every deterministic eligibility and timing gate passes.
+                timing_analysis = load_token_analysis(
+                    connection,
+                    snapshot["mint"],
+                    snapshot_id=snapshot["id"],
+                    evidence_as_of=snapshot.get(
+                        "eligibility_as_of", snapshot["ts"]
+                    ),
+                )
+                metrics = timing_analysis.get("metrics", {})
+                same_pair_recent = None
+                if (
+                    _number(metrics.get("price_return_m5_pct")) is None
+                ):
+                    same_pair_recent = _recent_same_pair_price_change(
+                        connection, snapshot
+                    )
+                timing = _pre_dispatch_timing_assessment(
+                    snapshot,
+                    metrics,
+                    same_pair_recent=same_pair_recent,
+                )
+                held_row = connection.execute(
+                    "SELECT first_deferred_at FROM callout_timing_holds WHERE mint=?",
+                    (snapshot["mint"],),
+                ).fetchone()
+                timing_config = None
+                if held_row is not None and timing["status"] == "defer":
+                    timing_config = _load_callout_timing_config()
+                    held_since = _profile_time(held_row["first_deferred_at"])
+                    max_hold = _number(
+                        timing_config.get("timing_hold_max_minutes", 30)
+                    )
+                    if (
+                        held_since is not None and max_hold is not None
+                        and (datetime.now(UTC) - held_since).total_seconds()
+                        >= max_hold * 60
+                        and timing.get("reason") not in {
+                            "price_momentum_downtrend",
+                            "conflicting_price_momentum_sources",
+                            "sharp_short_window_decline",
+                        }
+                    ):
+                        timing = {
+                            "status": "unknown",
+                            "reason": "timing_hold_expired",
+                        }
+                if timing["status"] == "defer":
+                    timing_config = timing_config or _load_callout_timing_config()
+                    now_dt = datetime.now(UTC)
+                    interval = max(
+                        1,
+                        int(timing_config.get(
+                            "timing_hold_observation_interval_seconds", 60
+                        )),
+                    )
+                    latest_observation = connection.execute(
+                        """SELECT ts FROM snapshots WHERE mint=? AND found=1
+                        ORDER BY ts DESC,id DESC LIMIT 1""",
+                        (snapshot["mint"],),
+                    ).fetchone()
+                    observed_at = (
+                        _profile_time(latest_observation["ts"])
+                        if latest_observation is not None else None
+                    )
+                    def persist_timing_defer():
+                        _persist_callout_dispatch_outcome(
+                            connection,
+                            snapshot["id"],
+                            "eligible_for_final_gates",
+                            "profile_and_frozen_rules_passed",
+                        )
+                        next_at = _persist_callout_timing_hold(
+                            connection,
+                            snapshot["mint"],
+                            observed_at or now_dt,
+                            now_dt,
+                            interval,
+                            timing["reason"],
+                        )
+                        _persist_callout_dispatch_outcome(
+                            connection,
+                            snapshot["id"],
+                            "deferred",
+                            timing["reason"],
+                            details={"next_observation_at": next_at},
+                        )
+                        return next_at
+
+                    run_write_transaction(
+                        connection,
+                        "persist_callout_timing_defer",
+                        persist_timing_defer,
+                        component="callout_scan",
+                    )
+                    _capture_ml_shadow_decision(connection, snapshot["id"])
+                    LOGGER.info(
+                        "Callout deferred snapshot_id=%s mint=%s reason=%s.",
+                        snapshot["id"],
+                        snapshot["mint"],
+                        timing["reason"],
+                    )
+                    continue
+                def persist_timing_pass():
+                    connection.execute(
+                        "DELETE FROM callout_timing_holds WHERE mint=?",
+                        (snapshot["mint"],),
+                    )
+                    _persist_callout_dispatch_outcome(
+                        connection,
+                        snapshot["id"],
+                        "eligible_for_final_gates",
+                        "profile_and_frozen_rules_passed",
+                    )
+
+                run_write_transaction(
+                    connection,
+                    "persist_callout_eligibility_for_final_gates",
+                    persist_timing_pass,
+                    component="callout_scan",
+                )
+                # This builds the stored narrative context only after local
+                # profile, frozen-rule, security, market, age, and momentum
+                # checks pass. X evidence and Groq then form the final gate.
                 features, assessment = _snapshot_features(connection, row)
+                assessment["pre_dispatch_timing"] = timing
+                x_social_evidence = _collect_callout_x_social_evidence(
+                    connection,
+                    snapshot["mint"],
+                    snapshot.get("eligibility_as_of", snapshot["ts"]),
+                )
+                features["x_social_evidence"] = x_social_evidence
+                groq_gate_started = time.perf_counter()
+                groq_api_key, _ = run_write_transaction(
+                    connection,
+                    "rotate_pre_callout_gate_key",
+                    lambda: next_configured_groq_api_key(
+                        connection, "pre_callout_gate",
+                        model=configured_groq_models()[0],
+                        estimated_tokens=3500,
+                    ),
+                    component="callout_gate",
+                    max_attempts=3,
+                    base_delay=0.1,
+                )
+                if groq_api_key is None:
+                    keys_configured = bool(configured_groq_api_keys())
+                    next_key_at = groq_next_eligible_at(
+                        connection, configured_groq_models()[0]
+                    )
+                    groq_gate = {
+                        "status": "unavailable",
+                        "reason": (
+                            "groq_keys_temporarily_unavailable"
+                            if keys_configured else
+                            "no_configured_groq_api_keys"
+                        ),
+                        "retry_at": next_key_at,
+                    }
+                else:
+                    try:
+                        groq_gate = assess_callout_with_groq(
+                            connection,
+                            snapshot["mint"],
+                            snapshot_id=snapshot["id"],
+                            groq_api_key=groq_api_key,
+                            x_social_evidence=x_social_evidence,
+                        )
+                    except (SocialAnalysisError, ValueError) as error:
+                        diagnostics = (
+                            error.diagnostics
+                            if isinstance(error, SocialAnalysisError) else {}
+                        )
+                        safe_diagnostics = {
+                            key: diagnostics[key]
+                            for key in (
+                                "error_type", "http_status", "provider_code",
+                                "provider_type", "provider_message", "attempt",
+                                "retryable", "stage", "estimated_total_tokens",
+                                "limit_tokens", "request", "response_headers",
+                                "json_mode_fallback_attempted",
+                                "local_failure_type", "finish_reason",
+                                "validation_stage", "validation_error",
+                                "retry_at", "key_failovers",
+                                "key_slots_selected", "key_slots_attempted",
+                                "correction_blocked",
+                            )
+                            if key in diagnostics
+                        }
+                        if diagnostics.get("http_status") == 429:
+                            groq_gate_reason = "groq_rate_limited"
+                            safe_diagnostics["retry_at"] = (
+                                groq_next_eligible_at(
+                                    connection,
+                                    configured_groq_models()[0],
+                                    3500,
+                                )
+                            )
+                        else:
+                            groq_gate_reason = "assessment_failed"
+                        failed_generation = diagnostics.get(
+                            "provider_failed_generation"
+                        )
+                        if isinstance(failed_generation, str):
+                            safe_diagnostics[
+                                "provider_failed_generation_chars"
+                            ] = len(failed_generation)
+                        if not safe_diagnostics:
+                            safe_diagnostics["message"] = _safe_groq_text(
+                                error, 400
+                            )
+                        groq_gate = {
+                            "status": "unavailable",
+                            "reason": groq_gate_reason,
+                            "error_type": type(error).__name__,
+                            "diagnostics": safe_diagnostics,
+                        }
+                        LOGGER.warning(
+                            "Groq assessment unavailable for snapshot_id=%s "
+                            "mint=%s (%s, HTTP %s, local_failure=%s, "
+                            "finish_reason=%s, validation_stage=%s, "
+                            "retry_at=%s, key_failovers=%s, "
+                            "estimated_tokens=%s, elapsed_ms=%s); "
+                            "holding candidate for Groq social-gate retry.",
+                            snapshot["id"],
+                            snapshot["mint"],
+                            type(error).__name__,
+                            safe_diagnostics.get("http_status", "unknown"),
+                            safe_diagnostics.get("local_failure_type", "none"),
+                            safe_diagnostics.get("finish_reason", "unknown"),
+                            safe_diagnostics.get("validation_stage", "unknown"),
+                            safe_diagnostics.get("retry_at", "unknown"),
+                            safe_diagnostics.get("key_failovers", 0),
+                            safe_diagnostics.get("estimated_total_tokens", "unknown"),
+                            round((time.perf_counter() - groq_gate_started) * 1000, 1),
+                        )
+                        groq_gate["stage_timings_ms"] = {
+                            "groq_callout_gate": round(
+                                (time.perf_counter() - groq_gate_started) * 1000,
+                                1,
+                            ),
+                        }
+                assessment["x_social_evidence"] = x_social_evidence
+                gate_timings = groq_gate.get("stage_timings_ms", {})
+                assessment["stage_timings_ms"] = {
+                    "solana_tracker_profile_lookup": x_social_evidence.get(
+                        "tracker_profile_elapsed_ms", 0.0
+                    ),
+                    "x_social_extraction": x_social_evidence.get(
+                        "elapsed_ms", 0.0
+                    ),
+                    **(gate_timings if isinstance(gate_timings, dict) else {}),
+                }
+                if groq_gate.get("status") != "assessed":
+                    assessment["groq_final_gate"] = groq_gate
+                    _persist_groq_gate_decision(
+                        connection, snapshot, stage, groq_gate
+                    )
+                    reason = groq_gate.get("reason") or "social_gate_unavailable"
+                    retry_at = groq_gate.get("retry_at")
+                    cooldown_seconds = _retry_delay_from_diagnostics(
+                        groq_gate.get("diagnostics", {}), 1
+                    )
+                    if cooldown_seconds is not None:
+                        retry_at = (
+                            datetime.now(UTC)
+                            + timedelta(seconds=cooldown_seconds)
+                        ).isoformat()
+                    if not retry_at:
+                        retry_at = (
+                            datetime.now(UTC) + timedelta(seconds=60)
+                        ).isoformat()
+                    if recheck_attempts + 1 < CALLOUT_GROQ_GATE_MAX_ATTEMPTS:
+                        retry_count = recheck_attempts + 1
+                        run_write_transaction(
+                            connection,
+                            "schedule_groq_social_gate_recheck",
+                            lambda: connection.execute(
+                                """INSERT INTO callout_snapshot_rechecks
+                                (snapshot_id,mint,reason,created_at,attempts,
+                                 last_error,next_attempt_at)
+                                VALUES (?,?,?,?,?,?,?)
+                                ON CONFLICT(snapshot_id) DO UPDATE SET
+                                reason=excluded.reason,
+                                attempts=excluded.attempts,
+                                last_error=excluded.last_error,
+                                next_attempt_at=excluded.next_attempt_at""",
+                                (snapshot["id"], snapshot["mint"], reason,
+                                 _now(), retry_count, reason, retry_at),
+                            ),
+                            component="callout_scan",
+                        )
+                        LOGGER.warning(
+                            "Callout held snapshot_id=%s mint=%s; final Groq social "
+                            "gate unavailable reason=%s retry_at=%s attempt=%s/%s.",
+                            snapshot["id"], snapshot["mint"], reason, retry_at,
+                            retry_count + 1, CALLOUT_GROQ_GATE_MAX_ATTEMPTS,
+                        )
+                    else:
+                        run_write_transaction(
+                            connection,
+                            "close_groq_social_gate_retries",
+                            lambda: connection.execute(
+                                """UPDATE callout_snapshot_rechecks
+                                SET attempts=?,next_attempt_at=NULL,last_error=?
+                                WHERE snapshot_id=?""",
+                                (CALLOUT_GROQ_GATE_MAX_ATTEMPTS, reason,
+                                 snapshot["id"]),
+                            ),
+                            component="callout_scan",
+                        )
+                        LOGGER.warning(
+                            "Callout remains uncalled snapshot_id=%s mint=%s; "
+                            "final Groq social gate unavailable after %s attempts.",
+                            snapshot["id"], snapshot["mint"],
+                            CALLOUT_GROQ_GATE_MAX_ATTEMPTS,
+                        )
+                    continue
+                else:
+                    assessment["groq_final_gate"] = groq_gate
+                    _persist_groq_gate_decision(
+                        connection, snapshot, stage, groq_gate
+                    )
+                if (
+                    groq_gate.get("status") == "assessed"
+                    and groq_gate["decision"]["decision"] != "approve"
+                ):
+                    _persist_callout_dispatch_outcome(
+                        connection,
+                        snapshot["id"],
+                        "rejected",
+                        "groq_final_gate_rejected",
+                        details={
+                            "gate_reason": groq_gate["decision"].get("reason"),
+                        },
+                    )
+                    LOGGER.info(
+                        "Callout rejected snapshot_id=%s mint=%s "
+                        "by Groq final gate.",
+                        snapshot["id"],
+                        snapshot["mint"],
+                    )
+                    if is_recheck:
+                        clear_callout_recheck(snapshot["id"])
+                    continue
+                migration_evidence_at = _profile_time(
+                    snapshot.get("lifecycle_observed_at")
+                )
+                eligibility_completed_at = datetime.now(UTC)
+                if migration_evidence_at is not None:
+                    LOGGER.info(
+                        "Migration eligibility completed mint=%s snapshot_id=%s "
+                        "market_source=%s decision=eligible "
+                        "migration_to_eligibility_ms=%.1f",
+                        snapshot["mint"], snapshot["id"],
+                        snapshot.get("market_source"),
+                        max(
+                            0.0,
+                            (eligibility_completed_at - migration_evidence_at)
+                            .total_seconds() * 1000,
+                        ),
+                    )
+                _capture_ml_shadow_decision(connection, snapshot["id"])
                 if outcome_config is None:
                     outcome_config = _load_callout_outcome_config()
                 timestamp = snapshot["ts"]
                 now = _now()
-                cursor = connection.execute(
-                    """INSERT OR IGNORE INTO automatic_callouts
-                    (mint,stage,snapshot_id,callout_ts,entry_mcap,entry_price,
-                     entry_liquidity_usd,pair_address,dex_id,
-                     decision_features_json,assessment_json,narrative_status,
-                     delivery_status,performance_cursor_snapshot_id,
-                     peak_mcap,peak_mcap_ts,peak_price,peak_price_ts,
-                     outcome_config_json,outcome_status,created_at,updated_at)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?, 'queued',?,?,?,?,?, ?,
-                            'pending',?,?)""",
-                    (
-                        snapshot["mint"],
-                        stage,
-                        snapshot["id"],
-                        timestamp,
-                        snapshot["market_cap_usd"],
-                        snapshot["price_usd"],
-                        snapshot["liquidity_usd"],
-                        snapshot["pair_address"],
-                        snapshot["dex_id"],
-                        _json(features),
-                        _json(assessment),
-                        "unavailable",
-                        snapshot["id"],
-                        None,
-                        None,
-                        None,
-                        None,
-                        _json(outcome_config),
-                        now,
-                        now,
-                    ),
+                def persist_callout():
+                    cursor = connection.execute(
+                        """INSERT OR IGNORE INTO automatic_callouts
+                        (mint,stage,snapshot_id,callout_ts,entry_mcap,entry_price,
+                         entry_liquidity_usd,pair_address,dex_id,
+                         decision_features_json,assessment_json,narrative_status,
+                         delivery_status,performance_cursor_snapshot_id,
+                         peak_mcap,peak_mcap_ts,peak_price,peak_price_ts,
+                         outcome_config_json,outcome_status,created_at,updated_at)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?, 'queued',?,?,?,?,?, ?,
+                                'pending',?,?)""",
+                        (
+                            snapshot["mint"], stage, snapshot["id"], timestamp,
+                            snapshot["market_cap_usd"], snapshot["price_usd"],
+                            snapshot["liquidity_usd"], snapshot["pair_address"],
+                            snapshot["dex_id"], _json(features), _json(assessment),
+                            "pending", snapshot["id"], None, None, None, None,
+                            _json(outcome_config), now, now,
+                        ),
+                    )
+                    if cursor.rowcount:
+                        connection.execute(
+                            "DELETE FROM callout_timing_holds WHERE mint=?",
+                            (snapshot["mint"],),
+                        )
+                        _persist_callout_dispatch_outcome(
+                            connection, snapshot["id"], "queued", "callout_created",
+                            details={
+                                "mint": snapshot["mint"], "stage": stage,
+                                "groq_gate_status": groq_gate.get("status"),
+                                "groq_gate_reason": groq_gate.get("reason"),
+                                "deterministic_override": (
+                                    groq_gate.get("status") == "unavailable"
+                                ),
+                            },
+                        )
+                    else:
+                        existing = connection.execute(
+                            """SELECT id,snapshot_id FROM automatic_callouts
+                            WHERE snapshot_id=? OR (mint=? AND stage=?)
+                            ORDER BY id LIMIT 1""",
+                            (snapshot["id"], snapshot["mint"], stage),
+                        ).fetchone()
+                        _persist_callout_dispatch_outcome(
+                            connection, snapshot["id"], "not_created",
+                            "callout_already_exists_for_snapshot_or_stage",
+                            details={
+                                "existing_callout_id": existing["id"] if existing else None,
+                                "existing_snapshot_id": existing["snapshot_id"] if existing else None,
+                            },
+                        )
+                    return cursor.rowcount
+
+                callout_inserted, _ = run_write_transaction(
+                    connection, "persist_automatic_callout", persist_callout,
+                    component="callout_scan",
                 )
-                inserted += cursor.rowcount
+                inserted += callout_inserted
+                if callout_inserted:
+                    migration_evidence_at = _profile_time(
+                        snapshot.get("lifecycle_observed_at")
+                    )
+                    callout_created_at = _profile_time(now)
+                    if (
+                        migration_evidence_at is not None
+                        and callout_created_at is not None
+                    ):
+                        LOGGER.info(
+                            "Eligible callout queued mint=%s snapshot_id=%s "
+                            "migration_evidence_to_callout_ms=%.1f",
+                            snapshot["mint"],
+                            snapshot["id"],
+                            max(
+                                0.0,
+                                (callout_created_at - migration_evidence_at)
+                                .total_seconds() * 1000,
+                            ),
+                        )
             except Exception as error:
-                is_recheck = row["id"] <= state[0]
+                LOGGER.exception(
+                    "Callout scan failed snapshot_id=%s mint=%s.",
+                    row["id"],
+                    row["mint"],
+                )
+                try:
+                    connection.rollback()
+                    _persist_callout_dispatch_outcome(
+                        connection,
+                        row["id"],
+                        "error",
+                        type(error).__name__,
+                        details={"message": _safe_groq_text(error, 500)},
+                    )
+                except sqlite3.Error:
+                    connection.rollback()
+                    LOGGER.exception(
+                        "Could not persist callout scan failure "
+                        "snapshot_id=%s.",
+                        row["id"],
+                    )
+                is_recheck = bool(row["is_due_recheck"])
                 if is_recheck:
-                    connection.execute(
-                        """UPDATE callout_snapshot_rechecks
-                        SET attempts=attempts+1,last_error=?,
-                            next_attempt_at=datetime('now','+1 minute')
-                        WHERE snapshot_id=?""",
-                        (str(error)[:500], row["id"]),
+                    run_write_transaction(
+                        connection,
+                        "record_callout_recheck_failure",
+                        lambda: connection.execute(
+                            """UPDATE callout_snapshot_rechecks
+                            SET attempts=attempts+1,last_error=?,
+                                next_attempt_at=datetime('now','+1 minute')
+                            WHERE snapshot_id=?""",
+                            (str(error)[:500], row["id"]),
+                        ),
+                        component="callout_scan",
                     )
                     LOGGER.exception(
                         "Callout snapshot recheck failed snapshot_id=%s mint=%s",
@@ -1884,123 +3854,82 @@ def scan_new_snapshots():
                     continue
                 raise
             else:
-                if row["id"] <= state[0]:
-                    connection.execute(
-                        "DELETE FROM callout_snapshot_rechecks WHERE snapshot_id=?",
-                        (row["id"],),
-                    )
+                if bool(row["is_due_recheck"]):
+                    clear_callout_recheck(row["id"])
         _advance_callout_scan_state(
             connection, max(row["id"] for row in rows if row["id"] > state[0])
             if any(row["id"] > state[0] for row in rows)
             else state[0]
         )
-        _update_observed_peaks(connection)
-        connection.commit()
+        _update_callout_outcomes(connection)
+        _process_ml_shadow_cycle(connection)
         return inserted
     finally:
         connection.close()
 
 
+def _process_ml_shadow_cycle(connection):
+    try:
+        process_ml_pipeline(connection)
+    except Exception:
+        LOGGER.exception(
+            "Shadow ML maintenance failed; existing callout behavior "
+            "will continue."
+        )
+
+
+def _capture_ml_shadow_decision(connection, snapshot_id):
+    try:
+        run_write_transaction(
+            connection,
+            "capture_ml_shadow_decision",
+            lambda: capture_eligible_decision(connection, snapshot_id),
+            component="ml_pipeline",
+        )
+    except Exception:
+        LOGGER.exception(
+            "Shadow ML capture failed for snapshot_id=%s; existing "
+            "callout behavior will continue.",
+            snapshot_id,
+        )
+
+
 def _advance_callout_scan_state(connection, last_snapshot_id):
+    # End the read snapshot before requesting a write lock. The scanner must
+    # observe commits that landed while it was evaluating the batch.
     connection.commit()
-    connection.execute(
-        """UPDATE automatic_callout_scan_state
-        SET last_snapshot_id=MAX(last_snapshot_id,?),updated_at=? WHERE id=1""",
-        (last_snapshot_id, _now()),
+    return run_write_transaction(
+        connection,
+        "advance_callout_scan_state",
+        lambda: connection.execute(
+            """UPDATE automatic_callout_scan_state
+            SET last_snapshot_id=MAX(last_snapshot_id,?),updated_at=? WHERE id=1""",
+            (last_snapshot_id, _now()),
+        ),
+        component="callout_scan",
     )
-    connection.commit()
-
-
-def _update_observed_peaks(connection, now=None):
-    callouts = connection.execute(
-        """SELECT id,mint,snapshot_id,callout_ts,pair_address,
-                  performance_cursor_snapshot_id,peak_mcap,peak_mcap_ts,
-                  peak_price,peak_price_ts,peak_window_elapsed,
-                  outcome_config_json
-        FROM automatic_callouts"""
-    ).fetchall()
-    now = now or datetime.now(UTC)
-    for callout in callouts:
-        if callout["peak_window_elapsed"]:
-            continue
-        entry_time = _profile_time(callout["callout_ts"])
-        if entry_time is None:
-            continue
-        config = _decoded_json(callout["outcome_config_json"])
-        peak_window_minutes = (
-            _number(config.get("peak_window_minutes"))
-            if isinstance(config, dict) else LEGACY_CALLOUT_PEAK_WINDOW_MINUTES
-        )
-        if peak_window_minutes is None or peak_window_minutes <= 0:
-            continue
-        peak_window_end = entry_time + timedelta(
-            minutes=peak_window_minutes
-        )
-        rows = connection.execute(
-            """SELECT id,ts,found,pair_address,mcap,market_cap_usd,price_usd
-            FROM snapshots
-            WHERE mint=? AND id>?
-            ORDER BY id""",
-            (
-                callout["mint"],
-                callout["performance_cursor_snapshot_id"],
-            ),
-        ).fetchall()
-        cursor_id = callout["performance_cursor_snapshot_id"]
-        peak_mcap = callout["peak_mcap"]
-        peak_mcap_ts = callout["peak_mcap_ts"]
-        peak_price = callout["peak_price"]
-        peak_price_ts = callout["peak_price_ts"]
-        for row in rows:
-            cursor_id = row["id"]
-            if (
-                row["found"] != 1
-                or row["pair_address"] != callout["pair_address"]
-            ):
-                continue
-            observed_time = _profile_time(row["ts"])
-            if (
-                observed_time is None
-                or observed_time <= entry_time
-                or observed_time > peak_window_end
-                or observed_time > now
-            ):
-                continue
-            mcap = _number(row["market_cap_usd"])
-            price = _number(row["price_usd"])
-            if (
-                mcap is not None
-                and mcap > 0
-                and (peak_mcap is None or mcap > peak_mcap)
-            ):
-                peak_mcap, peak_mcap_ts = mcap, row["ts"]
-            if (
-                price is not None
-                and price > 0
-                and (peak_price is None or price > peak_price)
-            ):
-                peak_price, peak_price_ts = price, row["ts"]
-        peak_window_elapsed = int(now >= peak_window_end)
-        if (
-            cursor_id != callout["performance_cursor_snapshot_id"]
-            or peak_window_elapsed != callout["peak_window_elapsed"]
-        ):
-            connection.execute(
-                """UPDATE automatic_callouts
-                SET performance_cursor_snapshot_id=?,peak_mcap=?,
-                    peak_mcap_ts=?,peak_price=?,peak_price_ts=?,
-                    peak_window_elapsed=?,updated_at=?
-                WHERE id=?""",
-                (
-                    cursor_id, peak_mcap, peak_mcap_ts, peak_price,
-                    peak_price_ts, peak_window_elapsed, _now(), callout["id"],
-                ),
-            )
-    _update_callout_outcomes(connection)
 
 
 def _update_callout_outcomes(connection, now=None):
-    now = now or datetime.now(UTC)
+    updates = _callout_outcome_updates(connection, now or datetime.now(UTC))
+    if not updates:
+        return
+
+    return run_write_transaction(
+        connection,
+        "persist_callout_outcomes",
+        lambda: connection.executemany(
+            """UPDATE automatic_callouts
+            SET outcome_status=?,outcome_return_pct=?,outcome_resolved_ts=?,
+                updated_at=?
+            WHERE id=? AND outcome_status='pending'""",
+            updates,
+        ),
+        component="callout_outcomes",
+    )
+
+
+def _callout_outcome_updates(connection, now):
     pending = connection.execute(
         """SELECT id,mint,snapshot_id,callout_ts,entry_mcap,entry_price,pair_address,
                   outcome_config_json
@@ -2011,6 +3940,8 @@ def _update_callout_outcomes(connection, now=None):
               END IN (?,?)""",
         (CALLOUT_OUTCOME_RULE_ID, LEGACY_CALLOUT_OUTCOME_RULE_ID),
     ).fetchall()
+    updates = []
+    updated_at = _now()
     for callout in pending:
         observations = connection.execute(
             """SELECT id,ts,found,pair_address,price_usd,market_cap_usd
@@ -2019,42 +3950,33 @@ def _update_callout_outcomes(connection, now=None):
             ORDER BY id""",
             (callout["mint"], callout["snapshot_id"]),
         ).fetchall()
-        outcome, reward_pct, resolved_ts = _resolve_callout_outcome(
+        outcome, outcome_return_pct, resolved_ts = _resolve_callout_outcome(
             callout, observations, now
         )
         if outcome == "pending":
             continue
-        connection.execute(
-            """UPDATE automatic_callouts
-            SET outcome_status=?,outcome_return_pct=?,outcome_resolved_ts=?,
-                updated_at=?
-            WHERE id=? AND outcome_status='pending'""",
-            (
-                outcome,
-                reward_pct,
-                resolved_ts,
-                _now(),
-                callout["id"],
-            ),
-        )
+        updates.append((outcome, outcome_return_pct, resolved_ts, updated_at, callout["id"]))
+    return updates
 
 
 def get_queued_callouts(limit=25):
     connection = _open_database()
     try:
-        _update_observed_peaks(connection)
-        connection.commit()
-        return [
-            dict(row)
-            for row in connection.execute(
-                """SELECT * FROM automatic_callouts
-                WHERE delivery_status='queued'
-                  AND stage='post-migration'
-                  AND (next_attempt_at IS NULL OR next_attempt_at<=?)
-                ORDER BY id LIMIT ?""",
-                (_now(), limit),
-            )
-        ]
+        _update_callout_outcomes(connection)
+        now = _now()
+        queued = connection.execute(
+            """SELECT * FROM automatic_callouts
+            WHERE delivery_status='queued' AND stage='post-migration'
+            ORDER BY id"""
+        ).fetchall()
+        eligible = []
+        for row in queued:
+            if (
+                row["next_attempt_at"] is None
+                or row["next_attempt_at"] <= now
+            ) and len(eligible) < max(1, limit):
+                eligible.append(dict(row))
+        return eligible
     finally:
         connection.close()
 
@@ -2062,16 +3984,35 @@ def get_queued_callouts(limit=25):
 def mark_callout_sending(callout_id, channel_id):
     connection = _open_database()
     try:
-        cursor = connection.execute(
-            """UPDATE automatic_callouts
-            SET delivery_status='sending',delivery_attempts=delivery_attempts+1,
-                discord_channel_id=?,next_attempt_at=NULL,last_error=NULL,
-                updated_at=?
-            WHERE id=? AND delivery_status='queued'""",
-            (str(channel_id), _now(), callout_id),
+        now = _now()
+
+        def persist_sending():
+            row = connection.execute(
+                """SELECT mint FROM automatic_callouts
+                WHERE id=? AND delivery_status='queued'
+                  AND stage='post-migration'""",
+                (callout_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            cursor = connection.execute(
+                """UPDATE automatic_callouts
+                SET delivery_status='sending',delivery_attempts=delivery_attempts+1,
+                    discord_channel_id=?,next_attempt_at=NULL,last_error=NULL,
+                    updated_at=?
+                WHERE id=? AND delivery_status='queued'
+                  AND stage='post-migration'""",
+                (str(channel_id), now, callout_id),
+            )
+            return cursor.rowcount == 1
+
+        sent, _ = run_write_transaction(
+            connection,
+            "mark_callout_sending",
+            persist_sending,
+            component="callout_delivery",
         )
-        connection.commit()
-        return cursor.rowcount == 1
+        return bool(sent)
     finally:
         connection.close()
 
@@ -2079,15 +4020,14 @@ def mark_callout_sending(callout_id, channel_id):
 def mark_callout_render_failed(callout_id):
     connection = _open_database()
     try:
-        connection.execute(
+        run_write_transaction(connection, "mark_callout_render_failed", lambda: connection.execute(
             """UPDATE automatic_callouts
             SET delivery_status='failed',
                 last_error='automatic_callout_embed_render_failed',
                 updated_at=?
             WHERE id=? AND delivery_status='queued'""",
             (_now(), callout_id),
-        )
-        connection.commit()
+        ), component="callout_delivery")
     finally:
         connection.close()
 
@@ -2095,13 +4035,159 @@ def mark_callout_render_failed(callout_id):
 def mark_callout_sent(callout_id, message_id):
     connection = _open_database()
     try:
-        connection.execute(
+        def persist_sent():
+            delivered_at = _now()
+            cursor = connection.execute(
             """UPDATE automatic_callouts
-            SET delivery_status='sent',discord_message_id=?,last_error=NULL,
-                updated_at=? WHERE id=? AND delivery_status='sending'""",
-            (str(message_id), _now(), callout_id),
+            SET delivery_status='sent',discord_message_id=?,discord_sent_at=?,
+                last_error=NULL,
+                updated_at=? WHERE id=? AND delivery_status='sending'
+                  AND stage='post-migration'""",
+            (str(message_id), delivered_at, delivered_at, callout_id),
+            )
+            if cursor.rowcount:
+                _enqueue_callout_thesis(connection, callout_id)
+                callout = connection.execute(
+                    "SELECT mint FROM automatic_callouts WHERE id=?",
+                    (callout_id,),
+                ).fetchone()
+                if callout is not None:
+                    connection.execute(
+                        """UPDATE migration_enrichment_jobs
+                        SET callout_delivered_at=?,updated_at=?
+                        WHERE event_id=(SELECT event_id
+                            FROM migration_enrichment_jobs WHERE mint=?
+                            ORDER BY datetime(event_received_at) DESC,event_id DESC
+                            LIMIT 1)""",
+                        (delivered_at, delivered_at, callout[0]),
+                    )
+            return cursor
+        cursor, _ = run_write_transaction(
+            connection, "mark_callout_sent", persist_sent,
+            component="callout_delivery",
         )
-        connection.commit()
+        return cursor.rowcount == 1
+    finally:
+        connection.close()
+
+
+def _enqueue_callout_thesis(connection, callout_id):
+    now = _now()
+    connection.execute(
+        """INSERT OR IGNORE INTO callout_thesis_jobs
+        (callout_id,status,attempts,created_at,updated_at)
+        SELECT id,'queued',0,?,? FROM automatic_callouts
+        WHERE id=? AND delivery_status='sent'
+          AND stage='post-migration'""",
+        (now, now, callout_id),
+    )
+
+
+def reconcile_callout_thesis_jobs(limit=100):
+    """Repair missing jobs and boundedly recover persisted validation failures."""
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise ValueError("Thesis reconciliation limit must be a positive integer.")
+    connection = _open_database()
+    try:
+        missing_jobs = connection.execute(
+            """SELECT c.id FROM automatic_callouts c
+            WHERE c.delivery_status='sent'
+              AND c.stage='post-migration'
+              AND c.narrative_status<>'generated'
+              AND NOT EXISTS (
+                  SELECT 1 FROM callout_thesis_jobs j
+                  WHERE j.callout_id=c.id
+              )
+            ORDER BY c.id LIMIT ?""",
+            (limit,),
+        ).fetchall()
+        failed_jobs = connection.execute(
+            """SELECT j.callout_id,j.recovery_count,j.last_error
+            FROM callout_thesis_jobs j
+            JOIN automatic_callouts c ON c.id=j.callout_id
+            WHERE j.status='failed' AND j.recovery_count<?
+              AND c.delivery_status='sent'
+              AND c.stage='post-migration'
+              AND c.narrative_status<>'generated'
+            ORDER BY j.callout_id LIMIT ?""",
+            (CALLOUT_THESIS_MAX_RECOVERIES, limit),
+        ).fetchall()
+        recoverable_jobs = []
+        for row in failed_jobs:
+            error = _decoded_json(row["last_error"])
+            diagnostics = (
+                error.get("diagnostics")
+                if isinstance(error, dict) else None
+            )
+            if not isinstance(diagnostics, dict):
+                continue
+            if (
+                diagnostics.get("provider_code") == "json_validate_failed"
+                or diagnostics.get("local_failure_type")
+                in {"output_validation", "json_parse"}
+                or diagnostics.get("error_type") == "JSONDecodeError"
+            ):
+                recoverable_jobs.append(
+                    (row["callout_id"], row["recovery_count"])
+                )
+        if not missing_jobs and not recoverable_jobs:
+            return 0
+
+        now = _now()
+        retry_at = (
+            datetime.now(UTC)
+            + timedelta(seconds=CALLOUT_THESIS_RETRY_SECONDS)
+        ).isoformat()
+
+        def reconcile():
+            inserted = connection.execute(
+                """INSERT OR IGNORE INTO callout_thesis_jobs
+                (callout_id,status,attempts,recovery_count,created_at,updated_at)
+                SELECT c.id,'queued',0,0,?,?
+                FROM automatic_callouts c
+                WHERE c.delivery_status='sent'
+                  AND c.stage='post-migration'
+                  AND c.narrative_status<>'generated'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM callout_thesis_jobs j
+                      WHERE j.callout_id=c.id
+                  )
+                ORDER BY c.id LIMIT ?""",
+                (now, now, limit),
+            )
+            recovered = 0
+            for callout_id, recovery_count in recoverable_jobs:
+                cursor = connection.execute(
+                    """UPDATE callout_thesis_jobs
+                    SET status='retry',attempts=0,
+                        recovery_count=recovery_count+1,
+                        next_attempt_at=?,lease_until=NULL,updated_at=?
+                    WHERE callout_id=? AND status='failed'
+                      AND recovery_count=?""",
+                    (retry_at, now, callout_id, recovery_count),
+                )
+                recovered += cursor.rowcount
+            return inserted.rowcount, recovered
+
+        (inserted, recovered), _ = run_write_transaction(
+            connection,
+            "reconcile_callout_thesis_jobs",
+            reconcile,
+            component="callout_thesis",
+        )
+        if inserted:
+            LOGGER.warning(
+                "Reconciled missing callout thesis jobs count=%s.",
+                inserted,
+            )
+        if recovered:
+            LOGGER.warning(
+                "Requeued recoverable callout thesis validation failures "
+                "count=%s next_attempt_at=%s.",
+                recovered,
+                retry_at,
+            )
+        return inserted + recovered
     finally:
         connection.close()
 
@@ -2110,14 +4196,457 @@ def mark_callout_console_printed(callout_id):
     """Record a queued callout after it was printed in the local terminal."""
     connection = _open_database()
     try:
-        cursor = connection.execute(
+        def persist_printed():
+            cursor = connection.execute(
             """UPDATE automatic_callouts
             SET delivery_status='sent',last_error=NULL,updated_at=?
-            WHERE id=? AND delivery_status='queued'""",
+            WHERE id=? AND delivery_status='queued'
+              AND stage='post-migration'""",
             (_now(), callout_id),
+            )
+            if cursor.rowcount:
+                _enqueue_callout_thesis(connection, callout_id)
+            return cursor
+        cursor, _ = run_write_transaction(
+            connection, "mark_callout_console_printed", persist_printed,
+            component="callout_delivery",
         )
-        connection.commit()
         return cursor.rowcount == 1
+    finally:
+        connection.close()
+
+
+def process_next_callout_thesis_job():
+    """Claim and process one durable post-delivery thesis job."""
+    if not configured_groq_api_keys():
+        # Keep queued work untouched while Groq is paused; it can resume when
+        # Groq is enabled again.
+        return False
+    reconcile_callout_thesis_jobs()
+    connection = _open_database()
+    try:
+        now = datetime.now(UTC)
+        now_text = now.isoformat()
+        def claim_next_job():
+            job = connection.execute(
+                """SELECT callout_id,attempts,recovery_count
+                FROM callout_thesis_jobs
+                WHERE attempts < ?
+                  AND EXISTS (
+                      SELECT 1 FROM automatic_callouts c
+                      WHERE c.id=callout_thesis_jobs.callout_id
+                        AND c.delivery_status='sent'
+                        AND c.stage='post-migration'
+                  )
+                  AND (
+                      (status IN ('queued','retry')
+                       AND (next_attempt_at IS NULL OR next_attempt_at<=?))
+                      OR (status='running' AND lease_until<=?)
+                  )
+                ORDER BY callout_id LIMIT 1""",
+                (CALLOUT_THESIS_MAX_ATTEMPTS, now_text, now_text),
+            ).fetchone()
+            if job is None:
+                return None
+            callout_id = job["callout_id"]
+            attempt = job["attempts"] + 1
+            lease_until = (
+                now + timedelta(seconds=CALLOUT_THESIS_LEASE_SECONDS)
+            ).isoformat()
+            connection.execute(
+                """UPDATE callout_thesis_jobs
+                SET status='running',attempts=?,next_attempt_at=NULL,
+                    lease_until=?,updated_at=? WHERE callout_id=?""",
+                (attempt, lease_until, now_text, callout_id),
+            )
+            callout = connection.execute(
+                "SELECT mint,snapshot_id,assessment_json,decision_features_json "
+                "FROM automatic_callouts "
+                "WHERE id=? AND delivery_status='sent' "
+                "AND stage='post-migration'",
+                (callout_id,),
+            ).fetchone()
+            if callout is None:
+                connection.execute(
+                    """UPDATE callout_thesis_jobs
+                    SET status='failed',lease_until=NULL,
+                        last_error='callout_not_delivered',updated_at=?
+                    WHERE callout_id=?""",
+                    (_now(), callout_id),
+                )
+                return {"callout_id": callout_id, "terminal": True}
+            configured_keys = configured_groq_api_keys()
+            if not configured_keys:
+                updated_at = _now()
+                connection.execute(
+                    """UPDATE callout_thesis_jobs
+                    SET status='failed',lease_until=NULL,
+                        last_error='no_configured_groq_api_keys',updated_at=?
+                    WHERE callout_id=?""",
+                    (updated_at, callout_id),
+                )
+                connection.execute(
+                    """UPDATE automatic_callouts SET narrative_status='failed',
+                        updated_at=? WHERE id=?""",
+                    (updated_at, callout_id),
+                )
+                return {
+                    "callout_id": callout_id,
+                    "terminal": True,
+                    "missing_api_keys": True,
+                }
+            _, reasoning_model = configured_groq_models()
+            api_key = next_configured_groq_api_key(
+                connection, "post_callout_thesis",
+                model=reasoning_model,
+                estimated_tokens=3500,
+            )
+            if api_key is None:
+                # Keys exist but are cooling down from observed quota/auth
+                # responses. Keep the durable job recoverable without burning
+                # one of its provider-call attempts.
+                next_times = [
+                    groq_next_eligible_at(
+                        connection, reasoning_model, 3500
+                    ),
+                ]
+                next_times = [value for value in next_times if value]
+                next_key_at = max(next_times) if next_times else None
+                retry_at = next_key_at
+                if retry_at is None:
+                    retry_at = (now + timedelta(seconds=60)).isoformat()
+                connection.execute(
+                    """UPDATE callout_thesis_jobs SET status='retry',
+                       attempts=?,next_attempt_at=?,lease_until=NULL,
+                       last_error='groq_keys_temporarily_unavailable',updated_at=?
+                       WHERE callout_id=?""",
+                    (job["attempts"], retry_at, _now(), callout_id),
+                )
+                return {"callout_id": callout_id, "deferred": True}
+            return {
+                "callout_id": callout_id,
+                "attempt": attempt,
+                "previous_attempts": job["attempts"],
+                "recovery_count": job["recovery_count"],
+                "callout": callout,
+                "api_key": api_key,
+            }
+
+        claim, _ = run_write_transaction(
+            connection,
+            "claim_callout_thesis_job",
+            claim_next_job,
+            component="callout_thesis",
+            max_attempts=3,
+            base_delay=0.1,
+        )
+        if claim is None:
+            return False
+        callout_id = claim["callout_id"]
+        if claim.get("deferred"):
+            return callout_id
+        if claim.get("terminal"):
+            if claim.get("missing_api_keys"):
+                LOGGER.error(
+                    "Post-callout thesis job failed callout_id=%s: "
+                    "no Groq API keys are configured.",
+                    callout_id,
+                )
+            return callout_id
+        attempt = claim["attempt"]
+        previous_attempts = claim.get("previous_attempts", attempt - 1)
+        recovery_count = claim.get("recovery_count", 0)
+        callout = claim["callout"]
+        api_key = claim["api_key"]
+
+        try:
+            stored_assessment = _decoded_json(
+                callout["assessment_json"]
+            )
+            stored_assessment = (
+                stored_assessment if isinstance(stored_assessment, dict) else {}
+            )
+            stored_features = _decoded_json(
+                callout["decision_features_json"]
+            )
+            stored_features = (
+                stored_features if isinstance(stored_features, dict) else {}
+            )
+            x_social_evidence = stored_assessment.get("x_social_evidence")
+            if not isinstance(x_social_evidence, dict):
+                x_social_evidence = stored_features.get("x_social_evidence")
+            # The final Groq social gate already reviewed this exact X
+            # profile/post evidence before the callout. Reuse it here; the
+            # single post-callout thesis request generates the narrative and
+            # confidence instead of charging for a duplicate social request.
+            thesis = generate_token_thesis(
+                connection,
+                callout["mint"],
+                snapshot_id=callout["snapshot_id"],
+                groq_api_key=api_key,
+                external_social_evidence=stored_assessment.get(
+                    "x_social_evidence", x_social_evidence
+                ) or x_social_evidence,
+                callout_evidence=_decoded_json(
+                    callout["decision_features_json"]
+                ),
+                groq_client=_get_groq_client(
+                    api_key, timeout_seconds=CALLOUT_THESIS_TIMEOUT_SECONDS
+                ),
+            )
+        except Exception as error:
+            diagnostics = (
+                error.diagnostics
+                if isinstance(error, SocialAnalysisError) else {}
+            )
+            if not isinstance(diagnostics, dict):
+                diagnostics = {}
+            diagnostics = dict(diagnostics)
+            if diagnostics.get("http_status") == 401:
+                diagnostics["key_specific_retryable"] = (
+                    len(configured_groq_api_keys()) > 1
+                )
+                diagnostics["retryable"] = diagnostics[
+                    "key_specific_retryable"
+                ]
+            if diagnostics.get("http_status") == 429:
+                diagnostics["retryable"] = True
+                # Social extraction may fail before thesis generation and does
+                # not own the Hunter DB connection. Persist its per-key 429
+                # here, alongside thesis failures, before deferring the job.
+                if (
+                    diagnostics.get("stage") != "token metrics thesis"
+                    and not diagnostics.get("quota_state_recorded")
+                ):
+                    try:
+                        run_write_transaction(
+                            connection,
+                            "record_groq_failure_post_callout",
+                            lambda: record_groq_failure(
+                                connection, api_key, diagnostics,
+                                diagnostics.get("model"),
+                            ),
+                            component="callout_thesis",
+                            max_attempts=3,
+                            base_delay=0.1,
+                        )
+                    except Exception as observer_error:
+                        LOGGER.warning(
+                            "Groq quota cooldown persistence failed stage=post_callout "
+                            "error_type=%s.", type(observer_error).__name__,
+                        )
+            diagnostics.setdefault(
+                "api_key_slot", configured_groq_api_key_slot(api_key)
+            )
+            retry_delay = _retry_delay_from_diagnostics(
+                diagnostics, attempt
+            )
+            validation_failure = (
+                diagnostics.get("provider_code") == "json_validate_failed"
+                or diagnostics.get("local_failure_type") == "output_validation"
+                or diagnostics.get("error_type") == "JSONDecodeError"
+            )
+            if diagnostics.get("provider_code") == "json_validate_failed":
+                diagnostics.setdefault(
+                    "validation_stage", "provider JSON-mode validation"
+                )
+            elif diagnostics.get("local_failure_type") == "output_validation":
+                diagnostics.setdefault(
+                    "validation_stage",
+                    diagnostics.get("stage", "thesis output validation"),
+                )
+            rate_limited = diagnostics.get("http_status") == 429
+            quota_deferred = (
+                diagnostics.get("error_type") == "quota_capacity_unavailable"
+                or diagnostics.get("local_failure_type") == "quota_reservation"
+            )
+            exhausted_attempts = (
+                attempt >= CALLOUT_THESIS_MAX_ATTEMPTS
+                or retry_delay is None
+            )
+            can_recover_validation = (
+                validation_failure
+                and recovery_count < CALLOUT_THESIS_MAX_RECOVERIES
+            )
+            final_attempt = (
+                exhausted_attempts and not can_recover_validation
+            ) and not rate_limited and not quota_deferred
+            recover_validation = (
+                exhausted_attempts and can_recover_validation
+                and not rate_limited and not quota_deferred
+            )
+            retry_at = diagnostics.get("retry_at") if quota_deferred else None
+            if quota_deferred and not retry_at:
+                retry_at = groq_next_eligible_at(
+                    connection, configured_groq_models()[1]
+                )
+            if quota_deferred and not retry_at:
+                retry_at = (datetime.now(UTC) + timedelta(seconds=60)).isoformat()
+            next_attempt_at = (
+                retry_at if quota_deferred else (
+                    datetime.now(UTC)
+                    + timedelta(seconds=retry_delay)
+                ).isoformat()
+                if not final_attempt else None
+            )
+            if recover_validation:
+                LOGGER.warning(
+                    "Scheduling bounded thesis validation recovery "
+                    "callout_id=%s recovery=%s/%s validation_stage=%s.",
+                    callout_id,
+                    recovery_count + 1,
+                    CALLOUT_THESIS_MAX_RECOVERIES,
+                    diagnostics.get("validation_stage")
+                    or diagnostics.get("stage", "unknown"),
+                )
+            error_details = _callout_thesis_error_json(
+                error, diagnostics
+            )
+            def persist_failure():
+                connection.execute(
+                    """UPDATE callout_thesis_jobs
+                    SET status=?,next_attempt_at=?,lease_until=NULL,
+                        attempts=?,recovery_count=recovery_count+?,
+                        last_error=?,updated_at=? WHERE callout_id=?""",
+                    (
+                        "failed" if final_attempt else "retry",
+                        next_attempt_at,
+                        0 if recover_validation else attempt,
+                        int(recover_validation),
+                        error_details,
+                        _now(),
+                        callout_id,
+                    ),
+                )
+                if rate_limited or quota_deferred:
+                    connection.execute(
+                        "UPDATE callout_thesis_jobs SET attempts=? WHERE callout_id=?",
+                        (previous_attempts, callout_id),
+                    )
+                if final_attempt:
+                    connection.execute(
+                        """UPDATE automatic_callouts
+                        SET narrative_status='failed',updated_at=?
+                        WHERE id=?""",
+                        (_now(), callout_id),
+                    )
+
+            run_write_transaction(
+                connection,
+                "persist_callout_thesis_failure",
+                persist_failure,
+                component="callout_thesis",
+                max_attempts=3,
+                base_delay=0.1,
+            )
+            LOGGER.warning(
+                "Post-callout thesis attempt %s/%s failed for callout_id=%s "
+                "(%s): %s",
+                attempt,
+                CALLOUT_THESIS_MAX_ATTEMPTS,
+                callout_id,
+                type(error).__name__,
+                error_details,
+                exc_info=not isinstance(error, SocialAnalysisError),
+            )
+            return callout_id
+
+        assessment = _decoded_json(callout["assessment_json"])
+        if not isinstance(assessment, dict):
+            assessment = {}
+        assessment["groq_post_callout_thesis"] = thesis
+        updated_at = _now()
+        def persist_success():
+            connection.execute(
+                """UPDATE automatic_callouts
+                SET assessment_json=?,narrative_status='generated',updated_at=?
+                WHERE id=? AND delivery_status='sent'""",
+                (_json(assessment), updated_at, callout_id),
+            )
+            connection.execute(
+                """UPDATE callout_thesis_jobs
+                SET status='completed',lease_until=NULL,result_json=?,
+                    last_error=NULL,updated_at=? WHERE callout_id=?""",
+                (_json(thesis), updated_at, callout_id),
+            )
+
+        run_write_transaction(
+            connection,
+            "persist_callout_thesis_success",
+            persist_success,
+            component="callout_thesis",
+            max_attempts=3,
+            base_delay=0.1,
+        )
+        LOGGER.info(
+            "Post-callout thesis generated for callout_id=%s from snapshot_id=%s.",
+            callout_id,
+            callout["snapshot_id"],
+        )
+        return callout_id
+    finally:
+        connection.close()
+
+
+def get_pending_callout_thesis_message_updates(limit=25):
+    connection = _open_database()
+    try:
+        return [
+            dict(row)
+            for row in connection.execute(
+                """SELECT c.* FROM automatic_callouts c
+                JOIN callout_thesis_jobs j ON j.callout_id=c.id
+                WHERE c.delivery_status='sent'
+                  AND c.discord_message_id IS NOT NULL
+                  AND c.thesis_message_updated=0
+                  AND j.status IN ('completed','failed')
+                ORDER BY c.id LIMIT ?""",
+                (limit,),
+            )
+        ]
+    finally:
+        connection.close()
+
+
+def get_callout_thesis_result(callout_id):
+    connection = _open_database()
+    try:
+        row = connection.execute(
+            """SELECT assessment_json,narrative_status,mint,entry_mcap
+            FROM automatic_callouts WHERE id=?""",
+            (callout_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        assessment = _decoded_json(row["assessment_json"])
+        if not isinstance(assessment, dict):
+            assessment = {}
+        result = assessment.get("groq_post_callout_thesis")
+        return {
+            **(
+                result if isinstance(result, dict)
+                else {"status": row["narrative_status"]}
+            ),
+            "callout_mint": row["mint"],
+            "entry_mcap": row["entry_mcap"],
+        }
+    finally:
+        connection.close()
+
+
+def mark_callout_thesis_message_updated(callout_id, failed=False):
+    connection = _open_database()
+    try:
+        run_write_transaction(
+            connection,
+            "mark_callout_thesis_message_updated",
+            lambda: connection.execute(
+                """UPDATE automatic_callouts SET thesis_message_updated=?,updated_at=?
+                WHERE id=?""",
+                (2 if failed else 1, _now(), callout_id),
+            ),
+            component="callout_delivery",
+        )
     finally:
         connection.close()
 
@@ -2130,51 +4659,17 @@ def mark_callout_delivery_error(callout_id, error, retryable=False):
             (datetime.now(UTC) + timedelta(seconds=DELIVERY_RETRY_SECONDS)).isoformat()
             if retryable else None
         )
-        connection.execute(
-            """UPDATE automatic_callouts
-            SET delivery_status=?,next_attempt_at=?,last_error=?,updated_at=?
-            WHERE id=? AND delivery_status='sending'""",
-            (status, retry_at, str(error)[:500], _now(), callout_id),
+        run_write_transaction(
+            connection,
+            "mark_callout_delivery_error",
+            lambda: connection.execute(
+                """UPDATE automatic_callouts
+                SET delivery_status=?,next_attempt_at=?,last_error=?,updated_at=?
+                WHERE id=? AND delivery_status='sending'""",
+                (status, retry_at, str(error)[:500], _now(), callout_id),
+            ),
+            component="callout_delivery",
         )
-        connection.commit()
-    finally:
-        connection.close()
-
-
-def _performance(row):
-    entry_mcap = _number(row["entry_mcap"])
-    peak_mcap = _number(row["peak_mcap"])
-    if entry_mcap is not None and entry_mcap > 0 and peak_mcap is not None:
-        return (peak_mcap / entry_mcap - 1) * 100, "market cap"
-    return None, None
-
-
-def get_pending_callout_peak_updates():
-    connection = _open_database()
-    try:
-        return [
-            dict(row)
-            for row in connection.execute(
-                """SELECT * FROM automatic_callouts
-                WHERE delivery_status='sent'
-                  AND peak_window_elapsed=1
-                  AND peak_message_updated=0
-                ORDER BY id LIMIT 25"""
-            )
-        ]
-    finally:
-        connection.close()
-
-
-def mark_callout_peak_message_updated(callout_id, failed=False):
-    connection = _open_database()
-    try:
-        connection.execute(
-            """UPDATE automatic_callouts
-            SET peak_message_updated=?,updated_at=? WHERE id=?""",
-            (2 if failed else 1, _now(), callout_id),
-        )
-        connection.commit()
     finally:
         connection.close()
 
@@ -2187,6 +4682,8 @@ def get_pending_callout_outcome_updates():
             for row in connection.execute(
                 """SELECT * FROM automatic_callouts
                 WHERE delivery_status='sent'
+                  AND discord_message_id IS NOT NULL
+                  AND TRIM(discord_message_id)<>''
                   AND outcome_status IN (
                       'win','loss','timeout','insufficient_coverage'
                   )
@@ -2201,12 +4698,16 @@ def get_pending_callout_outcome_updates():
 def mark_callout_outcome_message_updated(callout_id, failed=False):
     connection = _open_database()
     try:
-        connection.execute(
-            """UPDATE automatic_callouts
-            SET outcome_message_updated=?,updated_at=? WHERE id=?""",
-            (2 if failed else 1, _now(), callout_id),
+        run_write_transaction(
+            connection,
+            "mark_callout_outcome_message_updated",
+            lambda: connection.execute(
+                """UPDATE automatic_callouts
+                SET outcome_message_updated=?,updated_at=? WHERE id=?""",
+                (2 if failed else 1, _now(), callout_id),
+            ),
+            component="callout_delivery",
         )
-        connection.commit()
     finally:
         connection.close()
 
@@ -2214,8 +4715,6 @@ def mark_callout_outcome_message_updated(callout_id, failed=False):
 def callout_digest():
     connection = _open_database()
     try:
-        _update_observed_peaks(connection)
-        connection.commit()
         recent = [
             dict(row)
             for row in connection.execute(
@@ -2260,7 +4759,7 @@ def callout_digest():
             outcome_counts.get(status, {"count": 0})["count"]
             for status in ("win", "loss", "timeout")
         )
-        reward_count = sum(
+        return_count = sum(
             outcome_counts.get(status, {"count": 0})["count"]
             for status in ("win", "loss", "timeout")
             if outcome_counts.get(status, {"average_return_pct": None})[
@@ -2274,10 +4773,33 @@ def callout_digest():
                 for status in ("win", "loss", "timeout")
                 if status in outcome_counts
                 and outcome_counts[status]["average_return_pct"] is not None
-            ) / reward_count
-            if reward_count
+            ) / return_count
+            if return_count
             else None
         )
+        migration_latencies = []
+        for row in all_outcome_callouts:
+            callout_time = _profile_time(row.get("callout_ts"))
+            if callout_time is None:
+                continue
+            migration = connection.execute(
+                """SELECT observed_at FROM token_lifecycle_observations
+                WHERE mint=? AND source IN ('pumpportal','dexscreener_pumpswap')
+                  AND launchpad='pump.fun'
+                  AND status='MIGRATED_CONFIRMED'
+                  AND (migration_signature IS NOT NULL
+                       OR source='dexscreener_pumpswap')
+                  AND datetime(observed_at)<=datetime(?)
+                ORDER BY datetime(observed_at) DESC,snapshot_id DESC LIMIT 1""",
+                (row.get("mint"), row.get("callout_ts")),
+            ).fetchone()
+            migration_time = _profile_time(migration[0]) if migration else None
+            if migration_time is not None and migration_time <= callout_time:
+                migration_latencies.append(
+                    (callout_time - migration_time).total_seconds()
+                )
+        migration_latencies.sort()
+        p95_index = max(0, math.ceil(0.95 * len(migration_latencies)) - 1)
         outcome_stats = {
             "wins": outcome_counts.get("win", {"count": 0})["count"],
             "losses": outcome_counts.get("loss", {"count": 0})["count"],
@@ -2293,17 +4815,17 @@ def callout_digest():
                 if resolved_count
                 else None
             ),
-            "average_peak_return_pct": average_return,
+            "average_24h_outcome_return_pct": average_return,
+            "median_migration_to_callout_seconds": (
+                statistics.median(migration_latencies)
+                if migration_latencies else None
+            ),
+            "p95_migration_to_callout_seconds": (
+                migration_latencies[p95_index]
+                if migration_latencies else None
+            ),
+            "callout_speed_sample_count": len(migration_latencies),
         }
-        scored = [
-            (performance, kind, row)
-            for row in cohort
-            if row.get("peak_window_elapsed")
-            and row.get("outcome_status") in {"win", "loss"}
-            for performance, kind in [_performance(row)]
-            if performance is not None
-        ]
-        best = max(scored, key=lambda item: item[0]) if scored else None
-        return recent, best, outcome_stats, all_outcome_callouts
+        return recent, None, outcome_stats, all_outcome_callouts
     finally:
         connection.close()

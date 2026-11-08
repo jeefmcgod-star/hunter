@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from app import collector
@@ -21,6 +22,9 @@ class ServiceShutdownTests(unittest.TestCase):
         ), patch.object(
             collector, "load_market_feature_config",
             side_effect=shutdown_during_config_load,
+        ), patch.object(
+            collector, "configured_solana_tracker_api_keys",
+            return_value=("fixture-key",),
         ), patch.object(collector, "connect") as connect:
             collector.run_forever()
         connect.assert_not_called()
@@ -34,13 +38,17 @@ class ServiceShutdownTests(unittest.TestCase):
             entrypoint_handlers[run_collector.signal.SIGBREAK](None, None)
             self.assertTrue(stop_event.is_set())
 
-        with patch.object(run_collector.os, "name", "posix"), patch.object(
+        with patch.object(
+            run_collector, "os", SimpleNamespace(name="posix")
+        ), patch.object(
             run_collector.signal, "getsignal", return_value=None
         ), patch.object(
             run_collector.signal, "signal",
             side_effect=capture_entrypoint_handler,
         ), patch.object(
             collector, "run_forever", side_effect=stop_collector
+        ), patch.object(
+            run_collector, "record_runtime_process"
         ):
             run_collector.main()
 

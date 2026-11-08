@@ -6,6 +6,7 @@ import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 import httpx
 
@@ -16,6 +17,7 @@ from app.providers.solana_tracker import (
     SolanaTrackerClient,
     SolanaTrackerError,
     _parse_retry_after,
+    configured_solana_tracker_api_keys,
 )
 
 
@@ -33,6 +35,38 @@ class SolanaTrackerProviderTests(unittest.TestCase):
         )
         kwargs.setdefault("request_interval_seconds", 0)
         return SolanaTrackerClient(**kwargs)
+
+    def test_configured_key_rotation_uses_slots_nine_through_twelve(self):
+        environment = {
+            "SOLANA_TRACKER_API_KEY_1": "disabled-1",
+            "SOLANA_TRACKER_API_KEY_2": "disabled-2",
+            "SOLANA_TRACKER_API_KEY_3": "disabled-3",
+            "SOLANA_TRACKER_API_KEY_4": "disabled-4",
+            "SOLANA_TRACKER_API_KEY_5": "disabled-5",
+            "SOLANA_TRACKER_API_KEY_6": "disabled-6",
+            "SOLANA_TRACKER_API_KEY_7": "key-7",
+            "SOLANA_TRACKER_API_KEY_8": "key-8",
+            "SOLANA_TRACKER_API_KEY_9": "key-9",
+            "SOLANA_TRACKER_API_KEY_10": "key-10",
+            "SOLANA_TRACKER_API_KEY_11": "key-11",
+            "SOLANA_TRACKER_API_KEY_12": "key-12",
+        }
+        with patch("app.providers.solana_tracker.load_dotenv"), patch.dict(
+            "os.environ", environment, clear=True
+        ):
+            self.assertEqual(
+                configured_solana_tracker_api_keys(),
+                ("key-9", "key-10", "key-11", "key-12"),
+            )
+
+    def test_usage_database_cannot_be_the_hunter_database(self):
+        usage_path = Path(self.usage_directory.name) / "hunter.db"
+        with patch("app.providers.solana_tracker.DB_PATH", usage_path):
+            with self.assertRaisesRegex(
+                ValueError, "separate file from the Hunter database"
+            ):
+                self.make_client(api_keys=("key-a",), usage_db_path=usage_path)
+        self.assertFalse(usage_path.exists())
 
     def test_round_robin_selects_next_key_for_each_request(self):
         seen_keys = []
@@ -56,7 +90,7 @@ class SolanaTrackerProviderTests(unittest.TestCase):
 
 
 
-    def test_http_429_retries_same_key_without_trying_another_key(self):
+    def test_http_429_makes_exactly_one_attempt_with_selected_key(self):
         seen_keys = []
 
         def handler(request):
@@ -75,10 +109,10 @@ class SolanaTrackerProviderTests(unittest.TestCase):
             client.get_latest_tokens()
 
         self.assertEqual(context.exception.http_status, 429)
-        self.assertEqual(seen_keys, ["key-a"] * 4)
+        self.assertEqual(seen_keys, ["key-a"])
         client.close()
 
-    def test_429_retry_recovers_and_records_latest_token_metrics(self):
+    def test_429_is_not_retried_and_records_latest_token_metrics(self):
         request_count = 0
 
         def handler(_request):
@@ -95,11 +129,11 @@ class SolanaTrackerProviderTests(unittest.TestCase):
         usage_path = Path(self.usage_directory.name) / "usage.db"
         client = self.make_client(
             api_keys=("key-a",),
-            max_retries=1,
             usage_db_path=usage_path,
             client=httpx.Client(transport=httpx.MockTransport(handler)),
         )
-        self.assertEqual(client.get_latest_tokens(), [])
+        with self.assertRaises(SolanaTrackerError):
+            client.get_latest_tokens()
         client.close()
 
         connection = sqlite3.connect(usage_path)
@@ -115,9 +149,9 @@ class SolanaTrackerProviderTests(unittest.TestCase):
         connection.close()
         self.assertEqual(
             row,
-            ("latest_tokens", 1, 2, 1, 1, 1, 0),
+            ("latest_tokens", 1, 1, 1, 0, 0, 1),
         )
-        self.assertEqual(request_count, 2)
+        self.assertEqual(request_count, 1)
 
     def test_separate_clients_share_the_provider_request_pace(self):
         usage_path = Path(self.usage_directory.name) / "usage.db"
@@ -154,7 +188,6 @@ class SolanaTrackerProviderTests(unittest.TestCase):
     def test_final_429_carries_retry_after_for_worker_scheduling(self):
         client = self.make_client(
             api_keys=("key-a",),
-            max_retries=0,
             client=httpx.Client(
                 transport=httpx.MockTransport(
                     lambda _request: httpx.Response(

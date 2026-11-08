@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-from app import collector, rugcheck_logger
+from app import callouts, collector, rugcheck_logger
 from app.callouts import _filter_profile_observation
 from app.db import connect
 from app.token_analysis import load_token_analysis
@@ -40,12 +40,13 @@ class RugCheckValidityTests(unittest.TestCase):
     def setUp(self):
         self.tempdir = tempfile.TemporaryDirectory()
         self.database_path = Path(self.tempdir.name) / "rugcheck-validity.db"
-        self.connection = connect(self.database_path)
+        initialized = connect(self.database_path)
+        initialized.close()
+        with patch("app.callouts.DB_PATH", self.database_path):
+            callouts.initialize_callouts()
         with patch("app.rugcheck_logger.DB_PATH", self.database_path):
-            setup = rugcheck_logger.open_database()
-            setup.close()
-        self.connection.close()
-        self.connection = connect(self.database_path)
+            rugcheck_logger.initialize_schema()
+        self.connection = sqlite3.connect(self.database_path)
         self.connection.row_factory = sqlite3.Row
         self.connection.executescript(
             """CREATE TABLE IF NOT EXISTS token_checks (
@@ -72,6 +73,207 @@ class RugCheckValidityTests(unittest.TestCase):
     def tearDown(self):
         self.connection.close()
         self.tempdir.cleanup()
+
+    def _insert_holder_gate_observation(
+        self, snapshot_id, percentages, semantic_status="valid"
+    ):
+        self.connection.execute(
+            """INSERT INTO security_observations
+            (snapshot_id,mint,observed_at,http_status,rugged,
+             danger_risk_count,warn_risk_count,risks_json,
+             report_parse_status,report_semantic_status,
+             top1_nonpool_pct,top5_nonpool_pct,top10_nonpool_pct,
+             top_holders_json)
+            VALUES (?,?,?,200,0,0,0,'[]','valid',?,?,?,?,?)""",
+            (
+                snapshot_id,
+                f"holder-gate-{snapshot_id}",
+                self.now,
+                semantic_status,
+                sum(percentages[:1]),
+                sum(percentages[:5]),
+                sum(percentages[:10]),
+                json.dumps([
+                    {
+                        "pct": value,
+                        "pool": False,
+                        "owner": f"owner-{index}",
+                    }
+                    for index, value in enumerate(percentages)
+                ]),
+            ),
+        )
+        self.connection.commit()
+        return callouts._rug_risk_gate(
+            self.connection,
+            {"mint": f"holder-gate-{snapshot_id}", "ts": self.now},
+        )
+
+    def test_compulsory_holder_concentration_gate_enforces_caps(self):
+        # The maxima are inclusive: exactly 35/65/70 percent passes.
+        passing = self._insert_holder_gate_observation(
+            9001, [35, 10, 8, 6, 6, 1, 1, 1, 1, 1]
+        )
+        self.assertEqual(passing["status"], "PASS")
+        self.assertEqual(
+            passing["holder_concentration_gate"]["status"], "PASS"
+        )
+
+        over_single = self._insert_holder_gate_observation(
+            9002, [35.01, 9.99, 8, 6, 6, 1, 1, 1, 1, 1]
+        )
+        self.assertEqual(over_single["status"], "FAIL")
+        self.assertIn(
+            "top1_nonpool_pct",
+            over_single["holder_concentration_gate"]["violations"],
+        )
+
+        over_top5 = self._insert_holder_gate_observation(
+            9003, [34, 10, 8, 7, 6.01, 1, 1, 1, 1, 1]
+        )
+        self.assertEqual(over_top5["status"], "FAIL")
+        self.assertIn(
+            "top5_nonpool_pct",
+            over_top5["holder_concentration_gate"]["violations"],
+        )
+
+        over_top10 = self._insert_holder_gate_observation(
+            9004, [34, 10, 8, 7, 6, 2, 1, 1, 1, 1.01]
+        )
+        self.assertEqual(over_top10["status"], "FAIL")
+        self.assertIn(
+            "top10_nonpool_pct",
+            over_top10["holder_concentration_gate"]["violations"],
+        )
+
+    def test_identity_matched_partial_report_can_use_complete_holder_evidence(self):
+        result = self._insert_holder_gate_observation(
+            9006,
+            [30, 10, 8, 6, 6, 1, 1, 1, 1, 1],
+            semantic_status="partial",
+        )
+        self.assertEqual(result["holder_concentration_gate"]["status"], "PASS")
+
+    def test_incomplete_top_ten_holder_coverage_cannot_pass_gate(self):
+        incomplete = self._insert_holder_gate_observation(
+            9005, [20, 10, 8, 6, 5, 4, 3, 2, 1]
+        )
+        self.assertEqual(incomplete["status"], "UNSUPPORTED")
+        self.assertEqual(
+            incomplete["holder_concentration_gate"]["status"],
+            "UNSUPPORTED",
+        )
+        self.assertIn(
+            "top10_nonpool_pct",
+            incomplete["holder_concentration_gate"]["missing_coverage"],
+        )
+
+    def test_stale_rugcheck_is_requeued_only_when_other_gates_pass(self):
+        now = datetime.now(timezone.utc).isoformat()
+        self.connection.execute(
+            """INSERT INTO migration_enrichment_jobs
+            (event_id,mint,event_received_at,holder_status,holder_attempt_count,
+             created_at,updated_at)
+            VALUES ('event-stale','mint-stale',?,'complete',1,?,?)""",
+            (now, now, now),
+        )
+        self.connection.commit()
+        checks = {
+            "profile": {"status": "ELIGIBLE"},
+            "hard_market_cap_minimum": {"status": "PASS"},
+            "hard_market_cap_maximum": {"status": "PASS"},
+            "token_age_under_60_minutes": {"status": "PASS"},
+            "frozen_rule": {"status": "PASS"},
+            "rug_risk_gate": {
+                "status": "UNSUPPORTED",
+                "reason": "rugcheck_observation_invalid_or_stale",
+            },
+        }
+        callouts._persist_eligibility_decision(
+            self.connection,
+            {"id": 70001, "mint": "mint-stale"},
+            "post-migration",
+            checks,
+        )
+        queued = self.connection.execute(
+            """SELECT holder_status,holder_next_attempt_at,holder_last_error
+            FROM migration_enrichment_jobs WHERE event_id='event-stale'"""
+        ).fetchone()
+        self.assertEqual(queued[0], "pending")
+        self.assertIsNotNone(queued[1])
+        self.assertEqual(
+            queued[2], "fresh_rugcheck_required_for_eligibility"
+        )
+
+        self.connection.execute(
+            """INSERT INTO migration_enrichment_jobs
+            (event_id,mint,event_received_at,holder_status,holder_attempt_count,
+             created_at,updated_at)
+            VALUES ('event-not-ready','mint-not-ready',?,'complete',1,?,?)""",
+            (now, now, now),
+        )
+        self.connection.commit()
+        checks["profile"] = {"status": "INELIGIBLE"}
+        callouts._persist_eligibility_decision(
+            self.connection,
+            {"id": 70002, "mint": "mint-not-ready"},
+            "post-migration",
+            checks,
+        )
+        not_queued = self.connection.execute(
+            "SELECT holder_status FROM migration_enrichment_jobs "
+            "WHERE event_id='event-not-ready'"
+        ).fetchone()[0]
+        self.assertEqual(not_queued, "complete")
+
+    def test_concentration_gate_aggregates_accounts_for_same_owner(self):
+        self._insert_holder_gate_observation(
+            9006, [20, 20, 6, 5, 4, 3, 2, 1, 1, 1]
+        )
+        self.connection.execute(
+            "UPDATE security_observations SET top_holders_json=? "
+            "WHERE snapshot_id=9006",
+            (json.dumps([
+                {"pct": value, "pool": False,
+                 "owner": "shared-owner" if index < 2 else f"owner-{index}"}
+                for index, value in enumerate(
+                    [20, 20, 6, 5, 4, 3, 2, 1, 1, 1]
+                )
+            ]),),
+        )
+        self.connection.commit()
+        result = callouts._rug_risk_gate(
+            self.connection,
+            {"mint": "holder-gate-9006", "ts": self.now},
+        )
+        self.assertEqual(result["status"], "FAIL")
+        self.assertEqual(
+            result["holder_concentration_gate"]["violations"]
+            ["top1_nonpool_pct"]["observed_pct"],
+            40,
+        )
+
+    def test_holder_parser_retains_pool_excluded_coverage_for_top_ten(self):
+        holders = [
+            {
+                "address": f"holder-{value}",
+                "owner": f"owner-{value}",
+                "pct": value,
+            }
+            for value in range(1, 12)
+        ]
+        holders.append({
+            "address": "pool-account", "owner": "pool-owner", "pct": 90,
+        })
+        values = rugcheck_logger.pool_holders_data({
+            "topHolders": holders,
+            "knownAccounts": {"pool-account": {"type": "AMM"}},
+            "markets": [],
+        })
+        self.assertEqual(values["top1_nonpool_pct"], 11)
+        self.assertEqual(values["top5_nonpool_pct"], 45)
+        self.assertEqual(values["top10_nonpool_pct"], 65)
+        self.assertEqual(len(json.loads(values["top_holders_json"])), 12)
 
     def _snapshot(self, *, http_status, parse_status, report, values=None):
         self.mint_number += 1

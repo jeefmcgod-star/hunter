@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+from app import collector
 from app.pumpportal import (
     PumpPortalMigrationWorker,
     parse_migration_event,
@@ -22,7 +23,9 @@ SIGNATURE = "migration-signature"
 
 class PumpPortalMigrationTests(unittest.TestCase):
     def setUp(self):
-        self.connection = sqlite3.connect(":memory:")
+        # Model application call sites: fixture writes commit independently,
+        # and each production persistence operation owns its managed unit.
+        self.connection = sqlite3.connect(":memory:", isolation_level=None)
         self.connection.execute(
             """CREATE TABLE candidates (
                 mint TEXT PRIMARY KEY,first_seen_at TEXT,symbol TEXT,
@@ -156,33 +159,89 @@ class PumpPortalMigrationTests(unittest.TestCase):
             1,
         )
 
+    def test_pending_migration_discovery_uses_bounded_exponential_retries(self):
+        first_attempt = datetime(2026, 10, 18, 1, 0, tzinfo=timezone.utc)
+        self.worker._persist_event(self.connection, self._event())
+
+        collector._mark_migration_discovery_attempt(
+            self.connection,
+            MINT,
+            first_attempt.isoformat(),
+            "success_empty",
+        )
+        attempts, next_at, error = self.connection.execute(
+            """SELECT discovery_attempts,next_discovery_at,
+                      last_discovery_error
+            FROM pumpportal_migration_event_inbox WHERE signature=?""",
+            (SIGNATURE,),
+        ).fetchone()
+        self.assertEqual(attempts, 1)
+        self.assertEqual(
+            datetime.fromisoformat(next_at),
+            first_attempt + timedelta(seconds=15),
+        )
+        self.assertEqual(error, "provider_returned_no_market_pair")
+
+        second_attempt = first_attempt + timedelta(seconds=15)
+        collector._mark_migration_discovery_attempt(
+            self.connection,
+            MINT,
+            second_attempt.isoformat(),
+            "success_empty",
+        )
+        attempts, next_at = self.connection.execute(
+            """SELECT discovery_attempts,next_discovery_at
+            FROM pumpportal_migration_event_inbox WHERE signature=?""",
+            (SIGNATURE,),
+        ).fetchone()
+        self.assertEqual(attempts, 2)
+        self.assertEqual(
+            datetime.fromisoformat(next_at),
+            second_attempt + timedelta(seconds=30),
+        )
+
     def test_event_is_associated_with_delayed_snapshot_after_receipt(self):
         received_at = datetime(2026, 10, 15, 12, 0, tzinfo=timezone.utc)
+        self.connection.execute(
+            "ALTER TABLE candidate_tracking_exclusions "
+            "ADD COLUMN exclusion_type TEXT NOT NULL DEFAULT 'permanent'"
+        )
+        self.connection.execute(
+            "INSERT INTO candidate_tracking_exclusions VALUES (?,'below_market_cap')",
+            (MINT,),
+        )
         with patch("app.pumpportal.utc_now", return_value=received_at.isoformat()):
             self.worker._persist_event(self.connection, self._event())
         before = received_at - timedelta(seconds=1)
         self.connection.execute(
-            "INSERT INTO snapshots VALUES (1,?,?,1,?)",
+            "INSERT INTO snapshots (mint,ts,found,pair_address) VALUES (?,?,1,?)",
             (MINT, before.isoformat(), POOL),
         )
-        first = [(1, MINT, POOL)]
+        before_id = self.connection.execute(
+            "SELECT last_insert_rowid()"
+        ).fetchone()[0]
+        first = [(before_id, MINT, POOL)]
         # The event handler already reconciles the newly inserted matching row.
         self.assertTrue(self.worker.associate_snapshots(self.connection, first))
 
         after = received_at + timedelta(seconds=181)
         self.connection.execute(
-            "INSERT INTO snapshots VALUES (2,?,?,1,?)",
+            "INSERT INTO snapshots (mint,ts,found,pair_address) VALUES (?,?,1,?)",
             (MINT, after.isoformat(), POOL),
         )
+        after_id = self.connection.execute(
+            "SELECT last_insert_rowid()"
+        ).fetchone()[0]
         self.assertTrue(
             self.worker.associate_snapshots(
-                self.connection, [(2, MINT, POOL)]
+                self.connection, [(after_id, MINT, POOL)]
             )
         )
         row = self.connection.execute(
             """SELECT mint,launchpad,status,observed_at,source,
                       migration_signature,destination_pool,evidence_json
-            FROM token_lifecycle_observations WHERE snapshot_id=2"""
+            FROM token_lifecycle_observations WHERE snapshot_id=?""",
+            (after_id,),
         ).fetchone()
         self.assertEqual(row[:7], (
             MINT,
@@ -202,8 +261,82 @@ class PumpPortalMigrationTests(unittest.TestCase):
                 FROM pumpportal_migration_event_inbox WHERE event_id=?""",
                 (SIGNATURE,),
             ).fetchone(),
-            ("associated", 2),
+                ("associated", after_id),
         )
+        self.assertIsNone(
+            self.connection.execute(
+                "SELECT 1 FROM candidate_tracking_exclusions WHERE mint=?",
+                (MINT,),
+            ).fetchone()
+        )
+
+    def test_missed_live_event_recovers_from_exact_pumpswap_pair(self):
+        connection = sqlite3.connect(":memory:", isolation_level=None)
+        connection.row_factory = sqlite3.Row
+        connection.executescript("""
+            CREATE TABLE snapshots (
+                id INTEGER PRIMARY KEY,mint TEXT,ts TEXT,found INTEGER,
+                dex_id TEXT,pair_address TEXT,pairing_status TEXT,
+                target_token_mint TEXT,raw_json TEXT,market_source_ts TEXT
+            );
+            CREATE TABLE token_lifecycle_observations (
+                snapshot_id INTEGER PRIMARY KEY,mint TEXT,launchpad TEXT,
+                status TEXT,observed_at TEXT,source TEXT,
+                migration_signature TEXT,destination_pool TEXT,
+                evidence_json TEXT,error TEXT
+            );
+        """)
+        initialize_pumpportal_schema(connection)
+        observed_at = "2026-10-21T04:58:00+00:00"
+        pair = {
+            "chainId": "solana", "dexId": "pumpswap",
+            "pairAddress": "PumpSwapPool",
+            "baseToken": {"address": MINT, "symbol": "TEST"},
+            "quoteToken": {"address": POOL, "symbol": "SOL"},
+        }
+        connection.execute(
+            """INSERT INTO snapshots
+            (id,mint,ts,found,dex_id,pair_address,pairing_status,
+             target_token_mint,raw_json,market_source_ts)
+            VALUES (1,?,?,1,'pumpswap','PumpSwapPool','verified_exact_mint',?,?,?)""",
+            (
+                MINT, observed_at, MINT,
+                json.dumps(pair, separators=(",", ":")), observed_at,
+            ),
+        )
+        connection.execute(
+            """INSERT INTO pumpportal_token_creation_event_inbox
+            (event_id,mint,received_at,event_json,processing_status)
+            VALUES ('create-signature',?,?,?,'candidate_saved')""",
+            (
+                MINT, "2026-10-21T03:39:00+00:00",
+                json.dumps({"txType": "create", "mint": MINT}),
+            ),
+        )
+        try:
+            self.assertTrue(
+                self.worker._associate_snapshots(
+                    connection, [(1, MINT, "PumpSwapPool")]
+                )
+            )
+            lifecycle = connection.execute(
+                """SELECT source,status,migration_signature,destination_pool,
+                          evidence_json FROM token_lifecycle_observations
+                WHERE snapshot_id=1"""
+            ).fetchone()
+            self.assertEqual(
+                lifecycle[:4],
+                ("dexscreener_pumpswap", "MIGRATED_CONFIRMED", None, "PumpSwapPool"),
+            )
+            self.assertTrue(json.loads(lifecycle[4])["migration_market_recovery"])
+            self.assertEqual(
+                connection.execute(
+                    "SELECT reason FROM callout_snapshot_rechecks WHERE snapshot_id=1"
+                ).fetchone()[0],
+                "pumpportal_migration_evidence",
+            )
+        finally:
+            connection.close()
 
     def test_missing_snapshot_keeps_valid_event_pending(self):
         received_at = datetime(2026, 10, 15, 12, 0, tzinfo=timezone.utc)
@@ -211,17 +344,24 @@ class PumpPortalMigrationTests(unittest.TestCase):
             self.worker._persist_event(self.connection, self._event())
         after = received_at + timedelta(seconds=1)
         self.connection.execute(
-            "INSERT INTO snapshots VALUES (1,?,?,1,?)",
+            "INSERT INTO snapshots (mint,ts,found,pair_address) VALUES (?,?,1,?)",
             (MINT, after.isoformat(), "different-pool"),
         )
+        different_id = self.connection.execute(
+            "SELECT last_insert_rowid()"
+        ).fetchone()[0]
         self.connection.execute(
-            "INSERT INTO snapshots VALUES (2,?,?,0,?)",
+            "INSERT INTO snapshots (mint,ts,found,pair_address) VALUES (?,?,0,?)",
             (MINT, after.isoformat(), POOL),
         )
+        matching_unfound_id = self.connection.execute(
+            "SELECT last_insert_rowid()"
+        ).fetchone()[0]
         self.assertTrue(
             self.worker.associate_snapshots(
                 self.connection,
-                [(1, MINT, "different-pool"), (2, MINT, POOL)],
+                [(different_id, MINT, "different-pool"),
+                 (matching_unfound_id, MINT, POOL)],
             )
         )
         self.assertEqual(
@@ -254,13 +394,17 @@ class PumpPortalMigrationTests(unittest.TestCase):
             1,
         )
         self.connection.execute(
-            "INSERT INTO snapshots VALUES (1,?,?,1,?)",
+            "INSERT INTO snapshots (mint,ts,found,pair_address) VALUES (?,?,1,?)",
             (MINT, "2026-10-15T12:05:00+00:00", POOL),
         )
+        snapshot_id = self.connection.execute(
+            "SELECT last_insert_rowid()"
+        ).fetchone()[0]
         self.assertTrue(self.worker.reconcile_pending_events(self.connection))
         lifecycle = self.connection.execute(
             """SELECT mint,migration_signature,destination_pool
-            FROM token_lifecycle_observations WHERE snapshot_id=1"""
+            FROM token_lifecycle_observations WHERE snapshot_id=?""",
+            (snapshot_id,),
         ).fetchone()
         self.assertEqual(lifecycle, (MINT, SIGNATURE, POOL))
         self.assertEqual(
@@ -269,14 +413,42 @@ class PumpPortalMigrationTests(unittest.TestCase):
                 FROM pumpportal_migration_event_inbox WHERE event_id=?""",
                 (SIGNATURE,),
             ).fetchone(),
-            ("associated", 1),
+            ("associated", snapshot_id),
         )
         self.assertEqual(
             self.connection.execute(
                 """SELECT mint,reason FROM callout_snapshot_rechecks
-                WHERE snapshot_id=1"""
+                WHERE snapshot_id=?""",
+                (snapshot_id,),
             ).fetchone(),
             (MINT, "pumpportal_migration_evidence"),
+        )
+
+    def test_received_migration_immediately_reconciles_existing_snapshot(self):
+        received_at = "2026-10-15T12:00:00+00:00"
+        snapshot_at = "2026-10-15T12:00:01+00:00"
+        self.connection.execute(
+            "INSERT INTO snapshots VALUES (1,?,?,1,?)",
+            (MINT, snapshot_at, POOL),
+        )
+        with (
+            patch("app.pumpportal.utc_now", return_value=received_at),
+            patch.object(self.worker, "_spool_event", return_value=Path("spool")),
+            patch.object(self.worker, "_remove_spooled_event"),
+        ):
+            self.assertTrue(
+                self.worker._persist_received_event(self.connection, self._event())
+            )
+        lifecycle = self.connection.execute(
+            """SELECT migration_signature,destination_pool
+            FROM token_lifecycle_observations WHERE snapshot_id=1"""
+        ).fetchone()
+        self.assertEqual(lifecycle, (SIGNATURE, POOL))
+        self.assertEqual(
+            self.connection.execute(
+                "SELECT reason FROM callout_snapshot_rechecks WHERE snapshot_id=1"
+            ).fetchone()[0],
+            "pumpportal_migration_evidence",
         )
 
     def test_malformed_migration_payload_is_persisted_but_never_verified(self):
@@ -299,6 +471,7 @@ class PumpPortalMigrationTests(unittest.TestCase):
 
     def test_run_reconnects_and_records_connection_gap(self):
         migration_event = self._event(signature="migration-from-stream")
+        sent_methods = []
 
         class FakeSocket:
             def __init__(self, index, stop_event):
@@ -311,8 +484,8 @@ class PumpPortalMigrationTests(unittest.TestCase):
             def __exit__(self, *_args):
                 return False
 
-            def send(self, _message):
-                return None
+            def send(self, message):
+                sent_methods.append(json.loads(message)["method"])
 
             def recv(self, timeout):
                 if self.index == 1:
@@ -323,7 +496,6 @@ class PumpPortalMigrationTests(unittest.TestCase):
                             "errors": "Minimum balance not met for PumpSwap websocket data."
                         }),
                         json.dumps({"message": "Successfully subscribed to migration events."}),
-                        json.dumps({"message": "Successfully subscribed to new token events."}),
                         json.dumps({
                             "txType": "create", "mint": MINT,
                             "signature": "create-from-stream", "symbol": "LIVE",
@@ -348,6 +520,7 @@ class PumpPortalMigrationTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             self.worker.db_path = Path(directory) / "hunter.db"
+            self.worker.spool_path = Path(directory) / "spool"
             calls = []
 
             def fake_connect(*_args, **_kwargs):
@@ -359,11 +532,21 @@ class PumpPortalMigrationTests(unittest.TestCase):
             with patch(
                 "app.pumpportal.websocket_connect", side_effect=fake_connect
             ):
-                with patch.object(self.worker, "_log_error"):
+                with patch.object(self.worker, "_log_error") as log_error:
                     with patch.object(
                         self.worker.stop_event, "wait", return_value=False
                     ):
                         self.worker._run()
+            self.assertEqual(
+                sent_methods,
+                [
+                    "subscribeMigration", "subscribeMigration",
+                ],
+            )
+            self.assertFalse(any(
+                "minimum balance" in str(call.args[0]).lower()
+                for call in log_error.call_args_list
+            ))
 
             self.assertEqual(len(calls), 2)
             connection = sqlite3.connect(self.worker.db_path)
@@ -386,7 +569,13 @@ class PumpPortalMigrationTests(unittest.TestCase):
                     connection.execute(
                         "SELECT symbol FROM candidates WHERE mint=?", (MINT,)
                     ).fetchone(),
-                    ("LIVE",),
+                    (None,),
+                )
+                self.assertEqual(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM pumpportal_token_creation_event_inbox"
+                    ).fetchone(),
+                    (0,),
                 )
                 self.assertEqual(
                     connection.execute(
@@ -398,6 +587,126 @@ class PumpPortalMigrationTests(unittest.TestCase):
                 )
             finally:
                 connection.close()
+
+    def test_disconnect_telemetry_lock_does_not_stop_reconnect_loop(self):
+        class FakeSocket:
+            def __init__(self, index, stop_event):
+                self.index = index
+                self.stop_event = stop_event
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def send(self, _message):
+                return None
+
+            def recv(self, timeout):
+                if self.index == 1:
+                    raise RuntimeError("offline")
+                self.stop_event.set()
+                raise TimeoutError
+
+        class FakeSocketContext:
+            def __init__(self, socket):
+                self.socket = socket
+
+            def __enter__(self):
+                return self.socket
+
+            def __exit__(self, *_args):
+                return False
+
+        with tempfile.TemporaryDirectory() as directory:
+            self.worker.db_path = Path(directory) / "hunter.db"
+            calls = []
+
+            def fake_connect(*_args, **_kwargs):
+                calls.append(1)
+                return FakeSocketContext(
+                    FakeSocket(len(calls), self.worker.stop_event)
+                )
+
+            with patch("app.pumpportal.websocket_connect", side_effect=fake_connect):
+                with patch.object(
+                    self.worker, "_record_connection_event",
+                    side_effect=sqlite3.OperationalError("database is locked"),
+                ):
+                    with patch.object(self.worker, "_log_error"):
+                        with patch.object(
+                            self.worker.stop_event, "wait", return_value=False
+                        ):
+                            self.worker._run()
+            self.assertEqual(len(calls), 2)
+
+    def test_locked_event_is_spooled_and_replayed_after_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.worker.db_path = Path(directory) / "hunter.db"
+            self.worker.spool_path = Path(directory) / "spool"
+            connection = sqlite3.connect(self.worker.db_path)
+            initialize_pumpportal_schema(connection)
+            connection.execute(
+                "CREATE TABLE candidates (mint TEXT PRIMARY KEY, first_seen_at TEXT, "
+                "last_pool_seen_at TEXT)"
+            )
+            connection.execute("CREATE TABLE lock_holder (value INTEGER)")
+            connection.commit()
+            blocker = sqlite3.connect(self.worker.db_path, timeout=0)
+            blocker.execute("PRAGMA journal_mode=WAL")
+            blocker.execute("BEGIN IMMEDIATE")
+            blocker.execute("INSERT INTO lock_holder VALUES (1)")
+            connection.execute("PRAGMA busy_timeout=1")
+            event = self._event(signature="restart-replay-signature")
+            with patch("app.db.time.sleep"):
+                with self.assertRaises(sqlite3.OperationalError):
+                    self.worker._persist_received_event(connection, event)
+            spool_files = list(self.worker.spool_path.glob("*.json"))
+            self.assertEqual(len(spool_files), 1)
+            blocker.rollback()
+            blocker.close()
+            restarted_worker = PumpPortalMigrationWorker(
+                db_path=self.worker.db_path,
+                stop_event=threading.Event(),
+                api_key="test-key",
+            )
+            restarted_worker.spool_path = self.worker.spool_path
+            restarted_worker._replay_spooled_events(connection)
+            self.assertEqual(
+                connection.execute(
+                    "SELECT event_id FROM pumpportal_migration_event_inbox"
+                ).fetchall(),
+                [("restart-replay-signature",)],
+            )
+            self.assertEqual(list(self.worker.spool_path.glob("*.json")), [])
+            # A crash after commit but before spool deletion is safe to replay.
+            restarted_worker._spool_event(event)
+            restarted_worker._replay_spooled_events(connection)
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM pumpportal_migration_event_inbox"
+                ).fetchone()[0],
+                1,
+            )
+            self.assertEqual(list(self.worker.spool_path.glob("*.json")), [])
+            staged = restarted_worker._spool_event(event)
+            interrupted_write = staged.with_suffix(".tmp")
+            staged.replace(interrupted_write)
+            restarted_worker._replay_spooled_events(connection)
+            self.assertEqual(list(self.worker.spool_path.glob("*.tmp")), [])
+            connection.close()
+
+    def test_spool_file_is_retained_when_replay_database_write_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.worker.spool_path = Path(directory) / "spool"
+            self.worker._spool_event(self._event(signature="retry-signature"))
+            with patch.object(
+                self.worker, "_persist_event",
+                side_effect=sqlite3.OperationalError("database is locked"),
+            ):
+                self.worker._replay_spooled_events(self.connection)
+            self.assertEqual(len(list(self.worker.spool_path.glob("*.json"))), 1)
 
     def test_token_creation_event_is_saved_as_candidate_and_inbox_evidence(self):
         initialize_pumpportal_schema(self.connection)

@@ -5,17 +5,18 @@ import sqlite3
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import discord
 
 from app import callouts, db
+from app.social_research import SocialAnalysisError
+from app.groq_key_manager import key_id
 from scripts.run_discord_bot import (
     _callout_digest_text,
     _callout_embed,
     _callout_outcome_text,
     _callout_report_csv,
-    _observed_peak_text,
     HunterBot,
 )
 
@@ -27,7 +28,6 @@ CONFIG = {
     "target_multiple": 1.2,
     "window_minutes": 1440,
     "max_gap_minutes": 10,
-    "peak_window_minutes": 1440,
 }
 
 
@@ -54,6 +54,603 @@ def observation(minutes, price, pair="selected-pair", snapshot_id=2):
 
 
 class CalloutOutcomeTests(unittest.TestCase):
+    def test_persisted_thesis_error_keeps_safe_failover_history(self):
+        diagnostics = {
+            "http_status": 200,
+            "api_key_slot": "GROQ_API_KEY_2",
+            "key_failovers": 1,
+            "key_slots_attempted": ["GROQ_API_KEY", "GROQ_API_KEY_2"],
+            "key_failover_events": [{
+                "from_key_slot": "GROQ_API_KEY",
+                "to_key_slot": "GROQ_API_KEY_2",
+                "http_status": 429,
+                "provider_code": "rate_limit_exceeded",
+                "response_headers": {
+                    "retry-after": "12",
+                    "x-ratelimit-remaining-tokens": "0",
+                    "authorization": "must-not-persist",
+                },
+            }],
+        }
+
+        result = json.loads(callouts._callout_thesis_error_json(
+            RuntimeError("Truncated response."),
+            diagnostics,
+        ))
+
+        stored = result["diagnostics"]
+        self.assertEqual(stored["api_key_slot"], "GROQ_API_KEY_2")
+        self.assertEqual(
+            stored["key_slots_attempted"],
+            ["GROQ_API_KEY", "GROQ_API_KEY_2"],
+        )
+        event = stored["key_failover_events"][0]
+        self.assertEqual(event["provider_code"], "rate_limit_exceeded")
+        self.assertEqual(event["response_headers"]["retry-after"], "12")
+        self.assertNotIn("authorization", event["response_headers"])
+        self.assertNotIn("must-not-persist", json.dumps(result))
+
+    def test_thesis_retry_uses_provider_cooldown_and_stops_permanent_errors(self):
+        self.assertEqual(
+            callouts._retry_delay_from_diagnostics(
+                {
+                    "http_status": 429,
+                    "response_headers": {
+                        "x-ratelimit-reset-tokens": "18m 30s"
+                    },
+                },
+                1,
+            ),
+            1110,
+        )
+        self.assertEqual(
+            callouts._retry_delay_from_diagnostics(
+                {
+                    "http_status": 400,
+                    "provider_code": "json_validate_failed",
+                },
+                1,
+            ),
+            callouts.CALLOUT_THESIS_RETRY_SECONDS,
+        )
+        self.assertIsNone(
+            callouts._retry_delay_from_diagnostics(
+                {"error_type": "request_budget_exceeded"},
+                1,
+            )
+        )
+
+    def test_rechecking_same_snapshot_does_not_postpone_timing_hold(self):
+        connection = sqlite3.connect(":memory:")
+        connection.row_factory = sqlite3.Row
+        self.addCleanup(connection.close)
+        connection.execute(
+            """CREATE TABLE callout_timing_holds (
+                mint TEXT PRIMARY KEY,
+                first_deferred_at TEXT NOT NULL,
+                last_deferred_at TEXT NOT NULL,
+                next_observation_at TEXT NOT NULL,
+                reason TEXT NOT NULL
+            )"""
+        )
+        observed_at = ENTRY_TIME
+        first_deferred_at = ENTRY_TIME + timedelta(seconds=5)
+        callouts._persist_callout_timing_hold(
+            connection,
+            "mint",
+            observed_at,
+            first_deferred_at,
+            60,
+            "insufficient_price_history",
+        )
+        repeated_scan_at = first_deferred_at + timedelta(seconds=15)
+        callouts._persist_callout_timing_hold(
+            connection,
+            "mint",
+            observed_at,
+            repeated_scan_at,
+            60,
+            "insufficient_price_history",
+        )
+        row = connection.execute(
+            "SELECT * FROM callout_timing_holds WHERE mint='mint'"
+        ).fetchone()
+        self.assertEqual(
+            row["next_observation_at"],
+            (observed_at + timedelta(seconds=60)).isoformat(),
+        )
+        self.assertEqual(
+            row["first_deferred_at"], first_deferred_at.isoformat()
+        )
+        self.assertEqual(
+            row["last_deferred_at"], repeated_scan_at.isoformat()
+        )
+
+    def test_new_market_observation_advances_timing_hold_deadline(self):
+        connection = sqlite3.connect(":memory:")
+        connection.row_factory = sqlite3.Row
+        self.addCleanup(connection.close)
+        connection.execute(
+            """CREATE TABLE callout_timing_holds (
+                mint TEXT PRIMARY KEY,
+                first_deferred_at TEXT NOT NULL,
+                last_deferred_at TEXT NOT NULL,
+                next_observation_at TEXT NOT NULL,
+                reason TEXT NOT NULL
+            )"""
+        )
+        first_observation = ENTRY_TIME
+        now = ENTRY_TIME + timedelta(seconds=90)
+        callouts._persist_callout_timing_hold(
+            connection,
+            "mint",
+            first_observation,
+            now,
+            60,
+            "insufficient_price_history",
+        )
+        next_observation = ENTRY_TIME + timedelta(seconds=90)
+        callouts._persist_callout_timing_hold(
+            connection,
+            "mint",
+            next_observation,
+            now,
+            60,
+            "insufficient_price_history",
+        )
+        row = connection.execute(
+            "SELECT next_observation_at FROM callout_timing_holds "
+            "WHERE mint='mint'"
+        ).fetchone()
+        self.assertEqual(
+            row["next_observation_at"],
+            (next_observation + timedelta(seconds=60)).isoformat(),
+        )
+
+    def test_dispatch_outcome_is_persisted_with_eligibility_diagnostics(self):
+        connection = sqlite3.connect(":memory:")
+        connection.row_factory = sqlite3.Row
+        self.addCleanup(connection.close)
+        connection.execute(
+            """CREATE TABLE callout_eligibility_decisions (
+                snapshot_id INTEGER PRIMARY KEY,
+                checks_json TEXT NOT NULL,
+                evaluated_at TEXT
+            )"""
+        )
+        connection.execute(
+            """INSERT INTO callout_eligibility_decisions
+            (snapshot_id,checks_json,evaluated_at)
+            VALUES (1,?,?)""",
+            (json.dumps({"profile": {"status": "ELIGIBLE"}}), "before"),
+        )
+        connection.commit()
+        callouts._persist_callout_dispatch_outcome(
+            connection,
+            1,
+            "deferred",
+            "insufficient_price_history",
+            details={"next_observation_at": "2026-10-14T12:01:00+00:00"},
+        )
+        checks_json, evaluated_at = connection.execute(
+            """SELECT checks_json,evaluated_at
+            FROM callout_eligibility_decisions WHERE snapshot_id=1"""
+        ).fetchone()
+        checks = json.loads(checks_json)
+        self.assertEqual(checks["profile"]["status"], "ELIGIBLE")
+        self.assertEqual(
+            checks["callout_dispatch"]["outcome"], "deferred"
+        )
+        self.assertEqual(
+            checks["callout_dispatch"]["reason"],
+            "insufficient_price_history",
+        )
+        self.assertEqual(
+            checks["callout_dispatch"]["details"]["next_observation_at"],
+            "2026-10-14T12:01:00+00:00",
+        )
+        self.assertNotEqual(evaluated_at, "before")
+
+    def test_timing_gate_defers_sharp_decline_with_weak_rebound(self):
+        result = callouts._pre_dispatch_timing_assessment(
+            {
+                "ts": "2026-10-14T12:00:00+00:00",
+                "market_source_ts": "2026-10-14T12:00:00+00:00",
+                "price_usd": 1.0,
+                "liquidity_usd": 1000,
+            },
+            {
+                "price_return_m5_pct": 2.0,
+                "price_return_h1_pct": -30.0,
+                "price_return_h6_pct": -45.0,
+                "max_drawdown_h1_pct": 35.0,
+                "max_drawdown_h6_pct": 50.0,
+                "liquidity_change_h1_pct": -20.0,
+            },
+            now=ENTRY_TIME,
+        )
+        self.assertEqual(result["status"], "defer")
+        self.assertEqual(result["reason"], "price_momentum_downtrend")
+
+    def test_timing_gate_defers_sharp_five_minute_drop_despite_positive_hourly_change(self):
+        result = callouts._pre_dispatch_timing_assessment(
+            {
+                "ts": "2026-10-14T12:00:00+00:00",
+                "market_source_ts": "2026-10-14T12:00:00+00:00",
+                "price_usd": 1.0,
+                "liquidity_usd": 1000,
+                "market_source": "solana_tracker",
+                "market_data_status": "complete",
+                "pairing_status": "verified_exact_mint",
+                "pair_address": "exact-pair",
+            },
+            {
+                "price_change_m5_pct": -8.88,
+                "price_change_h1_pct": 79.92,
+                "price_change_h6_pct": 79.92,
+            },
+            now=ENTRY_TIME,
+        )
+
+        self.assertEqual(result["status"], "defer")
+        self.assertEqual(result["reason"], "sharp_short_window_decline")
+
+    def test_timing_gate_allows_genuine_recovery_after_drawdown(self):
+        result = callouts._pre_dispatch_timing_assessment(
+            {
+                "ts": "2026-10-14T12:00:00+00:00",
+                "market_source_ts": "2026-10-14T12:00:00+00:00",
+                "price_usd": 1.0,
+                "liquidity_usd": 1000,
+            },
+            {
+                "price_return_m5_pct": 8.0,
+                "price_return_h1_pct": 2.0,
+                "price_return_h6_pct": -45.0,
+                "max_drawdown_h1_pct": 5.0,
+                "max_drawdown_h6_pct": 50.0,
+                "liquidity_change_h1_pct": 4.0,
+            },
+            now=ENTRY_TIME,
+        )
+        self.assertEqual(result["status"], "pass")
+
+    def test_timing_gate_reports_stale_data_and_allows_missing_history(self):
+        snapshot = {
+            "ts": "2026-10-14T12:00:00+00:00",
+            "market_source_ts": "2026-10-14T11:55:00+00:00",
+            "price_usd": 1.0,
+            "liquidity_usd": 1000,
+        }
+        stale = callouts._pre_dispatch_timing_assessment(snapshot, {})
+        self.assertEqual((stale["status"], stale["reason"]), ("unknown", "market_data_stale"))
+        snapshot["market_source_ts"] = snapshot["ts"]
+        missing_history = callouts._pre_dispatch_timing_assessment(
+            snapshot, {}
+        )
+        self.assertEqual(
+            (missing_history["status"], missing_history["reason"]),
+            ("unknown", "momentum_unknown"),
+        )
+        self.assertEqual(missing_history["momentum_status"], "unknown")
+        self.assertEqual(missing_history["history_sources"], {
+            "m5": "unavailable",
+            "h1": "unavailable",
+            "h6": "unavailable",
+        })
+
+    def test_timing_gate_does_not_treat_missing_liquidity_as_positive(self):
+        result = callouts._pre_dispatch_timing_assessment(
+            {
+                "ts": "2026-10-14T12:00:00+00:00",
+                "market_source_ts": "2026-10-14T12:00:00+00:00",
+                "price_usd": 1.0,
+            },
+            {"price_return_m5_pct": 1.0},
+        )
+        self.assertEqual((result["status"], result["reason"]), ("unknown", "liquidity_missing"))
+
+    def test_insufficient_history_is_labeled_unknown_and_does_not_block(self):
+        result = callouts._pre_dispatch_timing_assessment(
+            {
+                "ts": "2026-10-14T12:00:00+00:00",
+                "market_source_ts": "2026-10-14T12:00:00+00:00",
+                "price_usd": 1.0,
+                "liquidity_usd": 1000,
+            },
+            {},
+        )
+        self.assertEqual(
+            (result["status"], result["reason"]),
+            ("unknown", "momentum_unknown"),
+        )
+        self.assertEqual(result["momentum_status"], "unknown")
+        self.assertIsNone(result["short_window"]["change_pct"])
+        self.assertEqual(result["short_window"]["source"], "unavailable")
+
+    def test_available_short_window_with_missing_long_history_is_not_blocked(self):
+        result = callouts._pre_dispatch_timing_assessment(
+            {
+                "ts": "2026-10-14T12:00:00+00:00",
+                "market_source_ts": "2026-10-14T12:00:00+00:00",
+                "price_usd": 1.0,
+                "liquidity_usd": 1000,
+            },
+            {"price_return_m5_pct": 2.0},
+        )
+
+        self.assertEqual(
+            (result["status"], result["reason"]),
+            ("unknown", "momentum_unknown"),
+        )
+        self.assertEqual(result["momentum_status"], "unknown")
+
+    def test_provider_hourly_change_satisfies_long_window_history(self):
+        result = callouts._pre_dispatch_timing_assessment(
+            {
+                "ts": "2026-10-14T12:00:00+00:00",
+                "market_source_ts": "2026-10-14T12:00:00+00:00",
+                "price_usd": 1.0,
+                "liquidity_usd": 1000,
+            },
+            {
+                "price_return_m5_pct": 1.0,
+                "price_change_h1_pct": 4.0,
+            },
+            now=ENTRY_TIME,
+        )
+        self.assertEqual(
+            (result["status"], result["reason"]),
+            ("pass", "no_sharp_decline_weak_rebound"),
+        )
+        self.assertEqual(result["history_sources"], {
+            "m5": "observed_history",
+            "h1": "provider",
+            "h6": "unavailable",
+        })
+
+    def test_dexscreener_pair_m5_change_fallback_satisfies_short_window_gate(self):
+        result = callouts._pre_dispatch_timing_assessment(
+            {
+                "ts": "2026-10-14T12:00:00+00:00",
+                "market_source_ts": "2026-10-14T12:00:00+00:00",
+                "price_usd": 1.0,
+                "liquidity_usd": 1000,
+                "market_source": "solana_tracker",
+                "market_data_status": "complete",
+                "pairing_status": "verified_exact_mint",
+                "pair_address": "exact-pair",
+            },
+            {
+                "price_change_m5_pct": 1.0,
+                "price_change_h1_pct": 4.0,
+            },
+            now=ENTRY_TIME,
+        )
+        self.assertEqual(
+            (result["status"], result["reason"]),
+            ("pass", "no_sharp_decline_weak_rebound"),
+        )
+        self.assertEqual(
+            result["history_sources"]["m5"],
+            "provider",
+        )
+
+    def test_same_pair_recent_observation_satisfies_short_window_gate(self):
+        result = callouts._pre_dispatch_timing_assessment(
+            {
+                "ts": "2026-10-14T12:00:00+00:00",
+                "market_source_ts": "2026-10-14T12:00:00+00:00",
+                "price_usd": 1.0,
+                "liquidity_usd": 1000,
+                "market_source": "solana_tracker",
+                "market_data_status": "complete",
+                "pairing_status": "verified_exact_mint",
+                "pair_address": "exact-pair",
+            },
+            {"price_change_h1_pct": 4.0},
+            now=ENTRY_TIME,
+            same_pair_recent={
+                "change_pct": 2.0,
+                "elapsed_seconds": 240,
+                "source": "same_pair_observations",
+            },
+        )
+
+        self.assertEqual(
+            (result["status"], result["reason"]),
+            ("pass", "no_sharp_decline_weak_rebound"),
+        )
+        self.assertEqual(
+            result["history_sources"]["m5"],
+            "same_pair_observations",
+        )
+        self.assertEqual(result["short_window"], {
+            "change_pct": 2.0,
+            "source": "same_pair_observations",
+            "observed_window_seconds": 240,
+        })
+
+        outside_window = callouts._pre_dispatch_timing_assessment(
+            {
+                "ts": "2026-10-14T12:00:00+00:00",
+                "market_source_ts": "2026-10-14T12:00:00+00:00",
+                "price_usd": 1.0,
+                "liquidity_usd": 1000,
+            },
+            {"price_change_h1_pct": 4.0},
+            now=ENTRY_TIME,
+            same_pair_recent={
+                "change_pct": 2.0,
+                "elapsed_seconds": 301,
+                "source": "same_pair_observations",
+            },
+        )
+        self.assertEqual(
+            (outside_window["status"], outside_window["reason"]),
+            ("unknown", "momentum_unknown"),
+        )
+        self.assertEqual(outside_window["momentum_status"], "unknown")
+
+        wrong_source = callouts._pre_dispatch_timing_assessment(
+            {
+                "ts": "2026-10-14T12:00:00+00:00",
+                "market_source_ts": "2026-10-14T12:00:00+00:00",
+                "price_usd": 1.0,
+                "liquidity_usd": 1000,
+                "market_source": "rugcheck",
+                "market_data_status": "complete",
+                "pairing_status": "verified_exact_mint",
+                "pair_address": "exact-pair",
+            },
+            {"price_change_h1_pct": 4.0},
+            now=ENTRY_TIME,
+            same_pair_recent={
+                "change_pct": 2.0,
+                "elapsed_seconds": 240,
+                "source": "same_pair_observations",
+            },
+        )
+        self.assertEqual(
+            (wrong_source["status"], wrong_source["reason"]),
+            ("unknown", "momentum_unknown"),
+        )
+        self.assertEqual(wrong_source["momentum_status"], "unknown")
+
+    def test_recent_same_pair_price_change_requires_fresh_exact_pair_sample(self):
+        connection = sqlite3.connect(":memory:")
+        connection.row_factory = sqlite3.Row
+        self.addCleanup(connection.close)
+        connection.execute(
+            """CREATE TABLE snapshots (
+                id INTEGER PRIMARY KEY,
+                mint TEXT,
+                ts TEXT,
+                market_source_ts TEXT,
+                found INTEGER,
+                pair_address TEXT,
+                market_source TEXT,
+                market_data_status TEXT,
+                pairing_status TEXT,
+                price_usd REAL
+            )"""
+        )
+        snapshot_time = ENTRY_TIME
+        connection.execute(
+            """INSERT INTO snapshots
+            (id,mint,ts,market_source_ts,found,pair_address,market_source,
+             market_data_status,pairing_status,price_usd)
+            VALUES (1,'mint',?, ?,1,'exact-pair','dexscreener','complete',
+                    'verified_exact_mint',0.9)""",
+            (
+                (snapshot_time - timedelta(minutes=4)).isoformat(),
+                (snapshot_time - timedelta(minutes=4)).isoformat(),
+            ),
+        )
+        snapshot = {
+            "id": 2,
+            "mint": "mint",
+            "ts": snapshot_time.isoformat(),
+            "market_source_ts": snapshot_time.isoformat(),
+            "price_usd": 1.0,
+            "market_source": "dexscreener",
+            "market_data_status": "complete",
+            "pairing_status": "verified_exact_mint",
+            "pair_address": "exact-pair",
+        }
+
+        result = callouts._recent_same_pair_price_change(connection, snapshot)
+
+        self.assertAlmostEqual(result["change_pct"], 100 / 9)
+        self.assertEqual(result["elapsed_seconds"], 240)
+        self.assertEqual(result["source"], "same_pair_observations")
+
+        snapshot["pair_address"] = "another-pair"
+        self.assertIsNone(
+            callouts._recent_same_pair_price_change(connection, snapshot)
+        )
+        snapshot["pair_address"] = "exact-pair"
+        connection.execute(
+            "UPDATE snapshots SET market_source_ts=? WHERE id=1",
+            ((snapshot_time - timedelta(minutes=6)).isoformat(),),
+        )
+        self.assertIsNone(
+            callouts._recent_same_pair_price_change(connection, snapshot)
+        )
+
+    def test_missing_short_window_remains_unknown_without_pair_history(self):
+        result = callouts._pre_dispatch_timing_assessment(
+            {
+                "ts": "2026-10-14T12:00:00+00:00",
+                "market_source_ts": "2026-10-14T12:00:00+00:00",
+                "price_usd": 1.0,
+                "liquidity_usd": 1000,
+                "market_source": "solana_tracker",
+                "market_data_status": "complete",
+                "pairing_status": "verified_exact_mint",
+                "pair_address": "exact-pair",
+            },
+            {
+                "price_change_h1_pct": 4.0,
+            },
+            now=ENTRY_TIME,
+        )
+        self.assertEqual(
+            (result["status"], result["reason"]),
+            ("unknown", "momentum_unknown"),
+        )
+        self.assertEqual(result["momentum_status"], "unknown")
+        self.assertEqual(result["history_sources"]["m5"], "unavailable")
+
+    def test_dexscreener_m5_fallback_preserves_weak_rebound_protection(self):
+        result = callouts._pre_dispatch_timing_assessment(
+            {
+                "ts": "2026-10-14T12:00:00+00:00",
+                "market_source_ts": "2026-10-14T12:00:00+00:00",
+                "price_usd": 1.0,
+                "liquidity_usd": 1000,
+                "market_source": "solana_tracker",
+                "market_data_status": "complete",
+                "pairing_status": "verified_exact_mint",
+                "pair_address": "exact-pair",
+            },
+            {
+                "price_change_m5_pct": 3.0,
+                "price_change_h1_pct": -30.0,
+                "price_change_h6_pct": -45.0,
+                "liquidity_change_h1_pct": -20.0,
+            },
+            now=ENTRY_TIME,
+        )
+        self.assertEqual(
+            (result["status"], result["reason"]),
+            ("defer", "price_momentum_downtrend"),
+        )
+        self.assertEqual(
+            result["history_sources"]["m5"],
+            "provider",
+        )
+
+    def test_derived_hourly_history_takes_precedence_over_provider_change(self):
+        result = callouts._pre_dispatch_timing_assessment(
+            {
+                "ts": "2026-10-14T12:00:00+00:00",
+                "market_source_ts": "2026-10-14T12:00:00+00:00",
+                "price_usd": 1.0,
+                "liquidity_usd": 1000,
+            },
+            {
+                "price_return_m5_pct": 1.0,
+                "price_return_h1_pct": 3.0,
+                "price_change_h1_pct": -30.0,
+            },
+            now=ENTRY_TIME,
+        )
+        self.assertEqual(result["status"], "defer")
+        self.assertEqual(
+            result["reason"], "conflicting_price_momentum_sources"
+        )
+
     def test_h24_volume_preference_is_non_compulsory_and_uses_threshold(self):
         high = callouts._volume_to_market_cap_preference(
             {"volume_to_market_cap_h24": 1.7},
@@ -112,18 +709,8 @@ class CalloutOutcomeTests(unittest.TestCase):
                     "outcome_return_pct",
                     "outcome_resolved_ts",
                     "outcome_message_updated",
-                    "peak_window_elapsed",
-                    "peak_message_updated",
+                    "thesis_message_updated",
                 }.issubset(columns)
-            )
-            migrated_peak = connection.execute(
-                """SELECT performance_cursor_snapshot_id,peak_mcap,peak_mcap_ts,
-                          peak_price,peak_price_ts,peak_window_elapsed
-                FROM automatic_callouts WHERE id=1"""
-            ).fetchone()
-            self.assertEqual(
-                tuple(migrated_peak),
-                (12, None, None, None, None, 0),
             )
         finally:
             connection.close()
@@ -135,6 +722,8 @@ class CalloutOutcomeTests(unittest.TestCase):
                 intents=discord.Intents.none(),
             )
             bot.callout_task = None
+            bot.callout_scan_task = None
+            bot.thesis_task = None
             def discard_task(coroutine, **_kwargs):
                 coroutine.close()
 
@@ -149,8 +738,10 @@ class CalloutOutcomeTests(unittest.TestCase):
             ):
                 await bot.setup_hook()
                 initialize.assert_not_called()
-                create_task.assert_called_once()
+                self.assertEqual(create_task.call_count, 3)
             bot.callout_task = None
+            bot.callout_scan_task = None
+            bot.thesis_task = None
             await bot.close()
 
         asyncio.run(setup())
@@ -166,7 +757,7 @@ class CalloutOutcomeTests(unittest.TestCase):
         self.assertEqual(result[0], "win")
         self.assertAlmostEqual(result[1], 20.0)
         self.assertEqual(
-            result[2], (ENTRY_TIME + timedelta(minutes=1440)).isoformat()
+            result[2], (ENTRY_TIME + timedelta(minutes=10)).isoformat()
         )
 
     def test_no_target_is_loss_after_complete_24_hour_observation_window(self):
@@ -180,6 +771,39 @@ class CalloutOutcomeTests(unittest.TestCase):
         self.assertEqual(status, "loss")
         self.assertAlmostEqual(reward, 10.0)
         self.assertEqual(resolved_at, (ENTRY_TIME + timedelta(minutes=1440)).isoformat())
+
+    def test_hourly_outcome_observations_are_covered_under_current_sampling_policy(self):
+        config = callouts._load_callout_outcome_config()
+        record = callout()
+        record["outcome_config_json"] = json.dumps(config)
+        hourly = [
+            observation(minutes, 1.2 if minutes == 600 else 1.1,
+                        snapshot_id=minutes + 1)
+            for minutes in range(60, 1441, 60)
+        ]
+        status, reward, resolved_at = callouts._resolve_callout_outcome(
+            record, hourly, ENTRY_TIME + timedelta(minutes=1440)
+        )
+        self.assertEqual(status, "win")
+        self.assertAlmostEqual(reward, 20.0)
+        self.assertEqual(resolved_at, (ENTRY_TIME + timedelta(minutes=600)).isoformat())
+        self.assertEqual(config["max_gap_minutes"], 75)
+
+    def test_insufficient_hourly_coverage_stays_pending_until_window_closes(self):
+        record = callout()
+        observations = [observation(60, 1.1), observation(150, 1.1)]
+        self.assertEqual(
+            callouts._resolve_callout_outcome(
+                record, observations, ENTRY_TIME + timedelta(minutes=150)
+            ),
+            ("pending", None, None),
+        )
+        self.assertEqual(
+            callouts._resolve_callout_outcome(
+                record, observations, ENTRY_TIME + timedelta(minutes=1440)
+            )[0],
+            "insufficient_coverage",
+        )
 
     def test_pending_and_incomplete_observation_coverage_are_distinct(self):
         self.assertEqual(
@@ -204,135 +828,6 @@ class CalloutOutcomeTests(unittest.TestCase):
             ENTRY_TIME + timedelta(minutes=1440),
         )
         self.assertEqual((status, reward), ("insufficient_coverage", None))
-
-    def test_observed_peak_is_only_post_callout_and_within_24_hours(self):
-        connection = sqlite3.connect(":memory:")
-        connection.row_factory = sqlite3.Row
-        try:
-            db.initialize_callout_schema(connection)
-            connection.execute(
-                """CREATE TABLE snapshots (
-                    id INTEGER PRIMARY KEY,mint TEXT,ts TEXT,found INTEGER,
-                    pair_address TEXT,mcap REAL,market_cap_usd REAL,price_usd REAL
-                )"""
-            )
-            connection.execute(
-                """INSERT INTO automatic_callouts
-                (mint,stage,snapshot_id,callout_ts,pair_address,
-                 decision_features_json,assessment_json,narrative_status,
-                 delivery_status,performance_cursor_snapshot_id,entry_mcap,
-                 outcome_config_json,created_at,updated_at)
-                VALUES ('mint','post-migration',1,?,'selected-pair',
-                         '{}','{}','unavailable','sent',1,?,?,?,?)""",
-                (ENTRY_TIME.isoformat(), 100, json.dumps(CONFIG),
-                 ENTRY_TIME.isoformat(), ENTRY_TIME.isoformat()),
-            )
-            connection.executemany(
-                """INSERT INTO snapshots
-                (id,mint,ts,found,pair_address,market_cap_usd,price_usd)
-                VALUES (?,?,?,1,?,?,?)""",
-                [
-                    (2, "mint", ENTRY_TIME.isoformat(), "selected-pair", 50000, 5),
-                    (
-                        3, "mint",
-                        (ENTRY_TIME + timedelta(hours=12)).isoformat(),
-                        "selected-pair", 75000, 7.5,
-                    ),
-                    (
-                        4, "mint",
-                        (ENTRY_TIME + timedelta(hours=23)).isoformat(),
-                        "selected-pair", 90000, 9,
-                    ),
-                    (
-                        5, "mint",
-                        (ENTRY_TIME + timedelta(hours=24, minutes=1)).isoformat(),
-                        "selected-pair", 999999, 99,
-                    ),
-                    (
-                        6, "mint",
-                        (ENTRY_TIME + timedelta(hours=10)).isoformat(),
-                        "different-pair", 888888, 88,
-                    ),
-                ],
-            )
-            callouts._update_observed_peaks(
-                connection, ENTRY_TIME + timedelta(hours=24, minutes=2)
-            )
-            result = connection.execute(
-                """SELECT performance_cursor_snapshot_id,peak_mcap,
-                          peak_mcap_ts,peak_price,peak_window_elapsed
-                FROM automatic_callouts WHERE mint='mint'"""
-            ).fetchone()
-            self.assertEqual(
-                tuple(result),
-                (
-                    6,
-                    90000,
-                    (ENTRY_TIME + timedelta(hours=23)).isoformat(),
-                    9,
-                    1,
-                ),
-            )
-        finally:
-            connection.close()
-
-    def test_peak_message_marks_open_and_elapsed_24_hour_windows(self):
-        self.assertIn(
-            "24-hour window still open",
-            _observed_peak_text(
-                {"entry_mcap": 25000, "peak_mcap": 30000,
-                 "outcome_config_json": json.dumps(CONFIG)}
-            ),
-        )
-        legacy = {
-            "entry_mcap": 25000,
-            "peak_mcap": 30000,
-            "peak_window_elapsed": 1,
-            "outcome_config_json": json.dumps({"peak_window_minutes": 240}),
-        }
-        self.assertIn("first 4 hours", _observed_peak_text(legacy))
-
-    def test_scorecard_highest_performer_excludes_open_24_hour_windows(self):
-        connection = sqlite3.connect(":memory:")
-        connection.row_factory = sqlite3.Row
-        try:
-            db.initialize_callout_schema(connection)
-            connection.execute(
-                """CREATE TABLE snapshots (
-                    id INTEGER PRIMARY KEY,mint TEXT,ts TEXT,found INTEGER,
-                    pair_address TEXT,mcap REAL,market_cap_usd REAL,price_usd REAL
-                )"""
-            )
-            now = callouts._now()
-            for snapshot_id, (mint, peak_mcap, peak_window_elapsed) in enumerate((
-                ("completed-mint", 15000, 1),
-                ("still-open-mint", 50000, 0),
-            ), start=1):
-                connection.execute(
-                    """INSERT INTO automatic_callouts
-                    (mint,stage,snapshot_id,callout_ts,entry_mcap,entry_price,
-                     decision_features_json,assessment_json,narrative_status,
-                     delivery_status,performance_cursor_snapshot_id,peak_mcap,
-                     peak_price,peak_window_elapsed,outcome_config_json,
-                     outcome_status,outcome_return_pct,created_at,updated_at)
-                    VALUES (?,'post-migration',?,?,10000,1,'{}','{}',
-                            'unavailable','sent',1,?,1,?,?, 'win',20,?,?)""",
-                    (
-                        mint,
-                        snapshot_id,
-                        now,
-                        peak_mcap,
-                        peak_window_elapsed,
-                        json.dumps(CONFIG),
-                        now,
-                        now,
-                    ),
-                )
-            with patch("app.callouts._open_database", return_value=connection):
-                _, best, _, _ = callouts.callout_digest()
-            self.assertEqual(best[2]["mint"], "completed-mint")
-        finally:
-            connection.close()
 
     def test_scan_cursor_advance_restarts_after_a_concurrent_wal_commit(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -372,16 +867,6 @@ class CalloutOutcomeTests(unittest.TestCase):
             finally:
                 scanner.close()
                 writer.close()
-        self.assertIn(
-            "first 4 hours",
-            _observed_peak_text(
-                {
-                    "entry_mcap": 25000,
-                    "peak_mcap": 30000,
-                    "peak_window_elapsed": 1,
-                }
-            ),
-        )
 
     def test_outcome_refresh_persists_terminal_result(self):
         connection = sqlite3.connect(":memory:")
@@ -417,6 +902,7 @@ class CalloutOutcomeTests(unittest.TestCase):
                     for minute in range(10, 1441, 10)
                 ],
             )
+            connection.commit()
             callouts._update_callout_outcomes(
                 connection, ENTRY_TIME + timedelta(minutes=1440)
             )
@@ -427,12 +913,12 @@ class CalloutOutcomeTests(unittest.TestCase):
             self.assertEqual(result[0], "win")
             self.assertAlmostEqual(result[1], 20.0)
             self.assertEqual(
-                result[2], (ENTRY_TIME + timedelta(minutes=1440)).isoformat()
+                result[2], (ENTRY_TIME + timedelta(minutes=10)).isoformat()
             )
         finally:
             connection.close()
 
-    def test_embed_shows_ca_callout_market_cap_confidence_and_result(self):
+    def test_embed_shows_social_thesis_and_market_cap_without_reward_fields(self):
         embed = _callout_embed(
             {
                 "mint": "ExampleMintAddress",
@@ -446,7 +932,20 @@ class CalloutOutcomeTests(unittest.TestCase):
                 "outcome_return_pct": 20.0,
                 "outcome_resolved_ts": ENTRY_TIME.isoformat(),
                 "decision_features_json": json.dumps(
-                    {"snapshot": {}, "metrics": {}, "coverage": {}}
+                    {
+                        "snapshot": {},
+                        "metrics": {
+                            "volume_h24_usd": 125000,
+                            "price_change_m5_pct": -4.2,
+                            "price_change_h1_pct": -18.5,
+                        },
+                        "token_profile": {
+                            "name": "Example Token",
+                            "symbol": "EXAMPLE",
+                            "image_url": "https://cdn.example/token.png",
+                        },
+                        "coverage": {},
+                    }
                 ),
                 "assessment_json": json.dumps(
                     {
@@ -465,6 +964,31 @@ class CalloutOutcomeTests(unittest.TestCase):
                             "ratio": 1.75,
                             "compulsory": False,
                         },
+                        "groq_post_callout_thesis": {
+                            "status": "generated",
+                            "analysis": {
+                                "core_thesis": "A cautious evidence-backed thesis.",
+                                "interpretation": "One post makes an event claim.",
+                                "evidence_quality": "Single-source claim; unverified.",
+                                "bull_case": [],
+                                "bear_case": [],
+                                "catalysts": [{
+                                    "text": "A claimed event next week.",
+                                    "status": "unverified",
+                                    "evidence_ids": ["x-post:123"],
+                                }],
+                                "confidence": {
+                                    "level": "moderate",
+                                    "basis": "Sparse social evidence.",
+                                },
+                            },
+                            "evidence": {
+                                "x-post:123": {
+                                    "type": "social_post",
+                                    "permalink": "https://x.com/example/status/123",
+                                },
+                            },
+                        },
                     }
                 ),
             }
@@ -473,18 +997,65 @@ class CalloutOutcomeTests(unittest.TestCase):
             [embed.description]
             + [field.name + "\n" + field.value for field in embed.fields]
         )
+        self.assertEqual(embed.title, "Example Token ($EXAMPLE)")
+        self.assertEqual(embed.thumbnail.url, "https://cdn.example/token.png")
         self.assertIn("ExampleMintAddress", rendered)
         self.assertIn("$25,000.00", rendered)
-        self.assertIn("HIGH PREFERENCE", rendered)
-        self.assertIn("1.75× market cap", rendered)
-        self.assertIn("not an eligibility requirement", rendered)
-        self.assertIn("bullish leaning", rendered)
-        self.assertIn("Result: WIN", rendered)
-        self.assertIn("not represent executable fills", rendered)
-        self.assertIn("1.2x callout market cap", "\n".join(
-            field.value for field in embed.fields
-            if field.name == "Live-test outcome / modeled reward"
-        ))
+        self.assertIn("$125,000.00", rendered)
+        self.assertIn("Motion (5m / 1h)", rendered)
+        self.assertIn("5m: -4.2% (provider)", rendered)
+        self.assertIn("1h: -18.5% (provider)", rendered)
+        self.assertEqual(
+            [field.name for field in embed.fields],
+            ["Confidence", "Thesis", "Market cap", "Motion (5m / 1h)"],
+        )
+        self.assertEqual(embed.fields[2].value, "$25,000.00")
+        self.assertNotIn("reward", rendered.casefold())
+        self.assertNotIn("peak mcap", rendered.casefold())
+        self.assertNotIn("Security / rug-risk observations", rendered)
+        self.assertNotIn("Tracked KOL wallet activity", rendered)
+
+    def test_missing_price_momentum_is_displayed_as_unavailable_not_a_gate(self):
+        embed = _callout_embed({
+            "mint": "ExampleMintAddress",
+            "decision_features_json": json.dumps({"metrics": {}}),
+            "assessment_json": "{}",
+        })
+        momentum = next(
+            field for field in embed.fields
+            if field.name == "Motion (5m / 1h)"
+        )
+        self.assertEqual(
+            momentum.value,
+            "5m: Unavailable\n1h: Unavailable",
+        )
+
+    def test_discord_update_queries_skip_callouts_without_message_ids(self):
+        outcome_connection = sqlite3.connect(":memory:")
+        outcome_connection.row_factory = sqlite3.Row
+        outcome_connection.execute(
+            """CREATE TABLE automatic_callouts (
+                id INTEGER PRIMARY KEY,
+                delivery_status TEXT,
+                discord_message_id TEXT,
+                outcome_status TEXT,
+                outcome_message_updated INTEGER
+            )"""
+        )
+        outcome_connection.executemany(
+            """INSERT INTO automatic_callouts
+            VALUES (?,?,?,?,?)""",
+            [
+                (1, "sent", None, "win", 0),
+                (2, "sent", "", "loss", 0),
+                (3, "sent", "12345", "win", 0),
+            ],
+        )
+        with patch.object(
+            callouts, "_open_database", return_value=outcome_connection
+        ):
+            outcome_updates = callouts.get_pending_callout_outcome_updates()
+        self.assertEqual([row["id"] for row in outcome_updates], [3])
 
     def test_pending_outcome_text_is_explicit(self):
         self.assertIn(
@@ -497,7 +1068,7 @@ class CalloutOutcomeTests(unittest.TestCase):
             ),
         )
 
-    def test_legacy_price_rule_still_resolves_and_ranking_never_falls_back_to_price(self):
+    def test_legacy_price_rule_still_resolves(self):
         legacy_callout = {
             **callout(),
             "outcome_config_json": json.dumps({
@@ -513,28 +1084,17 @@ class CalloutOutcomeTests(unittest.TestCase):
             ENTRY_TIME + timedelta(minutes=10),
         )
         self.assertEqual("win", outcome[0])
-        self.assertEqual(
-            (None, None),
-            callouts._performance({
-                "entry_mcap": None,
-                "peak_mcap": None,
-                "entry_price": 1.0,
-                "peak_price": 2.0,
-            }),
-        )
 
-    def test_digest_reports_win_rate_and_per_callout_mcap(self):
+    def test_digest_reports_win_rate_and_entry_mcap(self):
         record = {
             "callout_ts": ENTRY_TIME.isoformat(),
             "mint": "ExampleMintAddress",
             "entry_mcap": 25000,
-            "peak_mcap": 50000,
             "entry_price": 1.0,
             "peak_price": 2.0,
             "outcome_status": "win",
             "outcome_return_pct": 31,
             "outcome_config_json": json.dumps(CONFIG),
-            "peak_window_elapsed": 1,
             "assessment_json": json.dumps(
                 {"directional_confidence": {"label": "bullish_leaning"}}
             ),
@@ -547,7 +1107,6 @@ class CalloutOutcomeTests(unittest.TestCase):
             "pending": 1,
             "resolved": 3,
             "win_rate_pct": 100 / 3,
-            "average_peak_return_pct": 20,
         }
         with patch(
             "scripts.run_discord_bot.callout_digest",
@@ -557,20 +1116,13 @@ class CalloutOutcomeTests(unittest.TestCase):
         self.assertIn("33.3%", text)
         self.assertIn("ExampleMintAddress", text)
         self.assertIn("$25,000.00", text)
-        self.assertIn("Qualitative confidence: bullish leaning", text)
+        self.assertNotIn("Qualitative confidence:", text)
         self.assertIn("Result: WIN", text)
-        self.assertIn("Average observed 24-hour peak return", text)
+        self.assertIn("Average observed 24-hour outcome return", text)
         csv_report = _callout_report_csv([record])
         self.assertIn("ExampleMintAddress", csv_report)
-        self.assertIn(
-            "maximum_observed_market_cap_within_peak_window_usd",
-            csv_report,
-        )
-        self.assertIn("50000", csv_report)
-        self.assertIn(
-            "maximum_observed_token_price_within_peak_window_usd",
-            csv_report,
-        )
+        self.assertIn("24h_outcome_return_pct", csv_report)
+        self.assertNotIn("peak_window", csv_report)
 
     def test_digest_win_rate_excludes_incomplete_outcomes(self):
         connection = sqlite3.connect(":memory:")
@@ -610,10 +1162,622 @@ class CalloutOutcomeTests(unittest.TestCase):
             self.assertEqual(stats["insufficient_coverage"], 1)
             self.assertEqual(stats["pending"], 1)
             self.assertAlmostEqual(stats["win_rate_pct"], 100 / 3)
-            self.assertAlmostEqual(
-                stats["average_peak_return_pct"], 32 / 3
-            )
             self.assertEqual(len(records), 5)
+        finally:
+            connection.close()
+
+
+class CalloutThesisJobTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.database_path = os.path.join(self.directory.name, "hunter.db")
+        connection = sqlite3.connect(self.database_path)
+        try:
+            connection.row_factory = sqlite3.Row
+            db.initialize_callout_schema(connection)
+            now = callouts._now()
+            x_social_evidence = {
+                "status": "available",
+                "source_url": "https://x.com/example",
+                "posts": [{
+                    "post_id": "1234567890123456789",
+                    "text": "A public post.",
+                    "permalink": "https://x.com/example/status/1234567890123456789",
+                }],
+            }
+            connection.execute(
+                """INSERT INTO automatic_callouts
+                (id,mint,stage,snapshot_id,callout_ts,entry_mcap,
+                 decision_features_json,
+                 assessment_json,narrative_status,delivery_status,
+                 discord_channel_id,performance_cursor_snapshot_id,
+                 created_at,updated_at)
+                VALUES (7,'exact-mint','post-migration',42,?,25000,'{}',?,
+                        'pending','sending','123',42,?,?)""",
+                (now, json.dumps({"x_social_evidence": x_social_evidence}), now, now),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def _open_database(self):
+        connection = sqlite3.connect(self.database_path)
+        connection.row_factory = sqlite3.Row
+        return connection
+
+    def _mark_sent(self):
+        with patch.object(
+            callouts, "_open_database", side_effect=self._open_database
+        ):
+            self.assertTrue(callouts.mark_callout_sent(7, 456))
+            self.assertFalse(callouts.mark_callout_sent(7, 456))
+
+    def test_reconciliation_enqueues_only_sent_callouts_missing_jobs(self):
+        connection = self._open_database()
+        try:
+            now = callouts._now()
+            connection.execute(
+                "UPDATE automatic_callouts SET delivery_status='sent' WHERE id=7"
+            )
+            connection.execute(
+                """INSERT INTO automatic_callouts
+                (id,mint,stage,snapshot_id,callout_ts,decision_features_json,
+                 assessment_json,narrative_status,delivery_status,
+                 performance_cursor_snapshot_id,created_at,updated_at)
+                VALUES (8,'sending-mint','post-migration',43,?,'{}','{}',
+                        'pending','sending',43,?,?),
+                       (9,'generated-mint','post-migration',44,?,'{}','{}',
+                        'generated','sent',44,?,?),
+                       (12,'premigration-mint','almost-bonded',47,?,'{}','{}',
+                        'pending','sent',47,?,?)""",
+                (now, now, now, now, now, now, now, now, now),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        with patch.object(
+            callouts, "_open_database", side_effect=self._open_database
+        ):
+            self.assertEqual(callouts.reconcile_callout_thesis_jobs(), 1)
+            self.assertEqual(callouts.reconcile_callout_thesis_jobs(), 0)
+
+        connection = self._open_database()
+        try:
+            rows = connection.execute(
+                "SELECT callout_id,status FROM callout_thesis_jobs"
+            ).fetchall()
+            self.assertEqual(
+                [(row["callout_id"], row["status"]) for row in rows],
+                [(7, "queued")],
+            )
+        finally:
+            connection.close()
+
+    def test_non_migrated_callout_cannot_be_marked_sent_or_enqueue_thesis(self):
+        connection = self._open_database()
+        try:
+            connection.execute(
+                "UPDATE automatic_callouts SET stage='almost-bonded' "
+                "WHERE id=7"
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        with patch.object(
+            callouts, "_open_database", side_effect=self._open_database
+        ):
+            self.assertFalse(callouts.mark_callout_sent(7, 456))
+
+        connection = self._open_database()
+        try:
+            status, jobs = connection.execute(
+                "SELECT delivery_status,(SELECT COUNT(*) FROM callout_thesis_jobs) "
+                "FROM automatic_callouts WHERE id=7"
+            ).fetchone()
+            self.assertEqual(status, "sending")
+            self.assertEqual(jobs, 0)
+        finally:
+            connection.close()
+
+    def test_reconciliation_recovers_only_bounded_validation_failures(self):
+        connection = self._open_database()
+        try:
+            now = callouts._now()
+            connection.execute(
+                "UPDATE automatic_callouts SET delivery_status='sent' WHERE id=7"
+            )
+            connection.execute(
+                """INSERT INTO automatic_callouts
+                (id,mint,stage,snapshot_id,callout_ts,decision_features_json,
+                 assessment_json,narrative_status,delivery_status,
+                 performance_cursor_snapshot_id,created_at,updated_at)
+                VALUES (10,'exhausted-mint','post-migration',45,?,'{}','{}',
+                        'pending','sent',45,?,?),
+                       (11,'permanent-mint','post-migration',46,?,'{}','{}',
+                        'pending','sent',46,?,?)""",
+                (now, now, now, now, now, now),
+            )
+            validation_error = json.dumps({
+                "diagnostics": {
+                    "provider_code": "json_validate_failed",
+                    "validation_stage": "provider JSON-mode validation",
+                },
+            })
+            permanent_error = json.dumps({
+                "diagnostics": {"error_type": "request_budget_exceeded"},
+            })
+            connection.execute(
+                """INSERT INTO callout_thesis_jobs
+                (callout_id,status,attempts,recovery_count,last_error,
+                 created_at,updated_at)
+                VALUES (7,'failed',2,0,?,?,?),
+                       (10,'failed',2,? ,?,?,?),
+                       (11,'failed',2,0,?,?,?)""",
+                (
+                    validation_error, now, now,
+                    callouts.CALLOUT_THESIS_MAX_RECOVERIES,
+                    validation_error, now, now,
+                    permanent_error, now, now,
+                ),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        with patch.object(
+            callouts, "_open_database", side_effect=self._open_database
+        ):
+            self.assertEqual(callouts.reconcile_callout_thesis_jobs(), 1)
+            self.assertEqual(callouts.reconcile_callout_thesis_jobs(), 0)
+
+        connection = self._open_database()
+        try:
+            rows = connection.execute(
+                """SELECT callout_id,status,attempts,recovery_count,
+                          next_attempt_at,last_error
+                FROM callout_thesis_jobs ORDER BY callout_id"""
+            ).fetchall()
+            by_id = {row["callout_id"]: row for row in rows}
+            recovered = by_id[7]
+            self.assertEqual(
+                (
+                    recovered["status"],
+                    recovered["attempts"],
+                    recovered["recovery_count"],
+                ),
+                ("retry", 0, 1),
+            )
+            self.assertIsNotNone(recovered["next_attempt_at"])
+            self.assertEqual(
+                json.loads(recovered["last_error"])["diagnostics"]
+                ["provider_code"],
+                "json_validate_failed",
+            )
+            self.assertEqual(
+                (
+                    by_id[10]["status"],
+                    by_id[10]["recovery_count"],
+                ),
+                ("failed", callouts.CALLOUT_THESIS_MAX_RECOVERIES),
+            )
+            self.assertEqual(
+                (by_id[11]["status"], by_id[11]["recovery_count"]),
+                ("failed", 0),
+            )
+        finally:
+            connection.close()
+
+    def test_validation_failure_is_recorded_and_recovers_durably(self):
+        self._mark_sent()
+        validation_error = SocialAnalysisError(
+            "Groq response failed thesis validation.",
+            diagnostics={
+                "stage": "token metrics thesis",
+                "validation_stage": "token metrics thesis validation",
+                "local_failure_type": "output_validation",
+                "validation_error": "thesis sentence has invalid evidence IDs",
+                "response_excerpt": '{"confidence":{"level":"high"}}',
+            },
+        )
+        generated = {
+            "status": "generated",
+            "thesis": "Recovered thesis.",
+        }
+        with (
+            patch.object(
+                callouts, "_open_database", side_effect=self._open_database
+            ),
+            patch.object(
+                callouts, "configured_groq_api_keys", return_value=("key",)
+            ),
+            patch.object(
+                callouts, "next_configured_groq_api_key", return_value="key"
+            ),
+            patch.object(callouts, "_get_groq_client", return_value=object()),
+            patch.object(
+                callouts,
+                "generate_token_thesis",
+                side_effect=[validation_error, validation_error, generated],
+            ) as generate,
+        ):
+            self.assertEqual(callouts.process_next_callout_thesis_job(), 7)
+            connection = self._open_database()
+            try:
+                connection.execute(
+                    """UPDATE callout_thesis_jobs SET next_attempt_at=?
+                    WHERE callout_id=7""",
+                    ((datetime.now(UTC) - timedelta(seconds=1)).isoformat(),),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+            self.assertEqual(callouts.process_next_callout_thesis_job(), 7)
+            connection = self._open_database()
+            try:
+                status, attempts, recovery_count, last_error = connection.execute(
+                    """SELECT status,attempts,recovery_count,last_error
+                    FROM callout_thesis_jobs WHERE callout_id=7"""
+                ).fetchone()
+                self.assertEqual((status, attempts, recovery_count), ("retry", 0, 1))
+                diagnostics = json.loads(last_error)["diagnostics"]
+                self.assertEqual(
+                    diagnostics["validation_stage"],
+                    "token metrics thesis validation",
+                )
+                self.assertIn("invalid evidence IDs", diagnostics["validation_error"])
+                self.assertIn("response_excerpt", diagnostics)
+                connection.execute(
+                    """UPDATE callout_thesis_jobs SET next_attempt_at=?
+                    WHERE callout_id=7""",
+                    ((datetime.now(UTC) - timedelta(seconds=1)).isoformat(),),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+            self.assertEqual(callouts.process_next_callout_thesis_job(), 7)
+
+        self.assertEqual(generate.call_count, 3)
+        connection = self._open_database()
+        try:
+            status, recovery_count, result_json = connection.execute(
+                """SELECT status,recovery_count,result_json
+                FROM callout_thesis_jobs WHERE callout_id=7"""
+            ).fetchone()
+            self.assertEqual(status, "completed")
+            self.assertEqual(recovery_count, 1)
+            self.assertEqual(json.loads(result_json)["thesis"], "Recovered thesis.")
+        finally:
+            connection.close()
+
+    def test_sent_callout_enqueues_one_snapshot_bound_thesis_job(self):
+        self._mark_sent()
+        thesis_result = {
+            "status": "generated",
+            "mint": "exact-mint",
+            "as_of": "snapshot-time",
+            "snapshot": {"id": 42},
+            "analysis": {
+                "core_thesis": "Evidence-supported summary.",
+                "confidence": {"level": "moderate"},
+            },
+        }
+        with (
+            patch.object(
+                callouts, "_open_database", side_effect=self._open_database
+            ),
+            patch.object(
+                callouts, "configured_groq_api_keys",
+                return_value=("test-key-1", "test-key-2"),
+            ),
+            patch.object(
+                callouts, "next_configured_groq_api_key",
+                return_value="test-key-2",
+            ),
+            patch.object(
+                callouts, "_get_groq_client", return_value=object()
+            ) as client_factory,
+            patch.object(
+                callouts, "generate_token_thesis",
+                return_value=thesis_result,
+            ) as generate,
+            patch.object(
+                callouts, "run_write_transaction",
+                wraps=callouts.run_write_transaction,
+            ) as write_transaction,
+        ):
+            self.assertTrue(callouts.process_next_callout_thesis_job())
+            self.assertFalse(callouts.process_next_callout_thesis_job())
+
+        self.assertEqual(
+            [
+                call.args[1]
+                for call in write_transaction.call_args_list
+            ],
+            [
+                "claim_callout_thesis_job",
+                "persist_callout_thesis_success",
+                "claim_callout_thesis_job",
+            ],
+        )
+        generate.assert_called_once()
+        self.assertEqual(generate.call_args.args[1], "exact-mint")
+        self.assertEqual(generate.call_args.kwargs["snapshot_id"], 42)
+        self.assertEqual(
+            generate.call_args.kwargs["external_social_evidence"],
+            {
+                "status": "available",
+                "source_url": "https://x.com/example",
+                "posts": [{
+                    "post_id": "1234567890123456789",
+                    "text": "A public post.",
+                    "permalink": "https://x.com/example/status/1234567890123456789",
+                }],
+            },
+        )
+        client_factory.assert_called_once_with(
+            "test-key-2",
+            timeout_seconds=callouts.CALLOUT_THESIS_TIMEOUT_SECONDS,
+        )
+        with patch.object(
+            callouts, "_open_database", side_effect=self._open_database
+        ):
+            updates = callouts.get_pending_callout_thesis_message_updates()
+            console_result = callouts.get_callout_thesis_result(7)
+        self.assertEqual(len(updates), 1)
+        self.assertEqual(console_result["callout_mint"], "exact-mint")
+        self.assertEqual(console_result["entry_mcap"], 25_000)
+        self.assertEqual(updates[0]["id"], 7)
+        self.assertEqual(
+            json.loads(updates[0]["assessment_json"])[
+                "groq_post_callout_thesis"
+            ],
+            thesis_result,
+        )
+
+        connection = self._open_database()
+        try:
+            status, attempts, result_json = connection.execute(
+                """SELECT status,attempts,result_json FROM callout_thesis_jobs
+                WHERE callout_id=7"""
+            ).fetchone()
+        finally:
+            connection.close()
+        self.assertEqual((status, attempts), ("completed", 1))
+        self.assertEqual(json.loads(result_json), thesis_result)
+
+    def test_thesis_uses_saved_x_evidence_when_assessment_copy_is_missing(self):
+        self._mark_sent()
+        connection = self._open_database()
+        try:
+            stored = json.loads(
+                connection.execute(
+                    "SELECT assessment_json FROM automatic_callouts WHERE id=7"
+                ).fetchone()[0]
+            )
+            x_evidence = stored["x_social_evidence"]
+            connection.execute(
+                """UPDATE automatic_callouts SET assessment_json='{}',
+                   decision_features_json=? WHERE id=7""",
+                (json.dumps({"x_social_evidence": x_evidence}),),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        with (
+            patch.object(
+                callouts, "_open_database", side_effect=self._open_database
+            ),
+            patch.object(
+                callouts, "configured_groq_api_keys", return_value=("key",)
+            ),
+            patch.object(
+                callouts, "next_configured_groq_api_key", return_value="key"
+            ),
+            patch.object(callouts, "_get_groq_client", return_value=object()),
+            patch.object(
+                callouts,
+                "generate_token_thesis",
+                return_value={"status": "generated"},
+            ) as generate,
+        ):
+            self.assertEqual(callouts.process_next_callout_thesis_job(), 7)
+
+        self.assertEqual(
+            generate.call_args.kwargs["external_social_evidence"]["posts"][0][
+                "post_id"
+            ],
+            "1234567890123456789",
+        )
+
+    def test_truncated_thesis_errors_are_wrapped_as_valid_json_idempotently(self):
+        error = RuntimeError("provider failure " * 500)
+        diagnostics = {
+            "error_type": "RateLimitError",
+            "http_status": 429,
+            "provider_code": "rate_limit_exceeded",
+            "provider_message": "retry information " * 500,
+            "model": "test-model",
+            "request": {"sensitive_or_large": "x" * 5000},
+            "response_headers": {"authorization": "not-retained"},
+        }
+
+        serialized = callouts._callout_thesis_error_json(error, diagnostics)
+        repeated = callouts._callout_thesis_error_json(error, diagnostics)
+        parsed = json.loads(serialized)
+
+        self.assertEqual(serialized, repeated)
+        self.assertLessEqual(
+            len(serialized), callouts.CALLOUT_THESIS_ERROR_DETAILS_MAX_CHARS
+        )
+        self.assertEqual(parsed["error_type"], "RuntimeError")
+        self.assertEqual(parsed["diagnostics"]["provider_code"], "rate_limit_exceeded")
+        self.assertEqual(parsed["diagnostics"]["http_status"], 429)
+        self.assertNotIn("response_headers", serialized)
+        self.assertNotIn("not-retained", serialized)
+
+    def test_thesis_retry_is_bounded_and_final_failure_is_visible(self):
+        self._mark_sent()
+        with (
+            patch.object(
+                callouts, "_open_database", side_effect=self._open_database
+            ),
+            patch.object(
+                callouts, "configured_groq_api_keys",
+                return_value=("test-key",),
+            ),
+            patch.object(
+                callouts, "next_configured_groq_api_key",
+                return_value="test-key",
+            ),
+            patch.object(
+                callouts, "_get_groq_client", return_value=object()
+            ),
+            patch.object(
+                callouts, "generate_token_thesis",
+                side_effect=SocialAnalysisError("synthetic provider failure"),
+            ),
+            patch.object(
+                callouts, "run_write_transaction",
+                wraps=callouts.run_write_transaction,
+            ) as write_transaction,
+            self.assertLogs("app.callouts", level="WARNING") as captured_logs,
+        ):
+            self.assertTrue(callouts.process_next_callout_thesis_job())
+            connection = self._open_database()
+            try:
+                connection.execute(
+                    """UPDATE callout_thesis_jobs
+                    SET next_attempt_at='2000-01-01T00:00:00+00:00'
+                    WHERE callout_id=7"""
+                )
+                connection.commit()
+            finally:
+                connection.close()
+            self.assertTrue(callouts.process_next_callout_thesis_job())
+
+        self.assertTrue(
+            any(
+                "synthetic provider failure" in record
+                for record in captured_logs.output
+            )
+        )
+        self.assertEqual(
+            [
+                call.args[1]
+                for call in write_transaction.call_args_list
+            ],
+            [
+                "claim_callout_thesis_job",
+                "persist_callout_thesis_failure",
+                "claim_callout_thesis_job",
+                "persist_callout_thesis_failure",
+            ],
+        )
+        connection = self._open_database()
+        try:
+            status, attempts, last_error = connection.execute(
+                """SELECT status,attempts,last_error FROM callout_thesis_jobs
+                WHERE callout_id=7"""
+            ).fetchone()
+            narrative_status = connection.execute(
+                "SELECT narrative_status FROM automatic_callouts WHERE id=7"
+            ).fetchone()[0]
+        finally:
+            connection.close()
+        self.assertEqual((status, attempts), ("failed", 2))
+        self.assertIn("SocialAnalysisError", last_error)
+        self.assertIn("synthetic provider failure", last_error)
+        self.assertEqual(narrative_status, "failed")
+        with patch.object(
+            callouts, "_open_database", side_effect=self._open_database
+        ):
+            updates = callouts.get_pending_callout_thesis_message_updates()
+        self.assertEqual(len(updates), 1)
+
+    def test_saved_groq_cooldown_defers_thesis_without_consuming_attempt(self):
+        self._mark_sent()
+        future = (datetime.now(UTC) + timedelta(minutes=2)).isoformat()
+        with patch.dict(os.environ, {"GROQ_API_KEY": "key"}, clear=True):
+            selected_key_id = key_id("key")
+        connection = self._open_database()
+        try:
+            connection.execute(
+                """INSERT INTO groq_model_quota_state
+                (key_id,model,cooldown_until,remaining_tokens,updated_at)
+                VALUES (?, ?, ?,0,?)""",
+                (
+                    selected_key_id,
+                    callouts.configured_groq_models()[1],
+                    future,
+                    callouts._now(),
+                ),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        with (
+            patch.object(callouts, "_open_database", side_effect=self._open_database),
+            patch.object(callouts, "configured_groq_api_keys", return_value=("key",)),
+            patch.dict(os.environ, {"GROQ_API_KEY": "key"}, clear=True),
+            patch.object(
+                callouts,
+                "generate_token_thesis",
+                return_value={"status": "generated", "thesis": "Test thesis."},
+            ) as generate,
+        ):
+            self.assertEqual(callouts.process_next_callout_thesis_job(), 7)
+            generate.assert_not_called()
+        connection = self._open_database()
+        try:
+            status, attempts, next_attempt_at, result_json = connection.execute(
+                """SELECT status,attempts,next_attempt_at,result_json
+                FROM callout_thesis_jobs WHERE callout_id=7"""
+            ).fetchone()
+            self.assertEqual(status, "retry")
+            self.assertEqual(attempts, 0)
+            self.assertGreater(
+                datetime.fromisoformat(next_attempt_at), datetime.now(UTC)
+            )
+            self.assertIsNone(result_json)
+        finally:
+            connection.close()
+
+    def test_thesis_reuses_saved_social_evidence_without_second_analysis(self):
+        self._mark_sent()
+        with (
+            patch.object(callouts, "_open_database", side_effect=self._open_database),
+            patch.object(callouts, "configured_groq_api_keys", return_value=("key",)),
+            patch.dict(os.environ, {"GROQ_API_KEY": "key"}, clear=True),
+            patch.object(
+                callouts,
+                "generate_token_thesis",
+                return_value={"status": "generated", "thesis": "Test thesis."},
+            ) as generate,
+        ):
+            self.assertEqual(callouts.process_next_callout_thesis_job(), 7)
+            generate.assert_called_once()
+            self.assertEqual(
+                generate.call_args.kwargs["external_social_evidence"]["posts"][0]["post_id"],
+                "1234567890123456789",
+            )
+
+        connection = self._open_database()
+        try:
+            status, attempts, next_attempt_at, result_json = connection.execute(
+                "SELECT status,attempts,next_attempt_at,result_json FROM callout_thesis_jobs WHERE callout_id=7"
+            ).fetchone()
+            self.assertEqual(status, "completed")
+            self.assertEqual(attempts, 1)
+            self.assertIsNone(next_attempt_at)
+            self.assertEqual(json.loads(result_json)["thesis"], "Test thesis.")
         finally:
             connection.close()
 

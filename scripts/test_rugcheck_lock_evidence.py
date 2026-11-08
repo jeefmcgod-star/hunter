@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from app import rugcheck_logger
+from app.db import run_write_transaction
 from app.mint_authority import _base58_encode
 
 
@@ -50,8 +51,7 @@ class RugCheckLockEvidenceTests(unittest.TestCase):
         self.connection = sqlite3.connect(self.db_path)
         self.connection.row_factory = sqlite3.Row
         with patch("app.rugcheck_logger.DB_PATH", self.db_path):
-            setup = rugcheck_logger.open_database()
-            setup.close()
+            rugcheck_logger.initialize_schema()
         self.mint = _key(1)
         self.pool = _key(2)
         self.quote_mint = _key(3)
@@ -118,10 +118,14 @@ class RugCheckLockEvidenceTests(unittest.TestCase):
         with patch("app.rugcheck_logger.DB_PATH", self.db_path):
             connection = rugcheck_logger.open_database()
         try:
-            connection.execute(
-                rugcheck_logger.INSERT_SECURITY_OBSERVATION, row
+            run_write_transaction(
+                connection,
+                "insert_test_security_observation",
+                lambda: connection.execute(
+                    rugcheck_logger.INSERT_SECURITY_OBSERVATION, row
+                ),
+                component="test",
             )
-            connection.commit()
         finally:
             connection.close()
 
@@ -319,7 +323,14 @@ class RugCheckLockEvidenceTests(unittest.TestCase):
             CREATE TABLE snapshots (
                 id INTEGER PRIMARY KEY, mint TEXT, ts TEXT, liquidity_usd REAL,
                 market_cap_usd REAL, buys_h24 INTEGER, sells_h24 INTEGER,
-                found INTEGER, pair_address TEXT
+                found INTEGER, pair_address TEXT, market_source TEXT,
+                market_source_ts TEXT,
+                pairing_status TEXT, target_token_mint TEXT
+            );
+            CREATE TABLE token_lifecycle_observations (
+                snapshot_id INTEGER, mint TEXT, launchpad TEXT, status TEXT,
+                observed_at TEXT, source TEXT, migration_signature TEXT,
+                destination_pool TEXT, evidence_json TEXT
             );
         """)
         self.connection.execute(
@@ -328,9 +339,29 @@ class RugCheckLockEvidenceTests(unittest.TestCase):
         )
         self.connection.execute(
             """INSERT INTO snapshots
-            (id,mint,ts,liquidity_usd,market_cap_usd,buys_h24,sells_h24,found,pair_address)
-            VALUES (1,?,?,?,?,?,?,1,?)""",
-            (self.mint, self.now, 10.0, 100.0, 1, 1, self.pool),
+            (id,mint,ts,liquidity_usd,market_cap_usd,buys_h24,sells_h24,
+             found,pair_address,market_source,market_source_ts,pairing_status,
+             target_token_mint)
+            VALUES (1,?,?,?,?,?,?,1,?,'solana_tracker',?,
+                    'verified_exact_mint',?)""",
+            (
+                self.mint, self.now, 10.0, 30_000.0, 1, 1,
+                self.pool, self.now, self.mint,
+            ),
+        )
+        signature = "migration-signature"
+        evidence = {
+            "pumpportal_migration_event": True,
+            "event": {
+                "txType": "migrate", "mint": self.mint,
+                "signature": signature, "pool": self.pool,
+            },
+            "received_at": self.now,
+        }
+        self.connection.execute(
+            """INSERT INTO token_lifecycle_observations
+            VALUES (1,?,'pump.fun','MIGRATED_CONFIRMED',?,'pumpportal',?,?,?)""",
+            (self.mint, self.now, signature, self.pool, json.dumps(evidence)),
         )
         candidates = rugcheck_logger.select_candidates(self.connection, [])
         self.assertEqual(len(candidates), 1)
@@ -614,6 +645,9 @@ class RugCheckLockEvidenceTests(unittest.TestCase):
             legacy.commit()
         finally:
             legacy.close()
+
+        with patch("app.rugcheck_logger.DB_PATH", legacy_path):
+            rugcheck_logger.initialize_schema()
 
         with patch("app.rugcheck_logger.DB_PATH", legacy_path):
             connection = rugcheck_logger.open_database()
