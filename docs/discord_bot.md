@@ -48,15 +48,17 @@ advisory writer lock.
 PumpPortal is subscribed only to `subscribeMigration`; Hunter performs no
 Almost Bonded, bonding-curve, token-creation subscription, or per-token trade
 tracking. Only messages marked `txType=migrate` enter the active pipeline.
-Migration payloads are durably spooled before database persistence, including
-messages with diagnostic fields or unfamiliar nonempty pool labels. Unknown
-pool labels remain stored but cannot be associated with a market or called out
-until supported. PumpPortal does not provide a replay guarantee, so this
-protects events Hunter receives, not events missed during a feed outage. The
-websocket reconnects with bounded backoff. Existing creation-event records may
-still provide verified age context for already-migrated candidates; they
-cannot create candidates or qualify callouts. Historical creation and
-curve-tracking tables may remain in the database.
+Migration payloads are durably spooled on the receive thread before any
+database work; an independent persistence worker replays them until committed.
+This keeps SQLite contention and reconciliation from blocking WebSocket intake.
+Messages with diagnostic fields or unfamiliar nonempty pool labels are still
+spooled. Unknown pool labels remain stored but cannot be associated with a
+market or called out until supported. PumpPortal does not provide a replay
+guarantee, so this protects events Hunter receives, not events missed during a
+feed outage. The websocket reconnects with bounded backoff. Existing
+creation-event records may still provide verified age context for
+already-migrated candidates; they cannot create candidates or qualify callouts.
+Historical creation and curve-tracking tables may remain in the database.
 
 Solana Tracker `/tokens/latest` discovery and pre-migration sampling are
 disabled. After a validated PumpPortal migration passes fresh RugCheck,

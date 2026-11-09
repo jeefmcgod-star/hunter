@@ -2,12 +2,14 @@ import json
 import hashlib
 import logging
 import os
+import queue
 import random
 import re
 import sqlite3
 import socket
 import tempfile
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote, urlencode
@@ -29,6 +31,7 @@ ERROR_LOG_PATH = ROOT / "logs" / "pumpportal_errors.log"
 EVENT_SPOOL_PATH = ROOT / "data" / "pumpportal_migration_spool"
 WEBSOCKET_BASE_URL = "wss://pumpportal.fun/api/data"
 MAX_EVENT_BYTES = 2 * 1024 * 1024
+SUBSCRIPTION_ACK_TIMEOUT_SECONDS = 15
 
 LOGGER = logging.getLogger(__name__)
 
@@ -227,6 +230,10 @@ class PumpPortalMigrationWorker:
         self._dns_backoff_seconds = 2.0
         self._start_lock = threading.Lock()
         self.spool_path = EVENT_SPOOL_PATH
+        self._persistence_queue = queue.Queue()
+        self._persistence_wakeup = threading.Event()
+        self._persistence_stop = threading.Event()
+        self.persistence_thread = None
 
     @property
     def enabled(self):
@@ -265,7 +272,7 @@ class PumpPortalMigrationWorker:
             if self.thread is not None and self.thread.is_alive():
                 return
             self.thread = threading.Thread(
-                target=self._run,
+                target=self._run_supervised,
                 name="pumpportal-migrations",
             )
             self.thread.start()
@@ -714,12 +721,36 @@ class PumpPortalMigrationWorker:
                 temporary.unlink()
         return target
 
+    def _recover_interrupted_spool_writes(self):
+        try:
+            paths = sorted(self.spool_path.glob("*.tmp"))
+        except OSError:
+            LOGGER.exception("PumpPortal temporary spool files could not be listed.")
+            return
+        for path in paths:
+            try:
+                with path.open("r", encoding="utf-8") as spool_file:
+                    message = json.load(spool_file)
+                if (
+                    not isinstance(message, dict)
+                    or str(message.get("txType", "")).strip().casefold()
+                    != "migrate"
+                ):
+                    raise ValueError("Temporary spool file is not a migration event.")
+                self._spool_event(message)
+            except (OSError, ValueError, RuntimeError):
+                LOGGER.exception(
+                    "PumpPortal interrupted spool write could not be recovered; "
+                    "retaining %s",
+                    path,
+                )
+                continue
+            self._remove_spooled_event(path)
+
     def _replay_spooled_events(self, connection):
         """Replay spool files and remove each only after its DB commit."""
         try:
-            paths = sorted(
-                (*self.spool_path.glob("*.json"), *self.spool_path.glob("*.tmp"))
-            )
+            paths = sorted(self.spool_path.glob("*.json"))
         except OSError:
             LOGGER.exception("PumpPortal event spool could not be listed.")
             return
@@ -743,8 +774,15 @@ class PumpPortalMigrationWorker:
                     and str(message.get("txType", "")).strip().casefold()
                     == "migrate"
                 ):
-                    self._persist_event(connection, message)
+                    inserted = self._persist_event(connection, message)
                     self._reconcile_received_migrations(connection)
+                    event = parse_migration_event(message)
+                    if event is not None and inserted:
+                        LOGGER.info(
+                            "PumpPortal migration durably recorded mint=%s "
+                            "signature=%s pool=%s",
+                            event["mint"], event["signature"], event["pool"],
+                        )
                 elif (
                     isinstance(message, dict)
                     and str(message.get("txType", "")).strip().casefold()
@@ -829,6 +867,65 @@ class PumpPortalMigrationWorker:
             )
         return inserted
 
+    def _queue_received_event(self, message):
+        self._spool_event(message)
+        self._persistence_wakeup.set()
+
+    def _queue_connection_event(self, event_type, error=None):
+        self._persistence_queue.put((event_type, error))
+        self._persistence_wakeup.set()
+
+    def _persist_spooled_events(self):
+        connection = None
+        try:
+            while True:
+                stopping = self._persistence_stop.is_set()
+                if connection is None:
+                    try:
+                        connection = connect_database(self.db_path)
+                        connection.row_factory = sqlite3.Row
+                    except Exception:
+                        LOGGER.exception(
+                            "PumpPortal persistence worker could not open the database."
+                        )
+                        if stopping:
+                            return
+                        self._persistence_wakeup.wait(1)
+                        self._persistence_wakeup.clear()
+                        continue
+
+                try:
+                    self._replay_spooled_events(connection)
+                    while True:
+                        try:
+                            event_type, error = self._persistence_queue.get_nowait()
+                        except queue.Empty:
+                            break
+                        try:
+                            self._record_connection_event(
+                                connection, event_type, error
+                            )
+                        except sqlite3.Error:
+                            LOGGER.exception(
+                                "PumpPortal connection telemetry write failed."
+                            )
+                            if connection.in_transaction:
+                                connection.rollback()
+                            self._persistence_queue.put((event_type, error))
+                            break
+                except Exception:
+                    LOGGER.exception(
+                        "PumpPortal persistence pass failed; queued events retained."
+                    )
+
+                if stopping:
+                    break
+                self._persistence_wakeup.wait(1)
+                self._persistence_wakeup.clear()
+        finally:
+            if connection is not None:
+                connection.close()
+
     def _record_connection_event(
         self, connection, event_type, error=None,
     ):
@@ -859,15 +956,33 @@ class PumpPortalMigrationWorker:
             return "subscribeMigration"
         return None
 
+    def _run_supervised(self):
+        delay = 2.0
+        while not self.stop_event.is_set():
+            self._run()
+            if self.stop_event.is_set():
+                break
+            retry_after = delay + random.uniform(0, delay * 0.25)
+            LOGGER.error(
+                "PumpPortal migration worker exited unexpectedly; "
+                "restarting in %.1fs.",
+                retry_after,
+            )
+            self.stop_event.wait(retry_after)
+            delay = min(delay * 2, 60.0)
+
     def _run(self):
-        connection = None
+        self._recover_interrupted_spool_writes()
+        self._persistence_stop.clear()
+        self.persistence_thread = threading.Thread(
+            target=self._persist_spooled_events,
+            name="pumpportal-event-persistence",
+            daemon=True,
+        )
+        self.persistence_thread.start()
         try:
             while not self.stop_event.is_set():
                 try:
-                    if connection is None:
-                        connection = connect_database(self.db_path)
-                        connection.row_factory = sqlite3.Row
-                    self._replay_spooled_events(connection)
                     uri = pumpportal_websocket_url(self.api_key)
                     with websocket_connect(
                         uri,
@@ -887,12 +1002,22 @@ class PumpPortalMigrationWorker:
                         # would collect pre-migration activity.
                         subscriptions = ("subscribeMigration",)
                         websocket.send(json.dumps({"method": "subscribeMigration"}))
+                        subscription_started = time.monotonic()
                         acknowledged = set()
                         connected_recorded = False
                         while not self.stop_event.is_set():
                             try:
                                 raw_message = websocket.recv(timeout=1)
                             except TimeoutError:
+                                if (
+                                    not connected_recorded
+                                    and time.monotonic() - subscription_started
+                                    >= SUBSCRIPTION_ACK_TIMEOUT_SECONDS
+                                ):
+                                    raise RuntimeError(
+                                        "PumpPortal migration subscription was "
+                                        "not acknowledged before the timeout."
+                                    )
                                 continue
                             try:
                                 message = json.loads(raw_message)
@@ -936,14 +1061,7 @@ class PumpPortalMigrationWorker:
                                     acknowledged.add(name)
                                     LOGGER.info("PumpPortal subscription accepted: %s", name)
                                 if all(item in acknowledged for item in subscriptions) and not connected_recorded:
-                                    try:
-                                        self._record_connection_event(
-                                            connection, "connected"
-                                        )
-                                    except sqlite3.Error:
-                                        LOGGER.exception(
-                                        "PumpPortal subscription telemetry write failed."
-                                        )
+                                    self._queue_connection_event("connected")
                                     self._backoff_seconds = 2.0
                                     self._dns_backoff_seconds = 2.0
                                     connected_recorded = True
@@ -954,34 +1072,37 @@ class PumpPortalMigrationWorker:
                                 continue
                             if category == "migration":
                                 try:
-                                    self._persist_received_event(connection, message)
-                                    event = parse_migration_event(message)
-                                except sqlite3.Error:
+                                    self._queue_received_event(message)
+                                except (OSError, RuntimeError):
                                     LOGGER.exception(
-                                        "PumpPortal migration DB write failed; "
-                                        "durable spool retained for replay."
+                                        "PumpPortal migration could not be durably "
+                                        "spooled; reconnecting to retry intake."
+                                    )
+                                    raise
+                                event = parse_migration_event(message)
+                                if event is None:
+                                    LOGGER.warning(
+                                        "PumpPortal migration-shaped message was "
+                                        "durably spooled but failed validation."
+                                    )
+                                else:
+                                    if not connected_recorded:
+                                        self._queue_connection_event("connected")
+                                        connected_recorded = True
+                                        self._backoff_seconds = 2.0
+                                        self._dns_backoff_seconds = 2.0
+                                    LOGGER.info(
+                                        "PumpPortal migration durably spooled "
+                                        "mint=%s signature=%s pool=%s",
+                                        event["mint"], event["signature"],
+                                        event["pool"],
                                     )
                             elif category == "other":
                                 LOGGER.debug("Ignoring unclassified PumpPortal message: %r", message)
                 except Exception as error:
                     if self.stop_event.is_set():
                         break
-                    if connection is not None and connection.in_transaction:
-                        try:
-                            connection.rollback()
-                        except sqlite3.Error:
-                            connection.close()
-                            connection = None
-                    if connection is not None:
-                        try:
-                            self._record_connection_event(
-                                connection, "disconnected", error
-                            )
-                        except sqlite3.Error:
-                            LOGGER.exception(
-                                "PumpPortal disconnect telemetry write failed; "
-                                "reconnect will continue."
-                            )
+                    self._queue_connection_event("disconnected", error)
                     if isinstance(error, socket.gaierror):
                         delay = min(self._dns_backoff_seconds, 4.0)
                         retry_after = delay + random.uniform(0, delay * 0.25)
@@ -1002,8 +1123,14 @@ class PumpPortalMigrationWorker:
                 f"({type(error).__name__}): {self._redact(error)}"
             )
         finally:
-            if connection is not None:
-                connection.close()
+            self._persistence_stop.set()
+            self._persistence_wakeup.set()
+            self.persistence_thread.join(timeout=10)
+            if self.persistence_thread.is_alive():
+                LOGGER.error(
+                    "PumpPortal persistence worker did not stop; "
+                    "uncommitted migrations remain in the durable spool."
+                )
 
     def _redact(self, error):
         message = str(error)

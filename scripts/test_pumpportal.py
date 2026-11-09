@@ -573,6 +573,79 @@ class PumpPortalMigrationTests(unittest.TestCase):
             finally:
                 connection.close()
 
+    def test_database_persistence_cannot_block_migration_socket_intake(self):
+        first_event = self._event(signature="queued-migration-1")
+        second_event = self._event(signature="queued-migration-2")
+        persistence_started = threading.Event()
+        release_persistence = threading.Event()
+        spool_count_while_blocked = []
+        worker = self.worker
+
+        class FakeSocket:
+            def __init__(self):
+                self.messages = iter((
+                    json.dumps({"message": "Successfully subscribed to migration events."}),
+                    json.dumps(first_event),
+                    json.dumps(second_event),
+                ))
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def send(self, _message):
+                return None
+
+            def recv(self, timeout):
+                try:
+                    return next(self.messages)
+                except StopIteration:
+                    persistence_started.wait(timeout=2)
+                    spool_count_while_blocked.append(
+                        len(list(worker.spool_path.glob("*.json")))
+                    )
+                    release_persistence.set()
+                    worker.stop_event.set()
+                    raise TimeoutError
+
+        class FakeSocketContext:
+            def __enter__(self):
+                return FakeSocket()
+
+            def __exit__(self, *_args):
+                return False
+
+        def blocked_persist(connection, message):
+            persistence_started.set()
+            release_persistence.wait(timeout=5)
+            return original_persist(connection, message)
+
+        with tempfile.TemporaryDirectory() as directory:
+            self.worker.db_path = Path(directory) / "hunter.db"
+            self.worker.spool_path = Path(directory) / "spool"
+            original_persist = self.worker._persist_event
+            with patch(
+                "app.pumpportal.websocket_connect",
+                return_value=FakeSocketContext(),
+            ), patch.object(
+                self.worker, "_persist_event", side_effect=blocked_persist
+            ), patch.object(self.worker, "_log_error"):
+                self.worker._run()
+
+            self.assertEqual(spool_count_while_blocked, [2])
+            connection = sqlite3.connect(self.worker.db_path)
+            try:
+                self.assertEqual(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM pumpportal_migration_event_inbox"
+                    ).fetchone()[0],
+                    2,
+                )
+            finally:
+                connection.close()
+
     def test_disconnect_telemetry_lock_does_not_stop_reconnect_loop(self):
         class FakeSocket:
             def __init__(self, index, stop_event):
@@ -626,6 +699,76 @@ class PumpPortalMigrationTests(unittest.TestCase):
                             self.worker._run()
             self.assertEqual(len(calls), 2)
 
+    def test_missing_subscription_ack_forces_reconnect(self):
+        calls = []
+
+        class FakeSocket:
+            def __init__(self, stop_on_receive):
+                self.stop_on_receive = stop_on_receive
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def send(self, _message):
+                return None
+
+            def recv(self, timeout):
+                if self.stop_on_receive:
+                    self.worker.stop_event.set()
+                raise TimeoutError
+
+        class FakeSocketContext:
+            def __init__(self, socket):
+                self.socket = socket
+
+            def __enter__(self):
+                return self.socket
+
+            def __exit__(self, *_args):
+                return False
+
+        with tempfile.TemporaryDirectory() as directory:
+            self.worker.db_path = Path(directory) / "hunter.db"
+
+            def fake_connect(*_args, **_kwargs):
+                calls.append(1)
+                socket = FakeSocket(stop_on_receive=len(calls) == 2)
+                socket.worker = self.worker
+                return FakeSocketContext(socket)
+
+            with patch(
+                "app.pumpportal.websocket_connect", side_effect=fake_connect
+            ), patch(
+                "app.pumpportal.SUBSCRIPTION_ACK_TIMEOUT_SECONDS", 0
+            ), patch.object(self.worker, "_log_error") as log_error, patch.object(
+                self.worker.stop_event, "wait", return_value=False
+            ):
+                self.worker._run()
+
+            self.assertEqual(len(calls), 2)
+            self.assertTrue(any(
+                "not acknowledged" in str(call.args[0]).lower()
+                for call in log_error.call_args_list
+            ))
+
+    def test_supervisor_restarts_worker_after_unexpected_exit(self):
+        calls = []
+
+        def unexpected_exit():
+            calls.append(1)
+            if len(calls) == 2:
+                self.worker.stop_event.set()
+
+        with patch.object(self.worker, "_run", side_effect=unexpected_exit), patch.object(
+            self.worker.stop_event, "wait", return_value=False
+        ):
+            self.worker._run_supervised()
+
+        self.assertEqual(len(calls), 2)
+
     def test_locked_event_is_spooled_and_replayed_after_restart(self):
         with tempfile.TemporaryDirectory() as directory:
             self.worker.db_path = Path(directory) / "hunter.db"
@@ -678,8 +821,15 @@ class PumpPortalMigrationTests(unittest.TestCase):
             staged = restarted_worker._spool_event(event)
             interrupted_write = staged.with_suffix(".tmp")
             staged.replace(interrupted_write)
+            restarted_worker._recover_interrupted_spool_writes()
             restarted_worker._replay_spooled_events(connection)
             self.assertEqual(list(self.worker.spool_path.glob("*.tmp")), [])
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM pumpportal_migration_event_inbox"
+                ).fetchone()[0],
+                1,
+            )
             connection.close()
 
     def test_spool_file_is_retained_when_replay_database_write_fails(self):
