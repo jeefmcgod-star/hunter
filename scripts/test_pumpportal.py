@@ -80,10 +80,16 @@ class PumpPortalMigrationTests(unittest.TestCase):
         self.assertIsNone(parse_migration_event({"message": "subscribed"}))
         self.assertIsNone(parse_migration_event(self._event(txType="create")))
         self.assertIsNone(parse_migration_event(self._event(mint="not-a-mint")))
-        self.assertIsNone(parse_migration_event(self._event(pool="not-a-pool")))
+        self.assertIsNone(parse_migration_event(self._event(pool="")))
+        self.assertIsNone(parse_migration_event(self._event(pool=None)))
         parsed_pump_amm = parse_migration_event(self._event(pool="pump-amm"))
         self.assertIsNotNone(parsed_pump_amm)
         self.assertEqual(parsed_pump_amm["pool"], "pump-amm")
+        parsed_new_pool = parse_migration_event(self._event(pool="new-provider-pool"))
+        self.assertIsNotNone(parsed_new_pool)
+        self.assertEqual(parsed_new_pool["pool"], "new-provider-pool")
+        parsed_case_variant = parse_migration_event(self._event(txType=" Migrate "))
+        self.assertIsNotNone(parsed_case_variant)
         self.assertIsNone(parse_migration_event(self._event(signature="")))
 
     def test_websocket_url_encodes_api_key_as_query_parameter(self):
@@ -451,17 +457,18 @@ class PumpPortalMigrationTests(unittest.TestCase):
             "pumpportal_migration_evidence",
         )
 
-    def test_malformed_migration_payload_is_persisted_but_never_verified(self):
-        malformed = self._event(pool="not-a-pool")
-        self.assertTrue(self.worker._persist_event(self.connection, malformed))
+    def test_unknown_migration_pool_is_retained_but_never_verified(self):
+        unknown_pool = self._event(pool="new-provider-pool")
+        self.assertTrue(self.worker._persist_event(self.connection, unknown_pool))
+        self.assertTrue(
+            self.worker.reconcile_pending_events(self.connection)
+        )
         row = self.connection.execute(
             """SELECT processing_status,processing_error
             FROM pumpportal_migration_event_inbox WHERE event_id=?""",
             (SIGNATURE,),
         ).fetchone()
-        self.assertEqual(row[0], "rejected_invalid_event")
-        self.assertTrue(row[1])
-        self.assertFalse(self.worker.reconcile_pending_events(self.connection))
+        self.assertEqual(row, ("pending", "waiting_for_market_snapshot"))
         self.assertEqual(
             self.connection.execute(
                 "SELECT COUNT(*) FROM token_lifecycle_observations"
@@ -470,7 +477,10 @@ class PumpPortalMigrationTests(unittest.TestCase):
         )
 
     def test_run_reconnects_and_records_connection_gap(self):
-        migration_event = self._event(signature="migration-from-stream")
+        migration_event = self._event(
+            signature="migration-from-stream",
+            errors="provider diagnostic attached to the event",
+        )
         sent_methods = []
 
         class FakeSocket:
@@ -708,6 +718,26 @@ class PumpPortalMigrationTests(unittest.TestCase):
                 self.worker._replay_spooled_events(self.connection)
             self.assertEqual(len(list(self.worker.spool_path.glob("*.json"))), 1)
 
+    def test_unknown_pool_migration_spool_replays_into_inbox(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.worker.spool_path = Path(directory) / "spool"
+            event = self._event(
+                pool="new-provider-pool",
+                signature="unknown-pool-spool-signature",
+            )
+            self.worker._spool_event(event)
+            self.worker._replay_spooled_events(self.connection)
+
+            row = self.connection.execute(
+                """SELECT pool,processing_status FROM
+                pumpportal_migration_event_inbox WHERE event_id=?""",
+                ("unknown-pool-spool-signature",),
+            ).fetchone()
+            self.assertEqual(row, ("new-provider-pool", "pending"))
+            self.assertEqual(
+                list(self.worker.spool_path.glob("*.json")), []
+            )
+
     def test_token_creation_event_is_saved_as_candidate_and_inbox_evidence(self):
         initialize_pumpportal_schema(self.connection)
         event = {
@@ -745,6 +775,20 @@ class PumpPortalMigrationTests(unittest.TestCase):
         self.assertEqual(
             classify_pumpportal_message({"error": "subscription denied"}),
             "error",
+        )
+        self.assertEqual(
+            classify_pumpportal_message({
+                **self._event(),
+                "errors": "optional provider diagnostic",
+            }),
+            "migration",
+        )
+        self.assertEqual(
+            classify_pumpportal_message({
+                **self._event(txType=" MIGRATE "),
+                "type": "error",
+            }),
+            "migration",
         )
         self.assertEqual(
             classify_pumpportal_message(

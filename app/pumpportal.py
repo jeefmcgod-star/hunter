@@ -96,7 +96,10 @@ def _snapshot_market_matches_protocol(actual_market, expected_market):
 
 
 def parse_migration_event(message):
-    if not isinstance(message, dict) or message.get("txType") != "migrate":
+    if (
+        not isinstance(message, dict)
+        or str(message.get("txType", "")).strip().casefold() != "migrate"
+    ):
         return None
     mint = message.get("mint")
     signature = message.get("signature")
@@ -105,7 +108,8 @@ def parse_migration_event(message):
         not is_solana_public_key(mint)
         or not isinstance(signature, str)
         or not signature.strip()
-        or not is_valid_migration_pool(pool)
+        or not isinstance(pool, str)
+        or not pool.strip()
     ):
         return None
     return {
@@ -172,6 +176,9 @@ def classify_pumpportal_message(message):
     """Classify protocol messages before dispatching token evidence."""
     if not isinstance(message, dict):
         return "invalid"
+    tx_type = str(message.get("txType", "")).strip().casefold()
+    if tx_type == "migrate":
+        return "migration"
     message_type = str(message.get("type", message.get("status", ""))).lower()
     if message_type in {"error", "subscription_error", "failed"}:
         return "error"
@@ -179,11 +186,8 @@ def classify_pumpportal_message(message):
         return "warning"
     if "error" in message or "errors" in message:
         return "error"
-    tx_type = message.get("txType")
     if tx_type == "create":
         return "token_creation"
-    if tx_type == "migrate":
-        return "migration"
     if tx_type in {"buy", "sell"} and parse_token_trade_event(message):
         return "token_trade"
     text = str(message.get("message", "")).lower()
@@ -697,7 +701,10 @@ class PumpPortalMigrationWorker:
         return True
 
     def _persist_event(self, connection, message):
-        if not isinstance(message, dict) or message.get("txType") != "migrate":
+        if (
+            not isinstance(message, dict)
+            or str(message.get("txType", "")).strip().casefold() != "migrate"
+        ):
             return False
         event = parse_migration_event(message)
         received_at = utc_now()
@@ -879,7 +886,11 @@ class PumpPortalMigrationWorker:
                     # Keep compatibility with migration spool files written by
                     # earlier Hunter versions.
                     message = payload
-                if parse_migration_event(message) is not None:
+                if (
+                    isinstance(message, dict)
+                    and str(message.get("txType", "")).strip().casefold()
+                    == "migrate"
+                ):
                     self._persist_event(connection, message)
                     self._reconcile_received_migrations(connection)
                 elif parse_token_creation_event(message) is not None:
