@@ -21,6 +21,7 @@ class CalloutRewardDisplayTests(unittest.TestCase):
             "decision_features_json": "{}",
             "assessment_json": (
                 '{"groq_post_callout_thesis":{"status":"generated",'
+                '"social_evidence":{"posts":[{"post_id":"x-post:123"}]},'
                 '"analysis":{"confidence":{"level":"medium"},'
                 '"positive_points":['
                 '{"text":"The project describes a creator tool."},'
@@ -32,10 +33,32 @@ class CalloutRewardDisplayTests(unittest.TestCase):
         thesis_field = next(
             field for field in embed.fields if field.name == "Thesis"
         )
+        self.assertIn("**Social read**", thesis_field.value)
+        self.assertIn("> The project describes a creator tool.", thesis_field.value)
         self.assertIn("The project describes a creator tool.", thesis_field.value)
         self.assertIn("Posts explain its intended use.", thesis_field.value)
         self.assertNotIn("third sentence", thesis_field.value)
         self.assertNotIn("Downside:", thesis_field.value)
+
+    def test_unavailable_social_evidence_is_explained_in_thesis(self):
+        embed = _callout_embed({
+            "mint": "ExampleMintAddress",
+            "decision_features_json": "{}",
+            "assessment_json": (
+                '{"groq_post_callout_thesis":{"status":"generated",'
+                '"social_evidence":{"posts":[],"x_source":'
+                '{"failure_reason":"timeout"}},'
+                '"analysis":{"social_evidence_status":'
+                '"no usable token-specific social evidence was found",'
+                '"positive_points":['
+                '{"text":"The provider description says this is a creator tool."},'
+                '{"text":"No usable token-specific social evidence was found."}]}}}'
+            ),
+        })
+        thesis_field = next(field for field in embed.fields if field.name == "Thesis")
+        self.assertIn("**Token context**", thesis_field.value)
+        self.assertIn("X post retrieval timed out", thesis_field.value)
+        self.assertNotIn("No usable token-specific social evidence was found.", thesis_field.value)
 
     def test_token_art_is_shown_as_large_embed_image(self):
         image_url = "https://cdn.example/token.png"

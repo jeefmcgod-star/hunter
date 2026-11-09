@@ -950,6 +950,91 @@ def _effective_eligibility_check_status(check):
     return status
 
 
+def _explicit_eligibility_failures(checks):
+    failures = []
+    for name, item in checks.items():
+        if not isinstance(item, dict):
+            continue
+        if item.get("status") == "FAIL":
+            failures.append(name)
+        criteria = item.get("criteria")
+        if isinstance(criteria, dict):
+            failures.extend(
+                f"{name}.{criterion_name}"
+                for criterion_name, criterion in criteria.items()
+                if isinstance(criterion, dict)
+                and criterion.get("status") == "FAIL"
+            )
+    return failures
+
+
+def _discard_failed_migration(connection, snapshot, stage, checks):
+    if (
+        stage != "post-migration"
+    ):
+        return
+    pairing = checks.get("exact_mint_pairing")
+    if not isinstance(pairing, dict) or pairing.get("status") != "PASS":
+        return
+    mint = snapshot.get("mint")
+    signature = snapshot.get("lifecycle_migration_signature")
+    failures = _explicit_eligibility_failures(checks)
+    if (
+        not isinstance(mint, str)
+        or not isinstance(signature, str)
+        or not signature
+        or not failures
+    ):
+        return
+    event = connection.execute(
+        """SELECT pp.event_id
+        FROM pumpportal_migration_event_inbox pp
+        JOIN migration_enrichment_jobs j ON j.event_id=pp.event_id
+        WHERE pp.mint=? AND pp.signature=?
+          AND pp.processing_status IN ('pending','associated')
+          AND j.callout_delivered_at IS NULL
+        ORDER BY datetime(pp.received_at) DESC,pp.event_id DESC LIMIT 1""",
+        (mint, signature),
+    ).fetchone()
+    if event is None:
+        return
+    event_id = event[0]
+    timestamp = _now()
+    reason = "Eligibility failed: " + ", ".join(failures)
+    connection.execute(
+        """UPDATE migration_enrichment_jobs
+        SET search_status=CASE WHEN search_status='pending'
+                THEN 'rejected' ELSE search_status END,
+            search_next_attempt_at=CASE WHEN search_status='pending'
+                THEN NULL ELSE search_next_attempt_at END,
+            search_last_error=CASE WHEN search_status='pending'
+                THEN ? ELSE search_last_error END,
+            fee_status=CASE WHEN fee_status='pending'
+                THEN 'skipped_eligibility' ELSE fee_status END,
+            fee_next_attempt_at=CASE WHEN fee_status='pending'
+                THEN NULL ELSE fee_next_attempt_at END,
+            dex_status=CASE WHEN dex_status='pending'
+                THEN 'skipped_eligibility' ELSE dex_status END,
+            dex_next_attempt_at=CASE WHEN dex_status='pending'
+                THEN NULL ELSE dex_next_attempt_at END,
+            holder_status=CASE WHEN holder_status='pending'
+                THEN 'skipped_eligibility' ELSE holder_status END,
+            holder_next_attempt_at=CASE WHEN holder_status='pending'
+                THEN NULL ELSE holder_next_attempt_at END,
+            updated_at=?
+        WHERE event_id=? AND callout_delivered_at IS NULL""",
+        (reason[:500], timestamp, event_id),
+    )
+    connection.execute(
+        """UPDATE pumpportal_migration_event_inbox
+        SET processing_status='rejected_eligibility',
+            processed_at=?,processing_error=?,next_discovery_at=NULL,
+            last_discovery_error=NULL
+        WHERE event_id=? AND processing_status IN ('pending','associated')""",
+        (timestamp, reason[:500], event_id),
+    )
+
+
 def _persist_eligibility_decision(
     connection, snapshot, stage, checks, *, decision_status=None
 ):
@@ -994,6 +1079,7 @@ def _persist_eligibility_decision(
                 _json(checks), evaluated_at,
             ),
         )
+        _discard_failed_migration(connection, snapshot, stage, checks)
         connection.execute(
             """UPDATE migration_enrichment_jobs
             SET eligibility_evaluated_at=?,
@@ -1116,6 +1202,8 @@ def _persist_groq_gate_decision(connection, snapshot, stage, gate):
                 _json(checks), _now(),
             ),
         )
+        if gate_status == "FAIL":
+            _discard_failed_migration(connection, snapshot, stage, checks)
 
     run_write_transaction(
         connection,
@@ -1939,7 +2027,7 @@ def _migration_search_fee_gate(connection, snapshot):
         }
     row = connection.execute(
         """SELECT j.search_status,j.search_fee_total,
-                  j.search_data_received_at
+                  j.search_data_received_at,pp.processing_status
         FROM migration_enrichment_jobs j
         JOIN pumpportal_migration_event_inbox pp
           ON pp.event_id=j.event_id AND pp.signature=?
@@ -1952,6 +2040,11 @@ def _migration_search_fee_gate(connection, snapshot):
         return {
             "status": "UNSUPPORTED",
             "reason": "verified_pumpportal_migration_search_missing",
+        }
+    if str(row["processing_status"]).startswith("rejected"):
+        return {
+            "status": "FAIL",
+            "reason": "pumpportal_migration_event_rejected",
         }
     fee_total = _number(row["search_fee_total"])
     observed_at = _profile_time(row["search_data_received_at"])
@@ -4071,7 +4164,8 @@ def process_next_callout_thesis_job():
                 (attempt, lease_until, now_text, callout_id),
             )
             callout = connection.execute(
-                """SELECT mint,snapshot_id,assessment_json,decision_features_json,
+                """SELECT mint,snapshot_id,callout_ts,assessment_json,
+                    decision_features_json,
                     EXISTS (
                         SELECT 1 FROM callout_eligibility_decisions d
                         WHERE d.snapshot_id=automatic_callouts.snapshot_id
@@ -4194,6 +4288,31 @@ def process_next_callout_thesis_job():
             x_social_evidence = stored_assessment.get("x_social_evidence")
             if not isinstance(x_social_evidence, dict):
                 x_social_evidence = stored_features.get("x_social_evidence")
+            if (
+                isinstance(x_social_evidence, dict)
+                and x_social_evidence.get("status") != "available"
+                and x_social_evidence.get("failure_reason")
+                in {"timeout", "deadline_exceeded"}
+            ):
+                retry_evidence = _collect_callout_x_social_evidence(
+                    connection, callout["mint"], callout["callout_ts"]
+                )
+                if retry_evidence.get("status") == "available":
+                    x_social_evidence = retry_evidence
+                    stored_assessment["x_social_evidence"] = retry_evidence
+                    LOGGER.info(
+                        "Recovered X social evidence for post-callout thesis "
+                        "callout_id=%s posts=%s.",
+                        callout_id,
+                        len(retry_evidence.get("posts", [])),
+                    )
+                else:
+                    LOGGER.info(
+                        "Post-callout X social evidence retry remained "
+                        "unavailable callout_id=%s reason=%s.",
+                        callout_id,
+                        retry_evidence.get("failure_reason", "unknown"),
+                    )
             # The final Groq social gate already reviewed this exact X
             # profile/post evidence before the callout. Reuse it here; the
             # single post-callout thesis request generates the narrative and

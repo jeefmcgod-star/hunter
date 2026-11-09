@@ -54,6 +54,98 @@ def observation(minutes, price, pair="selected-pair", snapshot_id=2):
 
 
 class CalloutOutcomeTests(unittest.TestCase):
+    def test_explicit_migration_eligibility_failure_discards_pending_work(self):
+        connection = sqlite3.connect(":memory:")
+        connection.row_factory = sqlite3.Row
+        connection.executescript("""
+            CREATE TABLE callout_eligibility_decisions (
+                snapshot_id INTEGER PRIMARY KEY,mint TEXT,stage TEXT,
+                decision_status TEXT,checks_json TEXT,evaluated_at TEXT
+            );
+            CREATE TABLE migration_enrichment_jobs (
+                event_id TEXT PRIMARY KEY,mint TEXT,event_received_at TEXT,
+                search_fee_total REAL,search_data_received_at TEXT,
+                search_status TEXT,search_next_attempt_at TEXT,
+                search_last_error TEXT,fee_status TEXT,fee_next_attempt_at TEXT,
+                dex_status TEXT,dex_next_attempt_at TEXT,holder_status TEXT,
+                holder_next_attempt_at TEXT,updated_at TEXT,
+                callout_delivered_at TEXT,eligibility_evaluated_at TEXT,
+                eligibility_evaluation_count INTEGER
+            );
+            CREATE TABLE pumpportal_migration_event_inbox (
+                event_id TEXT PRIMARY KEY,mint TEXT,signature TEXT,
+                processing_status TEXT,processed_at TEXT,processing_error TEXT,
+                next_discovery_at TEXT,last_discovery_error TEXT,received_at TEXT
+            );
+            INSERT INTO migration_enrichment_jobs (
+                event_id,mint,event_received_at,search_fee_total,
+                search_data_received_at,search_status,fee_status,dex_status,
+                holder_status,eligibility_evaluation_count
+            ) VALUES (
+                'event-1','mint-1','2026-11-09T12:00:00+00:00',
+                5,'2026-11-09T12:00:01+00:00','pending',
+                'pending','pending','pending',0
+            );
+            INSERT INTO pumpportal_migration_event_inbox (
+                event_id,mint,signature,processing_status,received_at
+            ) VALUES (
+                'event-1','mint-1','signature-1','associated',
+                '2026-11-09T12:00:00+00:00'
+            );
+        """)
+
+        callouts._persist_eligibility_decision(
+            connection,
+            {
+                "id": 1,
+                "mint": "mint-1",
+                "lifecycle_migration_signature": "signature-1",
+            },
+            "post-migration",
+            {
+                "exact_mint_pairing": {"status": "PASS"},
+                "hard_market_cap_minimum": {
+                    "status": "FAIL",
+                    "reason": "market_cap_below_minimum",
+                },
+            },
+        )
+
+        self.assertEqual(
+            connection.execute(
+                "SELECT processing_status FROM pumpportal_migration_event_inbox"
+            ).fetchone()[0],
+            "rejected_eligibility",
+        )
+        self.assertEqual(
+            tuple(connection.execute(
+                """SELECT search_status,fee_status,dex_status,holder_status
+                FROM migration_enrichment_jobs"""
+            ).fetchone()),
+            (
+                "rejected", "skipped_eligibility",
+                "skipped_eligibility", "skipped_eligibility",
+            ),
+        )
+        self.assertEqual(
+            connection.execute(
+                "SELECT decision_status FROM callout_eligibility_decisions"
+            ).fetchone()[0],
+            "INELIGIBLE",
+        )
+        self.assertEqual(
+            callouts._migration_search_fee_gate(
+                connection,
+                {
+                    "mint": "mint-1",
+                    "ts": "2026-11-09T12:00:02+00:00",
+                    "lifecycle_migration_signature": "signature-1",
+                },
+            )["reason"],
+            "pumpportal_migration_event_rejected",
+        )
+        connection.close()
+
     def test_persisted_thesis_error_keeps_safe_failover_history(self):
         diagnostics = {
             "http_status": 200,
@@ -1605,6 +1697,67 @@ class CalloutThesisJobTests(unittest.TestCase):
                 "post_id"
             ],
             "1234567890123456789",
+        )
+
+    def test_thesis_retries_x_evidence_after_saved_timeout(self):
+        self._mark_sent()
+        timeout_evidence = {
+            "status": "unavailable",
+            "failure_reason": "timeout",
+            "posts": [],
+        }
+        recovered_evidence = {
+            "status": "available",
+            "source_url": "https://x.com/example",
+            "posts": [{
+                "post_id": "1234567890123456789",
+                "text": "A public post.",
+                "permalink": "https://x.com/example/status/1234567890123456789",
+            }],
+        }
+        connection = self._open_database()
+        try:
+            connection.execute(
+                """UPDATE automatic_callouts
+                   SET assessment_json=?,decision_features_json=?
+                   WHERE id=7""",
+                (
+                    json.dumps({"x_social_evidence": timeout_evidence}),
+                    json.dumps({"x_social_evidence": timeout_evidence}),
+                ),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        with (
+            patch.object(
+                callouts, "_open_database", side_effect=self._open_database
+            ),
+            patch.object(
+                callouts,
+                "_collect_callout_x_social_evidence",
+                return_value=recovered_evidence,
+            ) as collect,
+            patch.object(
+                callouts, "configured_groq_api_keys", return_value=("key",)
+            ),
+            patch.object(
+                callouts, "next_configured_groq_api_key", return_value="key"
+            ),
+            patch.object(callouts, "_get_groq_client", return_value=object()),
+            patch.object(
+                callouts,
+                "generate_token_thesis",
+                return_value={"status": "generated"},
+            ) as generate,
+        ):
+            self.assertEqual(callouts.process_next_callout_thesis_job(), 7)
+
+        collect.assert_called_once()
+        self.assertEqual(
+            generate.call_args.kwargs["external_social_evidence"],
+            recovered_evidence,
         )
 
     def test_truncated_thesis_errors_are_wrapped_as_valid_json_idempotently(self):

@@ -550,19 +550,69 @@ def _callout_embed(callout):
 
     if thesis_generated:
         positive_points = analysis.get("positive_points")
+        thesis_social = thesis.get("social_evidence", {})
+        thesis_social = thesis_social if isinstance(thesis_social, dict) else {}
+        social_posts = thesis_social.get("posts")
+        has_social_posts = isinstance(social_posts, list) and bool(social_posts)
         if isinstance(positive_points, list) and positive_points:
-            lines = [
-                f"â€¢ {item.get('text')}"
+            point_texts = [
+                str(item["text"]).strip()
                 for item in positive_points[:2]
-                if isinstance(item, dict) and item.get("text")
+                if (
+                    isinstance(item, dict)
+                    and isinstance(item.get("text"), str)
+                    and item["text"].strip()
+                    and "no usable token-specific social evidence"
+                    not in item["text"].casefold()
+                )
             ]
-            thesis_text = "\n".join(lines) or "Thesis text unavailable."
+            if point_texts:
+                heading = "Social read" if has_social_posts else "Token context"
+                thesis_text = (
+                    f"**{heading}**\n"
+                    + "\n".join(f"> {text}" for text in point_texts)
+                )
+            else:
+                thesis_text = ""
         else:
+            point_texts = []
             core_thesis = analysis.get("core_thesis")
-            thesis_text = (
+            core_text = (
                 core_thesis.get("text")
                 if isinstance(core_thesis, dict) else core_thesis
-            ) or "No thesis text was returned."
+            )
+            heading = "Social read" if has_social_posts else "Token thesis"
+            thesis_text = (
+                f"**{heading}**\n> {core_text}"
+                if isinstance(core_text, str) and core_text.strip()
+                else ""
+            )
+        if not thesis_text:
+            core_thesis = analysis.get("core_thesis")
+            core_text = (
+                core_thesis.get("text")
+                if isinstance(core_thesis, dict) else core_thesis
+            )
+            if isinstance(core_text, str) and core_text.strip():
+                heading = "Social read" if has_social_posts else "Token thesis"
+                thesis_text = f"**{heading}**\n> {core_text.strip()}"
+        if not has_social_posts:
+            x_source = thesis_social.get("x_source", {})
+            x_source = x_source if isinstance(x_source, dict) else {}
+            failure_reason = x_source.get("failure_reason")
+            evidence_note = {
+                "timeout": "X post retrieval timed out; no post text was available.",
+                "deadline_exceeded": "X post retrieval exceeded its time limit; no post text was available.",
+                "rate_limited": "X rate-limited the post retrieval; no post text was available.",
+            }.get(
+                failure_reason,
+                "No token-specific social posts were available for this thesis.",
+            )
+            if thesis_text:
+                thesis_text += "\n\n"
+            thesis_text += f"*Social evidence: {evidence_note}*"
+        if not thesis_text:
+            thesis_text = "Thesis text unavailable."
     elif callout.get("narrative_status") == "failed":
         thesis_text = "Thesis unavailable after bounded retries."
     else:

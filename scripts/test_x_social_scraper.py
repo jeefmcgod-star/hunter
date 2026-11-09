@@ -1,9 +1,14 @@
 import unittest
 from unittest.mock import Mock
+from unittest.mock import patch
 
 import httpx
 
-from app.x_social_scraper import scrape_x_evidence
+from app.x_social_scraper import (
+    DEFAULT_DEADLINE_SECONDS,
+    DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    scrape_x_evidence,
+)
 
 
 def _response(url, body, *, status=200, content_type="text/html; charset=utf-8"):
@@ -151,6 +156,26 @@ class XSocialScraperTests(unittest.TestCase):
         )
         self.assertEqual(empty_result["status"], "unavailable")
         self.assertEqual(empty_result["failure_reason"], "no_post_links_found")
+
+    def test_default_request_budget_allows_slower_public_x_responses(self):
+        url = "https://x.com/example/status/123"
+        client = Mock()
+        client.get.return_value = _response(
+            url, _post_html("123", "A public post", "2026-10-18T12:00:00Z")
+        )
+        with patch(
+            "app.x_social_scraper._configured_seconds",
+            side_effect=lambda _name, default: default,
+        ):
+            result = scrape_x_evidence(url, client=client)
+
+        self.assertEqual(result["status"], "available")
+        self.assertEqual(DEFAULT_REQUEST_TIMEOUT_SECONDS, 2.5)
+        self.assertEqual(DEFAULT_DEADLINE_SECONDS, 5.0)
+        self.assertEqual(
+            client.get.call_args_list[0].kwargs["timeout"],
+            DEFAULT_REQUEST_TIMEOUT_SECONDS,
+        )
 
     def test_stale_or_unknown_post_timestamps_are_not_marked_fresh(self):
         url = "https://x.com/example/status/123"

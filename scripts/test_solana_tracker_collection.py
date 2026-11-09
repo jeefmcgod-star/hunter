@@ -18,6 +18,7 @@ from app.solana_tracker_collection import (
     CALLOUT_WATCH_INTERVAL_SECONDS,
     MAX_CALLOUT_WATCH_TOKEN_INFO_ATTEMPTS_PER_MINT,
     MAX_MIGRATION_POOL_STATS_FAILURES,
+    RUGCHECK_RECHECK_SECONDS,
     SolanaTrackerCollectionWorker,
     _token_authority_evidence,
     _token_profile_metadata,
@@ -682,6 +683,15 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         connection.close()
         self.assertEqual(job[0], "pending")
         self.assertIsNotNone(job[1])
+        retry_at = datetime.fromisoformat(job[1])
+        self.assertLessEqual(
+            retry_at,
+            self.now + timedelta(seconds=RUGCHECK_RECHECK_SECONDS + 1),
+        )
+        self.assertGreaterEqual(
+            retry_at,
+            self.now + timedelta(seconds=RUGCHECK_RECHECK_SECONDS - 1),
+        )
         self.assertEqual(job[2], "pending")
         self.assertIsNotNone(job[3])
 

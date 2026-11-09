@@ -48,6 +48,7 @@ DISCOVERY_FAILURE_RETRY_MAX_SECONDS = 5 * 60
 # throttle cadence. The client still enforces its configured RPM/RPS budget;
 # the old two-second idle wait added latency when migration jobs were queued.
 TOKEN_INFO_CHECK_INTERVAL_SECONDS = 1
+RUGCHECK_RECHECK_SECONDS = 5
 LOGGER = logging.getLogger(__name__)
 
 
@@ -656,7 +657,7 @@ class SolanaTrackerCollectionWorker:
                 AND pp.mint=j.mint
                 AND pp.pool=j.pool
                 AND datetime(pp.received_at)=datetime(j.event_received_at)
-                AND pp.processing_status!='rejected_invalid_event'
+                AND pp.processing_status NOT LIKE 'rejected%'
                 AND json_valid(pp.event_json)
                 AND json_extract(pp.event_json,'$.txType')='migrate'
                 AND json_extract(pp.event_json,'$.mint')=j.mint
@@ -776,11 +777,9 @@ class SolanaTrackerCollectionWorker:
                 reason = rugcheck.get(
                     "reason", "rugcheck_not_passed"
                 )
-                retry_at = stage_retry_at(
-                    _safe_attempt_count(token.get("search_attempt_count")) + 1,
-                    base_seconds=60,
-                    maximum_seconds=300,
-                )
+                retry_at = (
+                    now + timedelta(seconds=RUGCHECK_RECHECK_SECONDS)
+                ).isoformat()
                 requested_at = datetime.now(timezone.utc).isoformat()
 
                 def defer_for_rugcheck():
@@ -890,6 +889,19 @@ class SolanaTrackerCollectionWorker:
                             dex_next_attempt_at=NULL
                         WHERE event_id=?""",
                         (token["event_id"],),
+                    )
+                    connection.execute(
+                        """UPDATE pumpportal_migration_event_inbox
+                        SET processing_status='rejected_eligibility',
+                            processed_at=?,processing_error=?,
+                            next_discovery_at=NULL,last_discovery_error=NULL
+                        WHERE event_id=?
+                          AND processing_status IN ('pending','associated')""",
+                        (
+                            received_at.isoformat(),
+                            f"Migration fee eligibility rejected: {reason}"[:500],
+                            token["event_id"],
+                        ),
                     )
 
             run_write_transaction(
