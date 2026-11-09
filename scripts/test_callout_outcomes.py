@@ -1196,6 +1196,12 @@ class CalloutThesisJobTests(unittest.TestCase):
                         'pending','sending','123',42,?,?)""",
                 (now, json.dumps({"x_social_evidence": x_social_evidence}), now, now),
             )
+            connection.execute(
+                """INSERT INTO callout_eligibility_decisions
+                (snapshot_id,mint,stage,decision_status,checks_json,evaluated_at)
+                VALUES (42,'exact-mint','post-migration','ELIGIBLE','{}',?)""",
+                (now,),
+            )
             connection.commit()
         finally:
             connection.close()
@@ -1509,6 +1515,7 @@ class CalloutThesisJobTests(unittest.TestCase):
         generate.assert_called_once()
         self.assertEqual(generate.call_args.args[1], "exact-mint")
         self.assertEqual(generate.call_args.kwargs["snapshot_id"], 42)
+        self.assertTrue(generate.call_args.kwargs["eligibility_passed"])
         self.assertEqual(
             generate.call_args.kwargs["external_social_evidence"],
             {

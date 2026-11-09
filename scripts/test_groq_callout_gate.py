@@ -14,16 +14,12 @@ from app.social_research import (
 
 
 class GroqCalloutGateTests(unittest.TestCase):
-    def test_compact_thesis_contract_builds_four_sentences_and_one_downside(self):
+    def test_compact_thesis_contract_builds_short_social_focused_summary(self):
         response = {
             "thesis_sentences": [{
                 "text": f"Evidence-supported sentence {index}.",
                 "evidence_ids": ["snapshot:1"],
-            } for index in range(1, 5)],
-            "downside": {
-                "text": "Downside: market coverage is incomplete.",
-                "evidence_ids": ["snapshot:1"],
-            },
+            } for index in range(1, 3)],
             "confidence": {
                 "level": "moderate",
                 "basis": "The available evidence is limited.",
@@ -37,9 +33,10 @@ class GroqCalloutGateTests(unittest.TestCase):
 
         self.assertEqual(
             result["core_thesis"]["text"].count("."),
-            5,
+            2,
         )
-        self.assertIn("Downside:", result["core_thesis"]["text"])
+        self.assertNotIn("downside", result)
+        self.assertEqual(result["confidence"]["level"], "medium")
         self.assertEqual(result["core_thesis"]["evidence_ids"], ["snapshot:1"])
         self.assertEqual(result["bull_case"], [])
         self.assertEqual(result["risks"], [])
@@ -47,16 +44,12 @@ class GroqCalloutGateTests(unittest.TestCase):
     def test_compact_thesis_contract_rejects_wrong_sentence_count_or_citations(self):
         response = {
             "thesis_sentences": [],
-            "downside": {
-                "text": "Downside: market coverage is incomplete.",
-                "evidence_ids": ["snapshot:1"],
-            },
             "confidence": {"level": "low", "basis": "Sparse evidence."},
         }
         evidence = {"snapshot:1": {"type": "market_snapshot"}}
 
         with self.assertRaisesRegex(
-            thesis.SocialAnalysisError, "one to three positive sentences"
+            thesis.SocialAnalysisError, "one or two concise sentences"
         ):
             thesis._validate_token_thesis(response, evidence)
 
@@ -177,11 +170,7 @@ class GroqCalloutGateTests(unittest.TestCase):
             "thesis_sentences": [{
                 "text": f"Evidence-backed thesis sentence {index}.",
                 "evidence_ids": ["snapshot:42"],
-            } for index in range(1, 5)],
-            "downside": {
-                "text": "Downside: confidence is limited by sparse evidence.",
-                "evidence_ids": ["snapshot:42"],
-            },
+            } for index in range(1, 3)],
             "confidence": {"level": "low", "basis": "Sparse verified evidence."},
         }
         with (
@@ -210,6 +199,8 @@ class GroqCalloutGateTests(unittest.TestCase):
             thesis.THESIS_MAX_OUTPUT_TOKENS,
         )
         available_evidence = sent_evidence["available_evidence"]
+        self.assertNotIn("downside", sent_evidence["requested_output_schema"])
+        self.assertNotIn("downside", result["analysis"])
         self.assertNotIn("snapshot:42:price_usd", available_evidence)
         self.assertNotIn(
             "snapshot:42:top10_holder_share_observed",

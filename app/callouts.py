@@ -4071,7 +4071,15 @@ def process_next_callout_thesis_job():
                 (attempt, lease_until, now_text, callout_id),
             )
             callout = connection.execute(
-                "SELECT mint,snapshot_id,assessment_json,decision_features_json "
+                """SELECT mint,snapshot_id,assessment_json,decision_features_json,
+                    EXISTS (
+                        SELECT 1 FROM callout_eligibility_decisions d
+                        WHERE d.snapshot_id=automatic_callouts.snapshot_id
+                          AND d.mint=automatic_callouts.mint
+                          AND d.stage='post-migration'
+                          AND d.decision_status='ELIGIBLE'
+                    ) AS eligibility_passed
+                """
                 "FROM automatic_callouts "
                 "WHERE id=? AND delivery_status='sent' "
                 "AND stage='post-migration'",
@@ -4201,6 +4209,7 @@ def process_next_callout_thesis_job():
                 callout_evidence=_decoded_json(
                     callout["decision_features_json"]
                 ),
+                eligibility_passed=bool(callout["eligibility_passed"]),
                 groq_client=_get_groq_client(
                     api_key, timeout_seconds=CALLOUT_THESIS_TIMEOUT_SECONDS
                 ),

@@ -73,16 +73,45 @@ class NarrativeAnalysisTests(unittest.TestCase):
         ]
 
         self.assertEqual(
-            _confidence_cap(token_analysis, "high", posts), "high"
+            _confidence_cap(token_analysis, "high", posts), "medium"
         )
         self.assertEqual(
-            _confidence_cap(token_analysis, "high", posts[:2]), "moderate"
+            _confidence_cap(
+                token_analysis, "high", posts, eligibility_passed=True
+            ),
+            "high",
+        )
+        self.assertEqual(
+            _confidence_cap(
+                token_analysis, "medium", posts, eligibility_passed=True
+            ),
+            "high",
+        )
+        self.assertEqual(
+            _confidence_cap(
+                token_analysis, "high", posts[:2], eligibility_passed=True
+            ),
+            "medium",
         )
         token_analysis["snapshot"]["market_source_ts"] = (
             datetime.now(timezone.utc) + timedelta(minutes=1)
         ).isoformat()
         self.assertEqual(
-            _confidence_cap(token_analysis, "high", posts), "high"
+            _confidence_cap(
+                token_analysis, "high", posts, eligibility_passed=True
+            ),
+            "high",
+        )
+
+    def test_confidence_is_low_when_social_evidence_is_unavailable(self):
+        self.assertEqual(
+            _confidence_cap(
+                {"security_observation": {"danger_risk_count": 0}},
+                "high",
+                [{"provider": "x_public_html", "freshness": "stale"}],
+                eligibility_passed=True,
+            ),
+            "low",
         )
 
     def setUp(self):
@@ -979,7 +1008,7 @@ class NarrativeAnalysisTests(unittest.TestCase):
                 return_value={"confidence": {"level": "moderate"},
                              "catalysts": []},
             ),
-            patch("app.thesis._confidence_cap", return_value="moderate"),
+            patch("app.thesis._confidence_cap", return_value="medium"),
         ):
             generate_token_thesis(
                 self.connection,
@@ -2082,7 +2111,7 @@ class NarrativeAnalysisTests(unittest.TestCase):
                 "snapshot:17:market_cap_usd",
             )
         }
-        for level in ("low", "moderate", "high"):
+        for level in ("low", "medium", "high"):
             with self.subTest(level=level):
                 response = self._token_thesis_response(
                     "snapshot:17:price_usd"
@@ -2112,7 +2141,7 @@ class NarrativeAnalysisTests(unittest.TestCase):
                 )
             },
         )
-        self.assertEqual(validated["confidence"]["level"], "moderate")
+        self.assertEqual(validated["confidence"]["level"], "medium")
 
     def test_token_thesis_confidence_accepts_level_string_and_rejects_malformed_types(self):
         evidence = {

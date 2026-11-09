@@ -15,6 +15,28 @@ class CalloutRewardDisplayTests(unittest.TestCase):
         self.assertEqual(embed.fields[2].name, "Market cap")
         self.assertEqual(embed.fields[2].value, "$12,345.00")
 
+    def test_post_callout_thesis_omits_downside_and_caps_sentences(self):
+        embed = _callout_embed({
+            "mint": "ExampleMintAddress",
+            "decision_features_json": "{}",
+            "assessment_json": (
+                '{"groq_post_callout_thesis":{"status":"generated",'
+                '"analysis":{"confidence":{"level":"medium"},'
+                '"positive_points":['
+                '{"text":"The project describes a creator tool."},'
+                '{"text":"Posts explain its intended use."},'
+                '{"text":"A third sentence should not be displayed."}],'
+                '"downside":{"text":"Downside: the social sample is limited."}}}}'
+            ),
+        })
+        thesis_field = next(
+            field for field in embed.fields if field.name == "Thesis"
+        )
+        self.assertIn("The project describes a creator tool.", thesis_field.value)
+        self.assertIn("Posts explain its intended use.", thesis_field.value)
+        self.assertNotIn("third sentence", thesis_field.value)
+        self.assertNotIn("Downside:", thesis_field.value)
+
 
 if __name__ == "__main__":
     unittest.main()

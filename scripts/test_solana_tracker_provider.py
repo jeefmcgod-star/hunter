@@ -36,7 +36,7 @@ class SolanaTrackerProviderTests(unittest.TestCase):
         kwargs.setdefault("request_interval_seconds", 0)
         return SolanaTrackerClient(**kwargs)
 
-    def test_configured_key_rotation_uses_slots_nine_through_twelve(self):
+    def test_configured_key_rotation_uses_slots_nine_through_sixteen(self):
         environment = {
             "SOLANA_TRACKER_API_KEY_1": "disabled-1",
             "SOLANA_TRACKER_API_KEY_2": "disabled-2",
@@ -50,13 +50,17 @@ class SolanaTrackerProviderTests(unittest.TestCase):
             "SOLANA_TRACKER_API_KEY_10": "key-10",
             "SOLANA_TRACKER_API_KEY_11": "key-11",
             "SOLANA_TRACKER_API_KEY_12": "key-12",
+            "SOLANA_TRACKER_API_KEY_13": "key-13",
+            "SOLANA_TRACKER_API_KEY_14": "key-14",
+            "SOLANA_TRACKER_API_KEY_15": "key-15",
+            "SOLANA_TRACKER_API_KEY_16": "key-16",
         }
         with patch("app.providers.solana_tracker.load_dotenv"), patch.dict(
             "os.environ", environment, clear=True
         ):
             self.assertEqual(
                 configured_solana_tracker_api_keys(),
-                ("key-9", "key-10", "key-11", "key-12"),
+                tuple(f"key-{slot}" for slot in range(9, 17)),
             )
 
     def test_usage_database_cannot_be_the_hunter_database(self):
@@ -76,15 +80,16 @@ class SolanaTrackerProviderTests(unittest.TestCase):
             return httpx.Response(200, json=[])
 
         client = self.make_client(
-            api_keys=("key-a", "key-b", "key-c"),
+            api_keys=tuple(f"key-{slot}" for slot in range(9, 17)),
             client=httpx.Client(transport=httpx.MockTransport(handler)),
         )
-        client.get_latest_tokens()
-        client.get_latest_tokens(page=2)
-        client.get_latest_tokens(page=3)
-        client.get_latest_tokens(page=4)
+        for page in range(1, 10):
+            client.get_latest_tokens(page=page)
 
-        self.assertEqual(seen_keys, ["key-a", "key-b", "key-c", "key-a"])
+        self.assertEqual(
+            seen_keys,
+            [f"key-{slot}" for slot in range(9, 17)] + ["key-9"],
+        )
         client.close()
 
     def test_token_search_applies_maximum_total_fees_filter(self):

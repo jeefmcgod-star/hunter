@@ -1253,7 +1253,7 @@ def _confidence_validation_error(confidence, rejected_level):
         f"confidence type={type(confidence).__name__}; "
         f"available keys={available_keys}; "
         f"rejected enum value={rejected_value}; "
-        "expected 'low', 'moderate', or 'high'."
+        "expected 'low', 'medium', or 'high'."
     )
 
 
@@ -1270,14 +1270,14 @@ def _validate_token_thesis(payload, evidence):
         if isinstance(item, dict)
     }
 
-    if "thesis_sentences" in payload or "downside" in payload:
+    if "thesis_sentences" in payload:
         sentences = payload.get("thesis_sentences")
         if (
             not isinstance(sentences, list)
-            or not 1 <= len(sentences) <= 3
+            or not 1 <= len(sentences) <= 2
         ):
             raise SocialAnalysisError(
-                "Groq token thesis must contain one to three positive sentences."
+                "Groq token thesis must contain one or two concise sentences."
             )
 
         def compact_claim(value, field):
@@ -1318,11 +1318,6 @@ def _validate_token_thesis(payload, evidence):
             compact_claim(sentence, f"thesis_sentences[{index}]")
             for index, sentence in enumerate(sentences)
         ]
-        downside = compact_claim(payload.get("downside"), "downside")
-        if not downside["text"].casefold().startswith("downside:"):
-            raise SocialAnalysisError(
-                "Groq token thesis downside must be explicitly labeled."
-            )
         confidence = payload.get("confidence")
         if isinstance(confidence, str):
             confidence = {"level": confidence}
@@ -1336,22 +1331,23 @@ def _validate_token_thesis(payload, evidence):
         if not isinstance(confidence_level, str):
             raise _confidence_validation_error(confidence, confidence_level)
         confidence_level = confidence_level.strip().casefold()
-        if confidence_level == "medium":
-            confidence_level = "moderate"
-        if confidence_level not in {"low", "moderate", "high"}:
+        if confidence_level == "moderate":
+            confidence_level = "medium"
+        if confidence_level not in {"low", "medium", "high"}:
             raise _confidence_validation_error(
                 confidence, confidence.get("level", _MISSING_CONFIDENCE_LEVEL)
             )
         # Confidence is a display label only. Requiring a generated rationale
         # here caused avoidable validation failures and is not shown in the
         # Discord callout.
-        all_claims = validated_sentences + [downside]
         return {
             "core_thesis": {
-                "text": " ".join(claim["text"] for claim in all_claims),
+                "text": " ".join(
+                    claim["text"] for claim in validated_sentences
+                ),
                 "evidence_ids": list(dict.fromkeys(
                     evidence_id
-                    for claim in all_claims
+                    for claim in validated_sentences
                     for evidence_id in claim["evidence_ids"]
                 )),
             },
@@ -1364,16 +1360,12 @@ def _validate_token_thesis(payload, evidence):
                 "Concise thesis grounded in the selected evidence available "
                 "for this snapshot."
             ),
-            "interpretation": (
-                "The final sentence is one evidence-backed downside; this "
-                "assessment is not a forecast."
-            ),
+            "interpretation": "A concise, evidence-based token summary.",
             "confidence": {
                 "level": confidence_level,
                 "basis": "",
             },
             "positive_points": validated_sentences,
-            "downside": downside,
         }
 
     def required_text(value, field):
@@ -1458,9 +1450,9 @@ def _validate_token_thesis(payload, evidence):
     if not isinstance(confidence_level, str):
         raise _confidence_validation_error(confidence, confidence_level)
     confidence_level = confidence_level.strip().casefold()
-    if confidence_level == "medium":
-        confidence_level = "moderate"
-    if confidence_level not in {"low", "moderate", "high"}:
+    if confidence_level == "moderate":
+        confidence_level = "medium"
+    if confidence_level not in {"low", "medium", "high"}:
         raise _confidence_validation_error(
             confidence, confidence.get("level", _MISSING_CONFIDENCE_LEVEL)
         )
@@ -1605,7 +1597,13 @@ def _validate_unknown_metrics_and_social(analysis, token_analysis):
                 start = index + len(term)
 
 
-def _confidence_cap(token_analysis, requested_level, social_posts=None):
+def _confidence_cap(
+    token_analysis,
+    requested_level,
+    social_posts=None,
+    *,
+    eligibility_passed=False,
+):
     """Calibrate thesis support from social and analytical evidence only."""
     posts = social_posts if isinstance(social_posts, list) else []
     fresh_posts = [
@@ -1629,21 +1627,18 @@ def _confidence_cap(token_analysis, requested_level, social_posts=None):
         and isinstance(x_social.get("profile_description"), str)
         and x_social["profile_description"].strip()
     )
-    security = token_analysis.get("security_observation")
-    has_analytical_evidence = isinstance(security, dict) and any(
-        security.get(field) is not None
-        for field in (
-            "mint_authority_active", "freeze_authority_active",
-            "total_holders", "top10_nonpool_pct", "danger_risk_count",
-        )
-    )
-    if not fresh_posts and not has_profile_description and not has_analytical_evidence:
+    if not fresh_posts and not has_profile_description:
         return "low"
-    if requested_level == "high" and (
-        len(fresh_posts) < 3 or len(authors) < 2
-    ):
-        return "moderate"
-    return requested_level
+    requested_level = (
+        "medium" if requested_level == "moderate" else requested_level
+    )
+    if requested_level == "low":
+        return "low"
+    if eligibility_passed and len(fresh_posts) >= 3 and len(authors) >= 2:
+        return "high"
+    if requested_level == "high":
+        return "medium"
+    return "medium"
 
 
 def generate_token_thesis(
@@ -1657,6 +1652,7 @@ def generate_token_thesis(
     model=None,
     external_social_evidence=None,
     callout_evidence=None,
+    eligibility_passed=False,
 ):
     """Generate an explicit, read-only Groq thesis grounded in stored evidence."""
     thesis_started = time.perf_counter()
@@ -1914,35 +1910,33 @@ def generate_token_thesis(
         "available_evidence": compact_evidence,
         "requested_output_schema": {
             "thesis_sentences": [
-                {"text": "one concise sentence", "evidence_ids": ["exact IDs"]},
+                {
+                    "text": "one concise social-focused sentence",
+                    "evidence_ids": ["exact IDs"],
+                },
             ],
-            "downside": {
-                "text": "Downside: one concise evidence-backed sentence",
-                "evidence_ids": ["exact IDs"],
-            },
             "confidence": {
-                "level": "low, moderate, or high; choose exactly one, no rationale",
+                "level": "low, medium, or high; choose exactly one, no rationale",
             },
         },
         "instructions": (
-            "Return one to three short positive sentences and exactly one "
-            "short downside sentence; do not add other narrative "
+            "Return one or two short sentences summarizing what the token is "
+            "about and its available social analysis; do not add a downside "
+            "or other narrative "
             "claims. Keep it as short as the evidence supports; do not pad "
             "it. Each text field must contain exactly one sentence and "
             "one sentence-ending punctuation mark. Avoid abbreviations, "
             "decimal numbers, semicolon-separated clauses, and fragments. "
             "Keep each sentence concise and "
-            "cite its exact evidence. Start the final sentence with "
-            "'Downside:'. "
+            "cite its exact evidence. "
             "Follow social_analysis_guidance. Lead with the social narrative "
-            "and its analytical interpretation. Use qualitative security or "
-            "authority evidence only when it materially supports the thesis "
-            "or downside. Do not include numerical market, volume, transaction, "
+            "and explain what the token/project is about. Use qualitative "
+            "security or authority evidence only when it helps explain the "
+            "token, not as a downside section. Do not include numerical market, volume, transaction, "
             "follower, engagement, or provider-risk statistics. A short thesis "
             "is fine. Use only the most decision-relevant supplied facts. The "
-            "downside must be one concrete "
-            "evidence-backed risk, not speculation. Missing or stale data is "
-            "unknown, never zero or a bearish fact. "
+            "summary must be evidence-backed, not speculative. Missing or "
+            "stale data is unknown, never zero or a bearish fact. "
             "Do not infer sentiment, community, audience, or activity from "
             "profile metadata or link existence. A description may be "
             "summarized only as provider-reported profile text, and links "
@@ -1960,7 +1954,7 @@ def generate_token_thesis(
             "learning signals. Calibrate confidence to evidence coverage, "
             "freshness, and uncertainty; confidence is not price/profit odds. "
             "Return confidence as an object whose level is exactly one of the "
-            "lowercase strings low, moderate, or high. Do not omit confidence "
+            "lowercase strings low, medium, or high. Do not omit confidence "
             "and do not include a confidence explanation or paragraph."
         ),
     }
@@ -2018,7 +2012,10 @@ def generate_token_thesis(
         raise
     requested_confidence = analysis["confidence"]["level"]
     capped_confidence = _confidence_cap(
-        thesis_validation_data, requested_confidence, supplied["social_posts"]
+        thesis_validation_data,
+        requested_confidence,
+        supplied["social_posts"],
+        eligibility_passed=eligibility_passed,
     )
     analysis["confidence"]["level"] = capped_confidence
     analysis["social_evidence_status"] = supplied["social_evidence_status"]

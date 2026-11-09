@@ -272,18 +272,13 @@ def _console_thesis_worker(stop_event):
                     confidence_level = str(
                         confidence.get("level", "unavailable")
                     ).upper()
-                    if confidence_level == "MODERATE":
-                        confidence_level = "MEDIUM"
                     positive_points = analysis.get("positive_points")
                     if isinstance(positive_points, list) and positive_points:
                         thesis_text = "\n".join(
                             f"• {item.get('text')}"
-                            for item in positive_points[:4]
+                            for item in positive_points[:2]
                             if isinstance(item, dict) and item.get("text")
                         )
-                        downside = analysis.get("downside")
-                        if isinstance(downside, dict) and downside.get("text"):
-                            thesis_text += f"\n• {downside['text']}"
                     else:
                         core_thesis = analysis.get(
                             "core_thesis", "Thesis unavailable"
@@ -297,21 +292,10 @@ def _console_thesis_worker(stop_event):
                         f"Callout {callout_id}\n"
                         f"{thesis_text}\n"
                         "Evidence confidence (thesis support, not price/profit odds): "
-                        f"{confidence.get('level', 'unavailable')} — "
+                        f"{confidence_level} — "
                         f"{confidence.get('basis', 'No basis returned.')}",
                         flush=True,
                     )
-                    bear_cases = analysis.get("bear_case", [])
-                    if isinstance(bear_cases, list) and bear_cases:
-                        downside = (
-                            bear_cases[0].get("text")
-                            if isinstance(bear_cases[0], dict) else None
-                        )
-                        if downside:
-                            print(
-                                f"Evidence-backed downside: {downside}",
-                                flush=True,
-                            )
                 elif isinstance(result, dict) and result.get("status") == "pending":
                     print(
                         f"\n[THESIS] Mint: {mint} | Entry Mcap: {mcap_str} | "

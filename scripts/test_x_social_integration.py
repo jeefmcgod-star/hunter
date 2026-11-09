@@ -287,7 +287,7 @@ class XSocialIntegrationTests(unittest.TestCase):
             profile_evidence_id,
             {post["evidence_id"] for post in prompt_evidence["social_posts"]},
         )
-        self.assertEqual(result["analysis"]["confidence"]["level"], "moderate")
+        self.assertEqual(result["analysis"]["confidence"]["level"], "medium")
         self.assertEqual(
             result["social_evidence"]["x_source"]["status"], "available"
         )

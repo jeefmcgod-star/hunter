@@ -94,7 +94,7 @@ def configured_solana_tracker_api_keys():
     keys = []
     # Slots are explicitly enabled here so credentials in Heroku Config Vars
     # are only used after the operator opts them into the runtime.
-    for slot in (9, 10, 11, 12):
+    for slot in range(9, 17):
         name = f"SOLANA_TRACKER_API_KEY_{slot}"
         value = os.getenv(name, "").strip()
         if value and value not in keys:
@@ -132,7 +132,8 @@ class SolanaTrackerClient:
         if not self.api_keys:
             raise SolanaTrackerError(
                 "No Solana Tracker API key is configured; set "
-                "SOLANA_TRACKER_API_KEY_9 or SOLANA_TRACKER_API_KEY_10."
+                "one or more of SOLANA_TRACKER_API_KEY_9 through "
+                "SOLANA_TRACKER_API_KEY_16."
             )
         if (
             not isinstance(max_response_bytes, int)

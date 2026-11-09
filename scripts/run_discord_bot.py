@@ -550,18 +550,12 @@ def _callout_embed(callout):
 
     if thesis_generated:
         positive_points = analysis.get("positive_points")
-        downside = analysis.get("downside")
         if isinstance(positive_points, list) and positive_points:
             lines = [
                 f"â€¢ {item.get('text')}"
-                for item in positive_points[:4]
+                for item in positive_points[:2]
                 if isinstance(item, dict) and item.get("text")
             ]
-            downside_text = (
-                downside.get("text") if isinstance(downside, dict) else None
-            )
-            if downside_text:
-                lines.append(f"â€¢ {downside_text}")
             thesis_text = "\n".join(lines) or "Thesis text unavailable."
         else:
             core_thesis = analysis.get("core_thesis")
