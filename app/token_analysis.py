@@ -1037,11 +1037,10 @@ def load_token_analysis(connection, mint, snapshot_id=None, evidence_as_of=None)
                           migration_signature, destination_pool, evidence_json
                 FROM token_lifecycle_observations
                 WHERE snapshot_id=? AND mint=?
-                  AND source IN ('pumpportal','dexscreener_pumpswap')
+                  AND source='pumpportal'
                   AND launchpad='pump.fun'
                   AND status='MIGRATED_CONFIRMED'
-                  AND (migration_signature IS NOT NULL
-                       OR source='dexscreener_pumpswap')
+                  AND migration_signature IS NOT NULL
                   AND destination_pool IS NOT NULL""",
                 (snapshot_id, mint),
             ).fetchone()

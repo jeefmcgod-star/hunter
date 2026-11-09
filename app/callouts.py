@@ -1759,12 +1759,16 @@ def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
     market_cap = _number(snapshot.get("market_cap_usd"))
     checks = {
         "verified_pump_migration": {
-            "status": "PASS" if stage == "post-migration" else "NOT_APPLICABLE",
+            "status": (
+                "PASS"
+                if stage == "post-migration"
+                and snapshot.get("lifecycle_source") == "pumpportal"
+                else "FAIL" if stage == "post-migration"
+                else "NOT_APPLICABLE"
+            ),
             "observed_value": (
                 "PumpPortal migration event"
                 if snapshot.get("lifecycle_source") == "pumpportal"
-                else "exact-mint PumpSwap recovery"
-                if snapshot.get("lifecycle_source") == "dexscreener_pumpswap"
                 else "awaiting_verified_migration"
             ),
         },
@@ -3081,35 +3085,8 @@ def scan_new_snapshots():
                     AND migration.status='MIGRATED_CONFIRMED'
                     AND migration.destination_pool IS NOT NULL
                     AND datetime(migration.observed_at)<=datetime(s.ts)
-                    AND (
-                      (migration.source='pumpportal'
-                       AND migration.migration_signature IS NOT NULL)
-                      OR
-                      (migration.source='dexscreener_pumpswap'
-                       AND migration.migration_signature IS NULL
-                       AND json_valid(migration.evidence_json)
-                       AND json_type(
-                           migration.evidence_json,
-                           '$.migration_market_recovery'
-                       )='true'
-                       AND json_extract(
-                           migration.evidence_json,'$.provider'
-                       )='dexscreener'
-                       AND json_extract(
-                           migration.evidence_json,
-                           '$.pairing_context.pairing_status'
-                       )='verified_exact_mint'
-                       AND json_extract(
-                           migration.evidence_json,
-                           '$.pairing_context.target_token_mint'
-                       )=migration.mint
-                       AND json_extract(
-                           migration.evidence_json,'$.pair_address'
-                       )=migration.destination_pool
-                       AND json_extract(
-                           migration.evidence_json,'$.market_source_ts'
-                       )=migration.observed_at)
-                    )
+                    AND migration.source='pumpportal'
+                    AND migration.migration_signature IS NOT NULL
                   ORDER BY datetime(migration.observed_at),
                            migration.snapshot_id
                   LIMIT 1
@@ -4618,11 +4595,10 @@ def callout_digest():
                 continue
             migration = connection.execute(
                 """SELECT observed_at FROM token_lifecycle_observations
-                WHERE mint=? AND source IN ('pumpportal','dexscreener_pumpswap')
+                WHERE mint=? AND source='pumpportal'
                   AND launchpad='pump.fun'
                   AND status='MIGRATED_CONFIRMED'
-                  AND (migration_signature IS NOT NULL
-                       OR source='dexscreener_pumpswap')
+                  AND migration_signature IS NOT NULL
                   AND datetime(observed_at)<=datetime(?)
                 ORDER BY datetime(observed_at) DESC,snapshot_id DESC LIMIT 1""",
                 (row.get("mint"), row.get("callout_ts")),

@@ -482,52 +482,21 @@ def select_candidates(
                     AND lifecycle.status='MIGRATED_CONFIRMED'
                     AND lifecycle.destination_pool=snapshots.pair_address
                     AND json_valid(lifecycle.evidence_json)
-                    AND (
-                      (lifecycle.source='pumpportal'
-                       AND lifecycle.migration_signature IS NOT NULL
-                       AND json_type(lifecycle.evidence_json,
-                            '$.pumpportal_migration_event')='true'
-                       AND json_extract(lifecycle.evidence_json,
-                            '$.event.txType')='migrate'
-                       AND json_extract(lifecycle.evidence_json,
-                            '$.event.mint')=snapshots.mint
-                       AND json_extract(lifecycle.evidence_json,
-                            '$.event.signature')=lifecycle.migration_signature
-                       AND json_extract(lifecycle.evidence_json,
-                            '$.event.pool')=lifecycle.destination_pool
-                       AND json_extract(lifecycle.evidence_json,
-                            '$.received_at')=lifecycle.observed_at
-                       AND datetime(lifecycle.observed_at)<=datetime(snapshots.ts))
-                      OR
-                      (lifecycle.source='dexscreener_pumpswap'
-                       AND json_type(lifecycle.evidence_json,
-                            '$.migration_market_recovery')='true'
-                       AND json_extract(lifecycle.evidence_json,
-                            '$.provider')='dexscreener'
-                       AND json_extract(lifecycle.evidence_json,
-                            '$.pumpportal_migration_event')='false'
-                       AND json_extract(lifecycle.evidence_json,
-                            '$.dex_id') IN ('pumpswap','pump-amm','pump_amm')
-                       AND json_extract(lifecycle.evidence_json,
-                            '$.pairing_context.pairing_status')
-                            ='verified_exact_mint'
-                       AND json_extract(lifecycle.evidence_json,
-                            '$.pairing_context.target_token_mint')=snapshots.mint
-                       AND json_extract(lifecycle.evidence_json,
-                            '$.pairing_context.pair_address')=snapshots.pair_address
-                       AND lower(json_extract(lifecycle.evidence_json,
-                            '$.pairing_context.dex_id'))
-                            =lower(json_extract(lifecycle.evidence_json,
-                            '$.dex_id'))
-                       AND json_extract(lifecycle.evidence_json,
-                            '$.pair_address')=snapshots.pair_address
-                       AND json_extract(lifecycle.evidence_json,
-                            '$.market_source_ts')=lifecycle.observed_at
-                       AND datetime(lifecycle.observed_at)<=datetime(snapshots.ts)
-                       AND datetime(snapshots.market_source_ts)
-                            BETWEEN datetime(lifecycle.observed_at)
-                                AND datetime(snapshots.ts))
-                    )
+                    AND lifecycle.source='pumpportal'
+                    AND lifecycle.migration_signature IS NOT NULL
+                    AND json_type(lifecycle.evidence_json,
+                         '$.pumpportal_migration_event')='true'
+                    AND json_extract(lifecycle.evidence_json,
+                         '$.event.txType')='migrate'
+                    AND json_extract(lifecycle.evidence_json,
+                         '$.event.mint')=snapshots.mint
+                    AND json_extract(lifecycle.evidence_json,
+                         '$.event.signature')=lifecycle.migration_signature
+                    AND json_extract(lifecycle.evidence_json,
+                         '$.event.pool')=lifecycle.destination_pool
+                    AND json_extract(lifecycle.evidence_json,
+                         '$.received_at')=lifecycle.observed_at
+                    AND datetime(lifecycle.observed_at)<=datetime(snapshots.ts)
               )
               AND NOT EXISTS (
                   SELECT 1 FROM candidate_tracking_exclusions x

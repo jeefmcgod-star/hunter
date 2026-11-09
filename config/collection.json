@@ -44,14 +44,6 @@
       "batch_size": 100
     }
   },
-  "pumpportal_curve_tracking": {
-    "enabled": false,
-    "maximum_token_age_minutes": 60,
-    "near_bonded_min_progress_pct": 85.0,
-    "default_initial_virtual_sol_reserves": 30.0,
-    "estimated_graduation_virtual_sol_reserves": 115.0,
-    "flush_interval_seconds": 1.0
-  },
   "kol_wallet_tracker": {
     "enabled": false
   },

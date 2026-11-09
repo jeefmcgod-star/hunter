@@ -10,8 +10,8 @@ audit record.
 
 | Source | Current role |
 |---|---|
-| PumpPortal | `subscribeMigration` only. Hunter does not subscribe to `subscribeNewToken` or per-token trade streams; unsolicited create/trade messages are ignored. All received `txType=migrate` messages are durably spooled before persistence, including messages with diagnostic fields or new nonempty pool labels. Unknown pools remain captured but cannot qualify for callouts until market matching supports them. PumpPortal does not promise historical replay, so events missed during disconnection cannot be recovered from this feed alone. |
-| Solana RPC | A bounded `getTransaction` lookup uses the exact PumpPortal create-event signature at `finalized` commitment for migrated candidates currently within the configured market-cap range. Hunter accepts the block time only when the returned transaction succeeded, contains the requested signature, and has an exact-mint SPL Token `initializeMint`/`initializeMint2` instruction. Transient failures retry at most twice after the initial attempt; unresolved age blocks callouts. |
+| PumpPortal | `subscribeMigration` only. No Almost Bonded, bonding-curve, token-creation subscription, or per-token trade tracking is active. Only received `txType=migrate` messages enter the migration pipeline; they are durably spooled before persistence, including messages with diagnostic fields or new nonempty pool labels. Unknown pools remain captured but cannot qualify for callouts until market matching supports them. PumpPortal does not promise historical replay, so events missed during disconnection cannot be recovered from this feed alone. |
+| Solana RPC | A bounded `getTransaction` lookup may use an already-recorded PumpPortal create-event signature at `finalized` commitment for candidates with a confirmed PumpPortal migration and a market cap in the configured range. It cannot create a candidate or qualify a callout. Hunter accepts the block time only when the returned transaction succeeded, contains the requested signature, and has an exact-mint SPL Token `initializeMint`/`initializeMint2` instruction. Transient failures retry at most twice after the initial attempt; unresolved age does not block callouts. |
 | Solana Tracker | No `/tokens/latest` discovery or pre-migration sampling. After fresh RugCheck PASS, each durable PumpPortal migration job queries `/search` and requires exact-mint `fees.total >= 2.7 SOL`; only a pass proceeds to `/tokens/{mint}` and exact-pool `/stats`. Token-info `risk.fees.total` has a separate minimum of 1 SOL. Missing data remains queued with backoff. Requests share a provider-wide rate limiter and persisted request budget. |
 | DexScreener | Routine batched market snapshots and exact-mint pair context remain active for known candidates; migration lookups are skipped after an exact-pool Solana Tracker snapshot has been saved. |
 | RugCheck | Timestamped security reports. Provider-reported authority fields are not direct on-chain proof. |
@@ -51,13 +51,14 @@ for token analysis and thesis context. It exposes four groups:
   `max_drawdown_{m5,h1,h6,h24}_pct`.
 
 `mcap` is a legacy alias of `market_cap_usd`, not an independent measurement.
-The DexScreener-derived `token_age_minutes` snapshot metric remains unavailable;
-the automatic-callout age gate uses the separate verified mint-creation
-observation and never substitutes `pool_age_minutes`.
+The DexScreener-derived `token_age_minutes` snapshot metric remains unavailable.
+Token age is not an automatic-callout eligibility gate; Hunter never
+substitutes `pool_age_minutes` for a verified creation time.
 Metrics derived from history use only observations at or before the snapshot
 cutoff and require the configured sampling coverage. Missing or invalid
-values remain unavailable; they are not converted to zero. New token-creation
-observations are not collected, so token age may be unavailable.
+values remain unavailable; they are not converted to zero. PumpPortal no
+longer subscribes to token-creation messages. Any creation-time lookup can only
+use a legacy event already recorded for a candidate with a confirmed migration.
 
 ### Market-field coverage and history
 

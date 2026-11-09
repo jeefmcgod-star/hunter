@@ -45,17 +45,18 @@ advisory writer lock.
 
 ## Collection and eligibility
 
-PumpPortal is subscribed only to `subscribeMigration`. Hunter does not subscribe
-to `subscribeNewToken` or per-token trade streams, and ignores unsolicited
-create/trade messages. Any message marked `txType=migrate` is routed to intake
-even if it also has diagnostic fields or an unfamiliar nonempty pool label.
-Received payloads are durably spooled before database persistence; spool replay
-uses the same migration-shaped check. Unknown pool labels remain stored but
-cannot be associated with a market or called out until supported. PumpPortal
-does not provide a replay guarantee, so this protects events Hunter receives,
-not events missed during a feed outage. The websocket reconnects with bounded
-backoff. Existing legacy creation records may remain in the database, but the
-active PumpPortal worker no longer creates new ones.
+PumpPortal is subscribed only to `subscribeMigration`; Hunter performs no
+Almost Bonded, bonding-curve, token-creation subscription, or per-token trade
+tracking. Only messages marked `txType=migrate` enter the active pipeline.
+Migration payloads are durably spooled before database persistence, including
+messages with diagnostic fields or unfamiliar nonempty pool labels. Unknown
+pool labels remain stored but cannot be associated with a market or called out
+until supported. PumpPortal does not provide a replay guarantee, so this
+protects events Hunter receives, not events missed during a feed outage. The
+websocket reconnects with bounded backoff. Existing creation-event records may
+still provide verified age context for already-migrated candidates; they
+cannot create candidates or qualify callouts. Historical creation and
+curve-tracking tables may remain in the database.
 
 Solana Tracker `/tokens/latest` discovery and pre-migration sampling are
 disabled. After a validated PumpPortal migration passes fresh RugCheck,
@@ -77,7 +78,7 @@ the following ordered gates:
 1. Fresh RugCheck evidence must pass; a rug/danger/concentration rejection
    stops processing.
 2. Solana Tracker `/search` must return the exact mint with total fees paid no
-   greater than 2.7 SOL.
+   less than 2.7 SOL.
 3. Solana Tracker token-info `risk.fees.total` must be at least 1 SOL, and the
    exact-mint profile must include a social link.
 4. Remaining eligibility checks require market cap of $20,000-$100,000

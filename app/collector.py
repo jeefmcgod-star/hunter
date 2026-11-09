@@ -612,22 +612,6 @@ def _candidate_tracking_stop_reason(connection, mint, now):
             created_at = _valid_utc_timestamp(row[0])
     if created_at is None:
         row = connection.execute(
-            """SELECT received_at,event_json
-            FROM pumpportal_token_creation_event_inbox
-            WHERE mint=? AND processing_status='candidate_saved'
-              AND datetime(received_at)<=datetime(?)
-            ORDER BY datetime(received_at),event_id LIMIT 1""",
-            (mint, now.isoformat()),
-        ).fetchone()
-        if row is not None:
-            try:
-                event = json.loads(row[1])
-            except (TypeError, json.JSONDecodeError):
-                event = None
-            if isinstance(event, dict) and event.get("txType") == "create":
-                created_at = _valid_utc_timestamp(row[0])
-    if created_at is None:
-        row = connection.execute(
             "SELECT first_seen_at FROM candidates WHERE mint=?",
             (mint,),
         ).fetchone()
@@ -705,7 +689,7 @@ def _maybe_dormant_low_cap_candidate(connection, mint, now, settings):
         return False
     if connection.execute(
         """SELECT 1 FROM token_lifecycle_observations
-        WHERE mint=? AND source IN ('pumpportal','dexscreener_pumpswap')
+        WHERE mint=? AND source='pumpportal'
           AND status='MIGRATED_CONFIRMED' LIMIT 1""",
         (mint,),
     ).fetchone() is not None:

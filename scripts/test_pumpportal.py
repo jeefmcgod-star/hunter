@@ -276,7 +276,7 @@ class PumpPortalMigrationTests(unittest.TestCase):
             ).fetchone()
         )
 
-    def test_missed_live_event_recovers_from_exact_pumpswap_pair(self):
+    def test_market_pair_without_pumpportal_event_is_not_migration(self):
         connection = sqlite3.connect(":memory:", isolation_level=None)
         connection.row_factory = sqlite3.Row
         connection.executescript("""
@@ -294,12 +294,6 @@ class PumpPortalMigrationTests(unittest.TestCase):
         """)
         initialize_pumpportal_schema(connection)
         observed_at = "2026-10-21T04:58:00+00:00"
-        pair = {
-            "chainId": "solana", "dexId": "pumpswap",
-            "pairAddress": "PumpSwapPool",
-            "baseToken": {"address": MINT, "symbol": "TEST"},
-            "quoteToken": {"address": POOL, "symbol": "SOL"},
-        }
         connection.execute(
             """INSERT INTO snapshots
             (id,mint,ts,found,dex_id,pair_address,pairing_status,
@@ -307,39 +301,20 @@ class PumpPortalMigrationTests(unittest.TestCase):
             VALUES (1,?,?,1,'pumpswap','PumpSwapPool','verified_exact_mint',?,?,?)""",
             (
                 MINT, observed_at, MINT,
-                json.dumps(pair, separators=(",", ":")), observed_at,
-            ),
-        )
-        connection.execute(
-            """INSERT INTO pumpportal_token_creation_event_inbox
-            (event_id,mint,received_at,event_json,processing_status)
-            VALUES ('create-signature',?,?,?,'candidate_saved')""",
-            (
-                MINT, "2026-10-21T03:39:00+00:00",
-                json.dumps({"txType": "create", "mint": MINT}),
+                json.dumps({"pairAddress": "PumpSwapPool"}), observed_at,
             ),
         )
         try:
-            self.assertTrue(
+            self.assertFalse(
                 self.worker._associate_snapshots(
                     connection, [(1, MINT, "PumpSwapPool")]
                 )
             )
-            lifecycle = connection.execute(
-                """SELECT source,status,migration_signature,destination_pool,
-                          evidence_json FROM token_lifecycle_observations
-                WHERE snapshot_id=1"""
-            ).fetchone()
-            self.assertEqual(
-                lifecycle[:4],
-                ("dexscreener_pumpswap", "MIGRATED_CONFIRMED", None, "PumpSwapPool"),
-            )
-            self.assertTrue(json.loads(lifecycle[4])["migration_market_recovery"])
             self.assertEqual(
                 connection.execute(
-                    "SELECT reason FROM callout_snapshot_rechecks WHERE snapshot_id=1"
+                    "SELECT COUNT(*) FROM token_lifecycle_observations"
                 ).fetchone()[0],
-                "pumpportal_migration_evidence",
+                0,
             )
         finally:
             connection.close()
@@ -737,27 +712,6 @@ class PumpPortalMigrationTests(unittest.TestCase):
             self.assertEqual(
                 list(self.worker.spool_path.glob("*.json")), []
             )
-
-    def test_token_creation_event_is_saved_as_candidate_and_inbox_evidence(self):
-        initialize_pumpportal_schema(self.connection)
-        event = {
-            "txType": "create", "mint": MINT,
-            "signature": "create-signature", "symbol": "TEST",
-        }
-        self.assertTrue(self.worker._persist_token_creation(self.connection, event))
-        self.assertFalse(self.worker._persist_token_creation(self.connection, event))
-        self.assertEqual(
-            self.connection.execute(
-                "SELECT first_seen_at,symbol FROM candidates WHERE mint=?",
-                (MINT,),
-            ).fetchone()[1],
-            "TEST",
-        )
-        stored = self.connection.execute(
-            """SELECT event_id,mint,processing_status
-            FROM pumpportal_token_creation_event_inbox"""
-        ).fetchone()
-        self.assertEqual(stored, ("create-signature", MINT, "candidate_saved"))
 
     def test_pumpswap_minimum_balance_warning_is_nonfatal_classified_warning(self):
         from app.pumpportal import classify_pumpportal_message

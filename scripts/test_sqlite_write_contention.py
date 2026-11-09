@@ -157,10 +157,10 @@ class SQLiteAffectedWriterConcurrencyTests(unittest.TestCase):
         failures = []
         results_lock = threading.Lock()
         event = {
-            "txType": "create",
+            "txType": "migrate",
             "mint": MINT,
-            "signature": "creation-fixture-signature",
-            "symbol": "TEST",
+            "signature": "concurrent-migration-fixture-signature",
+            "pool": POOL,
         }
         pumpportal_worker = PumpPortalMigrationWorker(
             stop_event=threading.Event(), api_key="test-key"
@@ -198,14 +198,14 @@ class SQLiteAffectedWriterConcurrencyTests(unittest.TestCase):
                 ),
             ),
             (
-                "persist_token_creation_first",
-                lambda connection: pumpportal_worker._persist_token_creation(
+                "persist_migration_first",
+                lambda connection: pumpportal_worker._persist_event(
                     connection, event
                 ),
             ),
             (
-                "persist_token_creation_duplicate",
-                lambda connection: pumpportal_worker._persist_token_creation(
+                "persist_migration_duplicate",
+                lambda connection: pumpportal_worker._persist_event(
                     connection, event
                 ),
             ),
@@ -226,12 +226,13 @@ class SQLiteAffectedWriterConcurrencyTests(unittest.TestCase):
         self.assertFalse(any(thread.is_alive() for thread in threads))
         self.assertEqual(failures, [])
         self.assertEqual(len(results), 4)
-        self.assertEqual(self.tracker_api.calls, 1)
+        self.assertEqual(self.tracker_api.calls, 0)
         by_name = dict(results)
+        self.assertEqual(by_name["reserve_discovery"]["status"], "disabled")
         self.assertEqual(
             sum(by_name[name] for name in (
-                "persist_token_creation_first",
-                "persist_token_creation_duplicate",
+                "persist_migration_first",
+                "persist_migration_duplicate",
             )),
             1,
         )
@@ -246,9 +247,9 @@ class SQLiteAffectedWriterConcurrencyTests(unittest.TestCase):
             )
             self.assertEqual(
                 verify.execute(
-                    "SELECT COUNT(*) FROM pumpportal_token_creation_event_inbox "
-                    "WHERE event_id=?",
-                    ("creation-fixture-signature",),
+                    "SELECT COUNT(*) FROM pumpportal_migration_event_inbox "
+                    "WHERE event_id=? AND processing_status='pending'",
+                    ("concurrent-migration-fixture-signature",),
                 ).fetchone()[0],
                 1,
             )
@@ -264,7 +265,7 @@ class SQLiteAffectedWriterConcurrencyTests(unittest.TestCase):
                 verify.execute(
                     "SELECT COUNT(*) FROM solana_tracker_discovery_observations"
                 ).fetchone()[0],
-                1,
+                0,
             )
         finally:
             verify.close()
@@ -306,13 +307,13 @@ class SQLiteAffectedWriterConcurrencyTests(unittest.TestCase):
             connection = connect(self.db_path)
             try:
                 start.wait(timeout=5)
-                migration_worker._persist_token_creation(
+                migration_worker._persist_event(
                     connection,
                     {
-                        "txType": "create",
+                        "txType": "migrate",
                         "mint": MINT,
-                        "signature": "concurrent-creation-signature",
-                        "symbol": "TEST",
+                        "signature": "concurrent-migration-signature",
+                        "pool": POOL,
                     },
                 )
             except Exception as error:
@@ -350,9 +351,9 @@ class SQLiteAffectedWriterConcurrencyTests(unittest.TestCase):
             )
             self.assertEqual(
                 verify.execute(
-                    "SELECT COUNT(*) FROM pumpportal_token_creation_event_inbox "
-                    "WHERE event_id=?",
-                    ("concurrent-creation-signature",),
+                    "SELECT COUNT(*) FROM pumpportal_migration_event_inbox "
+                    "WHERE event_id=? AND processing_status='pending'",
+                    ("concurrent-migration-signature",),
                 ).fetchone()[0],
                 1,
             )
