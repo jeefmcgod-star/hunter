@@ -27,6 +27,10 @@ mint lookup distinguishes an over-limit token from a token that is not yet
 indexed; missing or malformed evidence remains queued. Only a passing exact
 mint result proceeds to `/tokens/{mint}` and, when needed, `/stats/{mint}/{pool}`.
 The token-info `risk.fees.total` minimum is a separate gate of 1 SOL.
+When RugCheck evidence ages out before search, the migration is deferred with
+backoff and its RugCheck stage is re-queued. This allows refreshed evidence to
+unblock the oldest event without repeatedly polling it or starving later
+migrations.
 
 Solana Tracker enrichment is limited to verified PumpPortal Pump.fun
 migrations; pre-migration tokens and DexScreener-only migration recovery do not

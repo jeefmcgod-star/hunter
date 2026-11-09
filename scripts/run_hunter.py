@@ -55,9 +55,8 @@ from app.callouts import (
 )
 
 LOGGER = logging.getLogger(__name__)
-DISCORD_TRANSIENT_STARTUP_EXIT = 75
-DISCORD_RESTART_BASE_SECONDS = 5
-DISCORD_RESTART_MAX_SECONDS = 60
+SERVICE_RESTART_BASE_SECONDS = 5
+SERVICE_RESTART_MAX_SECONDS = 60
 _CONSOLE_CALLOUT_PREVIEWS = set()
 
 SERVICES = (
@@ -83,6 +82,7 @@ def _validate_configuration(require_discord=True):
 def _stop_children(children):
     for name, process in reversed(children):
         if process.poll() is None:
+            LOGGER.info("Stopping Hunter service %s pid=%s.", name, process.pid)
             print(f"Stopping {name}...", flush=True)
             try:
                 if os.name == "nt":
@@ -114,6 +114,10 @@ def _stop_children(children):
                 print(f"{name} did not stop promptly; terminating its process.", flush=True)
                 process.kill()
                 process.wait()
+        LOGGER.info(
+            "Hunter service stopped name=%s pid=%s exit_status=%s",
+            name, process.pid, process.poll(),
+        )
 
 
 def _initialize_runtime_schemas(include_callouts=True):
@@ -134,6 +138,13 @@ def _services_for_run(include_discord, include_rugcheck=True):
 
 def _service_command(script):
     return [sys.executable, str(script)]
+
+
+def _service_restart_delay(attempt):
+    return min(
+        SERVICE_RESTART_MAX_SECONDS,
+        SERVICE_RESTART_BASE_SECONDS * (2 ** min(attempt - 1, 4)),
+    )
 
 
 def _start_service(script):
@@ -404,7 +415,7 @@ def _run_services(options):
         if options.duration_seconds is not None else None
     )
     last_scan_at = 0.0
-    discord_restart_attempts = 0
+    restart_attempts = {}
     service_scripts = dict(_services_for_run(
         include_discord,
         include_rugcheck=not options.no_rugcheck,
@@ -429,47 +440,45 @@ def _run_services(options):
             for child_index, (name, process) in enumerate(tuple(children)):
                 return_code = process.poll()
                 if return_code is not None:
+                    attempt = restart_attempts.get(name, 0) + 1
+                    restart_attempts[name] = attempt
+                    delay = _service_restart_delay(attempt)
+                    LOGGER.error(
+                        "%s exited unexpectedly status=%s; restarting in %ss "
+                        "attempt=%s",
+                        name, return_code, delay, attempt,
+                    )
                     if (
-                        name == "Discord bot"
-                        and return_code == DISCORD_TRANSIENT_STARTUP_EXIT
+                        deadline is not None
+                        and time.monotonic() + delay >= deadline
                     ):
-                        discord_restart_attempts += 1
-                        delay = min(
-                            DISCORD_RESTART_MAX_SECONDS,
-                            DISCORD_RESTART_BASE_SECONDS
-                            * (2 ** min(discord_restart_attempts - 1, 4)),
-                        )
-                        if (
-                            deadline is not None
-                            and time.monotonic() + delay >= deadline
-                        ):
-                            remaining = max(0, deadline - time.monotonic())
-                            print(
-                                "Discord DNS startup retry postponed until "
-                                "the next run; other services remain active.",
-                                flush=True,
-                            )
-                            time.sleep(remaining)
-                            break
+                        remaining = max(0, deadline - time.monotonic())
                         print(
-                            "Discord startup hit a transient DNS failure; "
-                            f"retrying in {delay}s (attempt "
-                            f"{discord_restart_attempts}).",
+                            f"{name} restart postponed until the next run.",
                             flush=True,
                         )
-                        time.sleep(delay)
+                        time.sleep(remaining)
+                        break
+                    time.sleep(delay)
+                    try:
                         restarted = _start_service(
-                            service_scripts["Discord bot"]
+                            service_scripts[name]
                         )
-                        children[child_index] = (name, restarted)
-                        print(
-                            f"Restarted Discord bot (PID {restarted.pid}).",
-                            flush=True,
+                    except OSError:
+                        LOGGER.exception(
+                            "Could not restart Hunter service %s.", name
                         )
                         continue
-                    raise RuntimeError(
-                        f"{name} exited unexpectedly with status {return_code}."
+                    children[child_index] = (name, restarted)
+                    LOGGER.info(
+                        "Restarted Hunter service %s pid=%s attempt=%s",
+                        name, restarted.pid, attempt,
                     )
+                    print(
+                        f"Restarted {name} (PID {restarted.pid}).",
+                        flush=True,
+                    )
+                    continue
             if options.console_callouts and time.monotonic() - last_scan_at >= 15:
                 _scan_and_print_console_callouts(
                     consume_queue=not include_discord

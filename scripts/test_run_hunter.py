@@ -26,6 +26,15 @@ from scripts import run_hunter
 
 
 class RuntimeSchemaBootstrapTests(unittest.TestCase):
+    def test_service_restart_backoff_is_bounded(self):
+        self.assertEqual(
+            [
+                run_hunter._service_restart_delay(attempt)
+                for attempt in range(1, 7)
+            ],
+            [5, 10, 20, 40, 60, 60],
+        )
+
     def test_console_thesis_worker_reports_sqlite_error_details(self):
         stop_event = threading.Event()
         stop_event.set()

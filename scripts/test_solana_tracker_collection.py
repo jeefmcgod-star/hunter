@@ -11,6 +11,7 @@ from app.db import (
     SQLITE_RUNTIME_BUSY_TIMEOUT_MS,
     connect as connect_hunter_database,
     initialize_callout_schema,
+    initialize_pumpportal_schema,
 )
 from app.providers.solana_tracker import SolanaTrackerError
 from app.solana_tracker_collection import (
@@ -671,6 +672,114 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
 
         self.assertEqual(result["token_info_requests"], 0)
         self.assertEqual(self.api.calls, [])
+        connection = sqlite3.connect(self.db_path)
+        job = connection.execute(
+            """SELECT search_status,search_next_attempt_at,
+                      holder_status,holder_next_attempt_at
+            FROM migration_enrichment_jobs
+            WHERE event_id='event-rugcheck-pending'"""
+        ).fetchone()
+        connection.close()
+        self.assertEqual(job[0], "pending")
+        self.assertIsNotNone(job[1])
+        self.assertEqual(job[2], "pending")
+        self.assertIsNotNone(job[3])
+
+    def test_rugcheck_rejection_closes_search_and_migration_event(self):
+        connection = connect(self.db_path)
+        self._insert_migration_job(connection, "event-rugcheck-rejected")
+        connection.commit()
+        connection.close()
+
+        with patch(
+            "app.callouts._rug_risk_gate",
+            return_value={
+                "status": "FAIL",
+                "reasons": ["danger_risk_present"],
+            },
+        ):
+            result = self.worker.collect_once(now=self.now)
+
+        self.assertEqual(result["search_requests"], 0)
+        self.assertEqual(self.api.calls, [])
+        connection = sqlite3.connect(self.db_path)
+        job = connection.execute(
+            """SELECT search_status,fee_status,dex_status
+            FROM migration_enrichment_jobs
+            WHERE event_id='event-rugcheck-rejected'"""
+        ).fetchone()
+        event = connection.execute(
+            """SELECT processing_status,processing_error
+            FROM pumpportal_migration_event_inbox
+            WHERE event_id='event-rugcheck-rejected'"""
+        ).fetchone()
+        connection.close()
+        self.assertEqual(
+            job,
+            ("rejected", "skipped_rugcheck_rejected",
+             "skipped_rugcheck_rejected"),
+        )
+        self.assertEqual(event[0], "rejected_rugcheck")
+        self.assertIn("danger_risk_present", event[1])
+
+    def test_rugcheck_defer_does_not_starve_later_migration(self):
+        connection = connect(self.db_path)
+        self._insert_migration_job(
+            connection,
+            "event-older",
+            mint="mint-older",
+            received_at=self.now,
+        )
+        self._insert_migration_job(
+            connection,
+            "event-newer",
+            mint="mint-newer",
+            received_at=self.now + timedelta(seconds=1),
+        )
+        connection.commit()
+        connection.close()
+        gated_mints = []
+
+        def rugcheck_gate(_connection, snapshot):
+            gated_mints.append(snapshot["mint"])
+            return {"status": "UNSUPPORTED", "reason": "report_stale"}
+
+        with patch("app.callouts._rug_risk_gate", side_effect=rugcheck_gate):
+            self.worker.collect_once(now=self.now + timedelta(seconds=2))
+            self.worker.collect_once(now=self.now + timedelta(seconds=3))
+
+        self.assertEqual(gated_mints, ["mint-older", "mint-newer"])
+
+    def test_existing_rugcheck_rejections_close_unresolved_search_stage(self):
+        connection = connect(self.db_path)
+        self._insert_migration_job(connection, "event-old-rugcheck-reject")
+        connection.execute(
+            """UPDATE migration_enrichment_jobs
+            SET fee_status='skipped_rugcheck_rejected',
+                dex_status='skipped_rugcheck_rejected',
+                holder_status='complete',holder_data_received_at=?
+            WHERE event_id='event-old-rugcheck-reject'""",
+            (self.now.isoformat(),),
+        )
+        connection.execute(
+            """UPDATE pumpportal_migration_event_inbox
+            SET processing_status='pending'
+            WHERE event_id='event-old-rugcheck-reject'"""
+        )
+        initialize_pumpportal_schema(connection)
+        row = connection.execute(
+            """SELECT search_status,search_next_attempt_at
+            FROM migration_enrichment_jobs
+            WHERE event_id='event-old-rugcheck-reject'"""
+        ).fetchone()
+        event_status = connection.execute(
+            """SELECT processing_status FROM pumpportal_migration_event_inbox
+            WHERE event_id='event-old-rugcheck-reject'"""
+        ).fetchone()[0]
+        connection.close()
+        self.assertEqual(row[0], "rejected")
+        self.assertIsNone(row[1])
+        self.assertEqual(event_status, "rejected_rugcheck")
 
     def test_search_maximum_total_fees_rejects_before_token_info(self):
         connection = connect(self.db_path)

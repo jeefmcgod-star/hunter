@@ -1305,6 +1305,38 @@ def initialize_pumpportal_schema(connection):
         WHERE dex_status='failed'"""
     )
     connection.execute(
+        """UPDATE migration_enrichment_jobs
+        SET search_status='rejected',
+            search_next_attempt_at=NULL,
+            search_last_error=COALESCE(
+                search_last_error,'RugCheck hard rejection recorded previously.'
+            )
+        WHERE search_status='pending'
+          AND holder_data_received_at IS NOT NULL
+          AND (
+              fee_status='skipped_rugcheck_rejected'
+              OR dex_status='skipped_rugcheck_rejected'
+          )"""
+    )
+    connection.execute(
+        """UPDATE pumpportal_migration_event_inbox
+        SET processing_status='rejected_rugcheck',
+            processed_at=COALESCE(processed_at,received_at),
+            processing_error=COALESCE(
+                processing_error,'RugCheck hard rejection recorded previously.'
+            ),
+            next_discovery_at=NULL,last_discovery_error=NULL
+        WHERE processing_status IN ('pending','associated')
+          AND event_id IN (
+              SELECT event_id FROM migration_enrichment_jobs
+              WHERE search_status='rejected'
+                AND (
+                    fee_status='skipped_rugcheck_rejected'
+                    OR dex_status='skipped_rugcheck_rejected'
+                )
+          )"""
+    )
+    connection.execute(
         """INSERT OR IGNORE INTO migration_enrichment_jobs
         (event_id,mint,pool,event_received_at,created_at,updated_at)
         SELECT event_id,mint,pool,received_at,received_at,received_at

@@ -28,6 +28,9 @@ system when a process exits, including an abrupt process termination. Each
 startup records its PID, parent PID, working directory, resolved database and
 lock paths, and lock result in `logs\runtime_processes.jsonl`. Separate
 checkouts have separate project roots and therefore separate locks.
+The supervisor restarts any child service that exits unexpectedly using
+bounded exponential backoff; restart and shutdown outcomes are recorded in
+`logs\hunter_runtime.log`.
 
 The supervisor writes bounded rotating diagnostics to
 `logs\hunter_runtime.log`; collector and PumpPortal diagnostics remain in their

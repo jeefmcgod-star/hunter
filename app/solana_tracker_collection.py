@@ -746,6 +746,19 @@ class SolanaTrackerCollectionWorker:
                             updated_at, token["event_id"],
                         ),
                     )
+                    connection.execute(
+                        """UPDATE pumpportal_migration_event_inbox
+                        SET processing_status='rejected_rugcheck',
+                            processed_at=?,processing_error=?,
+                            next_discovery_at=NULL,last_discovery_error=NULL
+                        WHERE event_id=?
+                          AND processing_status IN ('pending','associated')""",
+                        (
+                            updated_at,
+                            f"RugCheck rejected migration: {reason_text}",
+                            token["event_id"],
+                        ),
+                    )
 
                 run_write_transaction(
                     connection,
@@ -760,11 +773,58 @@ class SolanaTrackerCollectionWorker:
                 )
                 return 0
             if rug_status != "PASS":
+                reason = rugcheck.get(
+                    "reason", "rugcheck_not_passed"
+                )
+                retry_at = stage_retry_at(
+                    _safe_attempt_count(token.get("search_attempt_count")) + 1,
+                    base_seconds=60,
+                    maximum_seconds=300,
+                )
+                requested_at = datetime.now(timezone.utc).isoformat()
+
+                def defer_for_rugcheck():
+                    connection.execute(
+                        """UPDATE migration_enrichment_jobs
+                        SET search_next_attempt_at=?,
+                            search_last_error=?,
+                            holder_status=CASE
+                              WHEN holder_status IN ('complete','failed')
+                                THEN 'pending' ELSE holder_status END,
+                            holder_next_attempt_at=CASE
+                              WHEN holder_status IN ('complete','failed')
+                                THEN ?
+                              WHEN holder_status='pending'
+                                THEN COALESCE(holder_next_attempt_at,?)
+                              ELSE holder_next_attempt_at END,
+                            holder_last_error=CASE
+                              WHEN holder_status IN ('complete','failed')
+                                THEN 'fresh_rugcheck_required_for_migration_search'
+                              ELSE holder_last_error END,
+                            updated_at=?
+                        WHERE event_id=? AND search_status='pending'""",
+                        (
+                            retry_at,
+                            f"RugCheck must pass before Solana Tracker search: {reason}"[:500],
+                            requested_at,
+                            requested_at,
+                            requested_at,
+                            token["event_id"],
+                        ),
+                    )
+
+                run_write_transaction(
+                    connection,
+                    "defer_migration_for_fresh_rugcheck",
+                    defer_for_rugcheck,
+                    component="solana_tracker_collection",
+                )
                 LOGGER.info(
-                    "Solana Tracker /search deferred until RugCheck passes "
-                    "mint=%s event_id=%s reason=%s",
+                    "Solana Tracker /search deferred until fresh RugCheck "
+                    "evidence is available mint=%s event_id=%s retry_at=%s "
+                    "reason=%s",
                     token["mint"], token["event_id"],
-                    rugcheck.get("reason", "rugcheck_not_passed"),
+                    retry_at, reason,
                 )
                 return 0
         finally:
