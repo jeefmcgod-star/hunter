@@ -37,6 +37,20 @@ class CalloutRewardDisplayTests(unittest.TestCase):
         self.assertNotIn("third sentence", thesis_field.value)
         self.assertNotIn("Downside:", thesis_field.value)
 
+    def test_token_art_is_shown_as_large_embed_image(self):
+        image_url = "https://cdn.example/token.png"
+        embed = _callout_embed({
+            "mint": "ExampleMintAddress",
+            "decision_features_json": (
+                '{"token_profile":{"image_url":"'
+                + image_url
+                + '"}}'
+            ),
+            "assessment_json": "{}",
+        })
+        self.assertEqual(embed.image.url, image_url)
+        self.assertIsNone(embed.thumbnail.url)
+
 
 if __name__ == "__main__":
     unittest.main()

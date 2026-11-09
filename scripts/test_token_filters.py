@@ -1095,7 +1095,7 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
                     """INSERT INTO migration_enrichment_jobs
                     (event_id,mint,pool,event_received_at,search_status,
                      search_fee_total,search_data_received_at,created_at,updated_at)
-                    VALUES (?,?,?,?,'complete',2.7,?,?,?)""",
+                    VALUES (?,?,?,?,'complete',3.0,?,?,?)""",
                     (
                         event_id,
                         mint,

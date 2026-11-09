@@ -935,9 +935,9 @@ class CalloutOutcomeTests(unittest.TestCase):
                     {
                         "snapshot": {},
                         "metrics": {
-                            "volume_h24_usd": 125000,
                             "price_change_m5_pct": -4.2,
                             "price_change_h1_pct": -18.5,
+                            "price_change_h24_pct": 12.0,
                         },
                         "token_profile": {
                             "name": "Example Token",
@@ -998,16 +998,19 @@ class CalloutOutcomeTests(unittest.TestCase):
             + [field.name + "\n" + field.value for field in embed.fields]
         )
         self.assertEqual(embed.title, "Example Token ($EXAMPLE)")
-        self.assertEqual(embed.thumbnail.url, "https://cdn.example/token.png")
+        self.assertEqual(embed.image.url, "https://cdn.example/token.png")
         self.assertIn("ExampleMintAddress", rendered)
         self.assertIn("$25,000.00", rendered)
-        self.assertIn("$125,000.00", rendered)
-        self.assertIn("Motion (5m / 1h)", rendered)
+        self.assertIn("Price change (5m / 1h / 24h)", rendered)
         self.assertIn("5m: -4.2% (provider)", rendered)
         self.assertIn("1h: -18.5% (provider)", rendered)
+        self.assertIn("24h: 12% (provider)", rendered)
         self.assertEqual(
             [field.name for field in embed.fields],
-            ["Confidence", "Thesis", "Market cap", "Motion (5m / 1h)"],
+            [
+                "Confidence", "Thesis", "Market cap",
+                "Price change (5m / 1h / 24h)",
+            ],
         )
         self.assertEqual(embed.fields[2].value, "$25,000.00")
         self.assertNotIn("reward", rendered.casefold())
@@ -1023,11 +1026,11 @@ class CalloutOutcomeTests(unittest.TestCase):
         })
         momentum = next(
             field for field in embed.fields
-            if field.name == "Motion (5m / 1h)"
+            if field.name == "Price change (5m / 1h / 24h)"
         )
         self.assertEqual(
             momentum.value,
-            "5m: Unavailable\n1h: Unavailable",
+            "5m: Unavailable\n1h: Unavailable\n24h: Unavailable",
         )
 
     def test_discord_update_queries_skip_callouts_without_message_ids(self):

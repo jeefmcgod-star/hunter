@@ -77,7 +77,7 @@ class FakeSolanaTrackerClient:
         }
         self.search_payload = {
             "status": "success",
-            "data": [{"mint": "mint-1", "fees": {"total": 2.71}}],
+            "data": [{"mint": "mint-1", "fees": {"total": 3.0}}],
         }
 
     def get_latest_tokens(self, page=1):
@@ -887,7 +887,7 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         self._insert_migration_job(connection, "event-fees-boundary")
         connection.execute(
             """UPDATE migration_enrichment_jobs
-            SET search_status='complete',search_fee_total=2.7,
+            SET search_status='complete',search_fee_total=3.0,
                 search_data_received_at=? WHERE event_id='event-fees-boundary'""",
             (self.now.isoformat(),),
         )
@@ -898,7 +898,7 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         }
         passing = callouts._migration_search_fee_gate(connection, snapshot)
         connection.execute(
-            """UPDATE migration_enrichment_jobs SET search_fee_total=2.69
+            """UPDATE migration_enrichment_jobs SET search_fee_total=2.99
             WHERE event_id='event-fees-boundary'"""
         )
         failing = callouts._migration_search_fee_gate(connection, snapshot)

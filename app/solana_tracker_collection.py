@@ -183,8 +183,8 @@ def _search_fee_result(payload, mint):
             return "pending", None, "exact_mint_total_fees_missing_or_invalid"
         totals.append(total)
     if any(total < MIN_TOTAL_FEES_PAID_SOL for total in totals):
-        return "rejected", min(totals), "total_fees_paid_below_2_7_sol"
-    return "passed", min(totals), "total_fees_paid_at_or_above_2_7_sol"
+        return "rejected", min(totals), "total_fees_paid_below_minimum"
+    return "passed", min(totals), "total_fees_paid_at_or_above_minimum"
 
 
 def _migration_market_id(pool):

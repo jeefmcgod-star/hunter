@@ -1690,7 +1690,7 @@ class NarrativeAnalysisTests(unittest.TestCase):
             [
                 "Confidence",
                 "Thesis",
-                "Motion (5m / 1h)",
+                "Price change (5m / 1h / 24h)",
                 "1-hour reward rate",
                 "Post-callout peak mcap",
                 "Callout mcap",
@@ -1750,7 +1750,7 @@ class NarrativeAnalysisTests(unittest.TestCase):
             [
                 "Confidence",
                 "Thesis",
-                "Motion (5m / 1h)",
+                "Price change (5m / 1h / 24h)",
                 "1-hour reward rate",
                 "Post-callout peak mcap",
                 "Callout mcap",
@@ -1789,7 +1789,7 @@ class NarrativeAnalysisTests(unittest.TestCase):
             {
                 "Confidence",
                 "Thesis",
-                "Motion (5m / 1h)",
+                "Price change (5m / 1h / 24h)",
                 "1-hour reward rate",
                 "Post-callout peak mcap",
                 "Callout mcap",

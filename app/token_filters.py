@@ -10,7 +10,7 @@ from enum import Enum
 import math
 from typing import Any
 
-MIN_TOTAL_FEES_PAID_SOL = 2.7
+MIN_TOTAL_FEES_PAID_SOL = 3.0
 
 
 class CriterionStatus(str, Enum):

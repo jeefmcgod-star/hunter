@@ -528,7 +528,7 @@ def _callout_embed(callout):
     )
     image_url = profile.get("image_url")
     if isinstance(image_url, str) and image_url.startswith("https://"):
-        embed.set_thumbnail(url=image_url)
+        embed.set_image(url=image_url)
     thesis = assessment.get("groq_post_callout_thesis")
     thesis_generated = (
         isinstance(thesis, dict) and thesis.get("status") == "generated"
@@ -577,10 +577,11 @@ def _callout_embed(callout):
         inline=False,
     )
     embed.add_field(
-        name="Motion (5m / 1h)",
+        name="Price change (5m / 1h / 24h)",
         value=(
             f"5m: {_momentum_window_text(metrics, 'm5')}\n"
-            f"1h: {_momentum_window_text(metrics, 'h1')}"
+            f"1h: {_momentum_window_text(metrics, 'h1')}\n"
+            f"24h: {_momentum_window_text(metrics, 'h24')}"
         ),
         inline=False,
     )
