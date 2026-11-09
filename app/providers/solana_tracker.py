@@ -82,6 +82,8 @@ def _endpoint_name(path):
     parts = path.strip("/").split("/")
     if parts == ["tokens", "latest"]:
         return "latest_tokens"
+    if parts == ["search"]:
+        return "token_search"
     if len(parts) == 2 and parts[0] == "tokens":
         return "token_info"
     return "other"
@@ -731,6 +733,34 @@ class SolanaTrackerClient:
         if not isinstance(payload, dict):
             raise SolanaTrackerError(
                 "Solana Tracker token-info response was not an object."
+            )
+        return payload
+
+    def search_tokens(self, query, *, max_fees_total=None, limit=100):
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError("Solana Tracker search query must be non-empty.")
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 1 <= limit <= 500
+        ):
+            raise ValueError("Solana Tracker search limit must be from 1 to 500.")
+        params = {"query": query.strip(), "limit": limit}
+        if max_fees_total is not None:
+            if (
+                isinstance(max_fees_total, bool)
+                or not isinstance(max_fees_total, (int, float))
+                or not math.isfinite(max_fees_total)
+                or max_fees_total < 0
+            ):
+                raise ValueError("max_fees_total must be finite and non-negative.")
+            params["maxFeesTotal"] = max_fees_total
+        payload = self.get_json("/search", params=params)
+        if not isinstance(payload, dict) or not isinstance(
+            payload.get("data"), list
+        ):
+            raise SolanaTrackerError(
+                "Solana Tracker token-search response lacked a data list."
             )
         return payload
 

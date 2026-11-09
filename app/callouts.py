@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from app.token_filters import (
+    MAX_TOTAL_FEES_PAID_SOL,
     ObservedField,
     OverallStatus,
     evaluate_profile,
@@ -59,7 +60,6 @@ from app.token_analysis import (
     _solana_tracker_token_profile,
 )
 from app.x_social_scraper import scrape_x_evidence
-from app.migration_enrichment import MAX_MIGRATION_HOLDER_ATTEMPTS
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1024,6 +1024,7 @@ def _persist_eligibility_decision(
             and rugcheck_check.get("reason") in {
                 "no_exact_mint_rugcheck_observation_as_of_decision",
                 "rugcheck_observation_invalid_or_stale",
+                "holder_concentration_coverage_incomplete",
             }
         )
         if needs_fresh_rugcheck:
@@ -1035,14 +1036,13 @@ def _persist_eligibility_decision(
                 WHERE event_id=(SELECT event_id FROM migration_enrichment_jobs
                     WHERE mint=? ORDER BY datetime(event_received_at) DESC,event_id DESC
                     LIMIT 1)
-                  AND holder_attempt_count<?
                   AND (holder_status='complete' OR
                        (holder_status='pending' AND
                         (holder_next_attempt_at IS NULL OR
                          datetime(holder_next_attempt_at)<=datetime(?))))""",
                 (
                     evaluated_at, evaluated_at, snapshot.get("mint") or "",
-                    MAX_MIGRATION_HOLDER_ATTEMPTS, evaluated_at,
+                    evaluated_at,
                 ),
             )
 
@@ -1229,62 +1229,11 @@ def _stage(snapshot):
         return None
     if snapshot.get("lifecycle_launchpad") != "pump.fun":
         return None
-    if status == "MIGRATED_CONFIRMED":
-        if source == "pumpportal":
-            verified, _ = _verified_migration_evidence(snapshot, evidence)
-        elif source == "dexscreener_pumpswap":
-            verified, _ = _verified_pumpswap_migration_evidence(
-                snapshot, evidence
-            )
-        else:
-            verified = False
+    if status == "MIGRATED_CONFIRMED" and source == "pumpportal":
+        verified, _ = _verified_migration_evidence(snapshot, evidence)
         if verified:
             return "post-migration"
     return None
-
-
-def _verified_pumpswap_migration_evidence(snapshot, evidence):
-    """Validate exact-mint PumpSwap corroboration used after feed gaps."""
-    if not isinstance(evidence, dict):
-        return False, "invalid_pumpswap_migration_evidence"
-    pairing = evidence.get("pairing_context")
-    dex_id = str(evidence.get("dex_id") or "").strip().lower()
-    allowed_dex_ids = {"pumpswap", "pump-amm", "pump_amm"}
-    mint = snapshot.get("mint")
-    pair_address = snapshot.get("pair_address")
-    if (
-        evidence.get("migration_market_recovery") is not True
-        or evidence.get("provider") != "dexscreener"
-        or evidence.get("pumpportal_migration_event") is not False
-        or dex_id not in allowed_dex_ids
-        or not isinstance(pairing, dict)
-        or pairing.get("pairing_status") != "verified_exact_mint"
-        or pairing.get("target_token_mint") != mint
-        or pairing.get("pair_address") != pair_address
-        or str(pairing.get("dex_id") or "").strip().lower() != dex_id
-        or evidence.get("pair_address") != pair_address
-        or snapshot.get("pairing_status") != "verified_exact_mint"
-        or snapshot.get("target_token_mint") != mint
-        or not isinstance(mint, str)
-        or not isinstance(pair_address, str)
-    ):
-        return False, "pumpswap_migration_evidence_missing_or_mismatched"
-    observed_at = _profile_time(snapshot.get("lifecycle_observed_at"))
-    snapshot_time = _profile_time(snapshot.get("ts"))
-    market_time = _profile_time(evidence.get("market_source_ts"))
-    snapshot_market_time = _profile_time(snapshot.get("market_source_ts"))
-    if (
-        observed_at is None
-        or snapshot_time is None
-        or market_time is None
-        or snapshot_market_time is None
-        or observed_at != market_time
-        or observed_at > snapshot_time
-        or snapshot_market_time < observed_at
-        or snapshot_market_time > snapshot_time
-    ):
-        return False, "pumpswap_migration_observation_time_invalid"
-    return True, "verified_exact_mint_pumpswap_market_evidence"
 
 
 def _verified_migration_evidence(snapshot, evidence):
@@ -1326,8 +1275,6 @@ def _verified_migration_evidence(snapshot, evidence):
 
 
 def _filter_profile_for_stage(stage):
-    if stage == "almost-bonded":
-        return "almost_bonded"
     if stage == "post-migration":
         return "post_bond"
     raise ValueError(f"Unsupported callout stage: {stage!r}")
@@ -1756,7 +1703,7 @@ def _filter_profile_observation(
             None,
             unavailable_reason=(
                 "Solana Tracker risk.fees.total is unavailable; the "
-                "configured 3-unit minimum cannot be evaluated."
+                "configured 1-SOL minimum cannot be evaluated."
             ),
         ),
     }
@@ -1808,29 +1755,6 @@ def _filter_profile_observation(
     return observation
 
 
-def _pumpportal_creation_seen_before(connection, mint, snapshot_time):
-    if not isinstance(mint, str) or snapshot_time is None:
-        return False
-    row = connection.execute(
-        """SELECT event_json FROM pumpportal_token_creation_event_inbox
-        WHERE mint=? AND datetime(received_at)<=datetime(?)
-          AND processing_status='candidate_saved'
-        ORDER BY datetime(received_at),event_id LIMIT 1""",
-        (mint, snapshot_time.isoformat()),
-    ).fetchone()
-    if row is None:
-        return False
-    try:
-        event = json.loads(row["event_json"])
-    except (TypeError, json.JSONDecodeError):
-        return False
-    return (
-        isinstance(event, dict)
-        and event.get("txType") == "create"
-        and event.get("mint") == mint
-    )
-
-
 def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
     market_cap = _number(snapshot.get("market_cap_usd"))
     checks = {
@@ -1879,149 +1803,6 @@ def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
             "reason": "token_age_is_not_a_callout_eligibility_requirement",
         },
     }
-    if stage == "almost-bonded":
-        checks["social_analysis"] = {
-            "status": "DEFERRED",
-            "reason": "social_analysis_runs_only_after_verified_migration",
-        }
-        checks["callout"] = {
-            "status": "NOT_ELIGIBLE_AT_PRE_MIGRATION_STAGE",
-            "reason": "pre_migration_screen_only",
-        }
-        pairing = _pairing_context(snapshot, snapshot.get("mint"))
-        checks["exact_mint_pairing"] = {
-            "status": "PASS" if pairing.get("pairing_status") == "verified_exact_mint" else "FAIL",
-            "observed_value": pairing.get("pairing_status"),
-            "reason": pairing.get("pairing_reason"),
-        }
-        profile_name = "almost_bonded"
-        curve_row = connection.execute(
-            """SELECT initial_virtual_sol,virtual_sol_reserves,
-                      estimated_progress_pct,trade_count,buy_count,sell_count,
-                      pre_migration_checks_json,last_trade_at
-            FROM pumpportal_curve_tracking
-            WHERE mint=? AND migration_seen=0
-              AND datetime(last_trade_at)<=datetime(?)""",
-            (snapshot.get("mint"), snapshot.get("ts")),
-        ).fetchone()
-        curve_config = json.loads(
-            (ROOT / "config" / "collection.json").read_text(encoding="utf-8")
-        ).get("pumpportal_curve_tracking", {})
-        curve_progress = (
-            curve_row["estimated_progress_pct"] if curve_row is not None else None
-        )
-        near_bonded_minimum = _number(
-            curve_config.get("near_bonded_min_progress_pct", 85.0)
-        ) if isinstance(curve_config, dict) else 85.0
-        near_bonded_minimum = near_bonded_minimum or 85.0
-        checks["near_bonded_curve_progress"] = {
-            "status": (
-                "UNSUPPORTED" if curve_progress is None
-                else "PASS" if curve_progress >= near_bonded_minimum
-                else "FAIL"
-            ),
-            "observed_progress_pct": curve_progress,
-            "required_minimum_pct": near_bonded_minimum,
-            "source": "pumpportal_curve_tracking.estimated_progress_pct",
-            "reason": (
-                "no_as_of_curve_trade_observation"
-                if curve_progress is None else "configured_near_bonded_threshold"
-            ),
-        }
-        checks["pre_migration_trade_activity"] = {
-            "status": (
-                "UNSUPPORTED" if curve_row is None
-                else "PASS" if curve_row["trade_count"] >= 100
-                else "FAIL"
-            ),
-            "observed_trade_count": (
-                curve_row["trade_count"] if curve_row is not None else None
-            ),
-            "required_minimum": 100,
-            "source": "PumpPortal buys and sells since creation",
-        }
-        if pairing.get("pairing_status") != "verified_exact_mint":
-            checks["profile"] = {"status": "NOT_EVALUATED"}
-            _persist_eligibility_decision(
-                connection, snapshot, stage, checks,
-                decision_status="INELIGIBLE",
-            )
-            return False
-        evaluation = evaluate_profile(
-            profile_name,
-            {
-                "mint": snapshot.get("mint"),
-                "dex_id": snapshot.get("dex_id"),
-                "launchpad": snapshot.get("profile_launchpad"),
-                "market_cap_usd": ObservedField(
-                    market_cap,
-                    observed_at=snapshot.get("market_source_ts"),
-                    unavailable_reason=None if _market_data_is_as_of(snapshot) else "market_data_not_as_of_snapshot",
-                ),
-                "transactions_h24": ObservedField(
-                    snapshot.get("txns_h24"),
-                    observed_at=snapshot.get("market_source_ts"),
-                    unavailable_reason=None if _market_data_is_as_of(snapshot) else "market_data_not_as_of_snapshot",
-                ),
-                "has_social": ObservedField(
-                    None,
-                    unavailable_reason="deferred_until_verified_migration",
-                ),
-            },
-        )
-        checks["profile"] = {
-            "status": evaluation.status.value,
-            "provisional": True,
-            "criteria": {
-                name: {
-                    "status": result.status.value,
-                    "configured_value": _profile_log_value(result.configured_value),
-                    "observed_value": _profile_log_value(result.observed_value),
-                    "source_field": result.source_field,
-                    "reason": result.reason,
-                }
-                for name, result in evaluation.criteria.items()
-            },
-        }
-        market_cap_eligible = (
-            market_cap is not None
-            and 20_000 <= market_cap <= 100_000
-            and _market_data_is_as_of(snapshot)
-        )
-        curve_eligible = (
-            curve_progress is not None
-            and curve_progress >= near_bonded_minimum
-            and curve_row is not None
-            and curve_row["trade_count"] >= 100
-        )
-        explicitly_excluded = (
-            connection is not None
-            and connection.execute(
-                "SELECT 1 FROM candidate_tracking_exclusions WHERE mint=?",
-                (snapshot.get("mint"),),
-            ).fetchone() is not None
-        )
-        checks["candidate_tracking_exclusion"] = {
-            "status": "FAIL" if explicitly_excluded else "PASS",
-            "reason": (
-                "mint_is_explicitly_excluded"
-                if explicitly_excluded else "mint_not_excluded"
-            ),
-        }
-        _persist_eligibility_decision(
-            connection, snapshot, stage, checks,
-            decision_status=(
-                "INELIGIBLE" if not age_pass or not market_cap_eligible
-                or not curve_eligible
-                or explicitly_excluded
-                or pairing.get("pairing_status") != "verified_exact_mint"
-                else "PROVISIONAL"
-            ),
-        )
-        return (
-            age_pass and market_cap_eligible and curve_eligible
-            and not explicitly_excluded
-        )
     mint = snapshot.get("mint")
     if connection is not None and isinstance(mint, str):
         excluded = connection.execute(
@@ -2056,6 +1837,9 @@ def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
             _json(checks),
         )
         return False
+    checks["max_total_fees_paid"] = _migration_search_fee_gate(
+        connection, snapshot
+    )
     profile_name = _filter_profile_for_stage(stage)
     authority_evidence = _authority_resolution(
         connection,
@@ -2114,6 +1898,7 @@ def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
         evaluation.status is OverallStatus.ELIGIBLE
         and checks["hard_market_cap_minimum"]["status"] == "PASS"
         and checks["hard_market_cap_maximum"]["status"] == "PASS"
+        and checks["max_total_fees_paid"]["status"] == "PASS"
         and checks["frozen_rule"]["status"] == "PASS"
         and checks["rug_risk_gate"]["status"] == "PASS"
         and checks["holder_concentration_gate"]["status"] == "PASS"
@@ -2132,6 +1917,75 @@ def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
         )
         return False
     return True
+
+
+def _migration_search_fee_gate(connection, snapshot):
+    signature = snapshot.get("lifecycle_migration_signature")
+    mint = snapshot.get("mint")
+    decision_time = _profile_time(snapshot.get("ts"))
+    if (
+        not isinstance(signature, str)
+        or not signature
+        or not isinstance(mint, str)
+        or decision_time is None
+    ):
+        return {
+            "status": "UNSUPPORTED",
+            "reason": "verified_pumpportal_migration_search_missing",
+        }
+    row = connection.execute(
+        """SELECT j.search_status,j.search_fee_total,
+                  j.search_data_received_at
+        FROM migration_enrichment_jobs j
+        JOIN pumpportal_migration_event_inbox pp
+          ON pp.event_id=j.event_id AND pp.signature=?
+        WHERE j.mint=? AND datetime(j.event_received_at)<=datetime(?)
+        ORDER BY datetime(j.event_received_at) DESC,j.event_id DESC
+        LIMIT 1""",
+        (signature, mint, decision_time.isoformat()),
+    ).fetchone()
+    if row is None:
+        return {
+            "status": "UNSUPPORTED",
+            "reason": "verified_pumpportal_migration_search_missing",
+        }
+    fee_total = _number(row["search_fee_total"])
+    observed_at = _profile_time(row["search_data_received_at"])
+    if (
+        observed_at is None
+        or observed_at > decision_time
+        or row["search_status"] not in {"complete", "rejected"}
+    ):
+        return {
+            "status": "UNSUPPORTED",
+            "observed_value_sol": fee_total,
+            "required_maximum_sol": MAX_TOTAL_FEES_PAID_SOL,
+            "reason": "solana_tracker_search_evidence_missing_or_not_as_of",
+        }
+    return {
+        "status": (
+            "PASS" if row["search_status"] == "complete"
+            and fee_total is not None
+            and fee_total <= MAX_TOTAL_FEES_PAID_SOL
+            else "FAIL" if row["search_status"] == "rejected"
+            or fee_total is not None and fee_total > MAX_TOTAL_FEES_PAID_SOL
+            else "UNSUPPORTED"
+        ),
+        "observed_value_sol": fee_total,
+        "required_maximum_sol": MAX_TOTAL_FEES_PAID_SOL,
+        "source": "Solana Tracker GET /search maxFeesTotal",
+        "observed_at": row["search_data_received_at"],
+        "reason": (
+            "total_fees_paid_at_or_below_maximum"
+            if row["search_status"] == "complete"
+            and fee_total is not None
+            and fee_total <= MAX_TOTAL_FEES_PAID_SOL
+            else "total_fees_paid_above_maximum"
+            if row["search_status"] == "rejected"
+            or fee_total is not None and fee_total > MAX_TOTAL_FEES_PAID_SOL
+            else "total_fees_paid_missing_or_invalid"
+        ),
+    }
 
 
 def _directional_group(name, signals, *, source_conflicts=()):
@@ -2894,7 +2748,9 @@ def _snapshot_features(connection, row):
             "market_cap_usd_minimum": 20_000,
             "market_cap_usd_maximum": 100_000,
             "token_age_is_eligibility_gate": False,
-            "risk_fees_total_sol_proxy_minimum": 3,
+            "risk_fees_total_sol_minimum": 1,
+            "max_total_fees_paid_sol": MAX_TOTAL_FEES_PAID_SOL,
+            "max_total_fees_paid_source": "Solana Tracker GET /search maxFeesTotal",
             "at_least_one_social_link_required": True,
             "social_links_source": "Solana Tracker exact-mint token.strictSocials",
             "mint_authority_must_be_verified_absent": True,
@@ -3320,29 +3176,6 @@ def scan_new_snapshots():
                 stage = _stage(snapshot)
                 if snapshot.get("mint") is None:
                     if is_recheck:
-                        clear_callout_recheck(snapshot["id"])
-                    continue
-                if stage is None:
-                    if (
-                        snapshot.get("lifecycle_status") is not None
-                        or snapshot.get("lifecycle_observed_at") is not None
-                    ):
-                        if is_recheck:
-                            clear_callout_recheck(snapshot["id"])
-                        continue
-                    if not _pumpportal_creation_seen_before(
-                        connection,
-                        snapshot.get("mint"),
-                        _profile_time(snapshot.get("ts")),
-                    ):
-                        if is_recheck:
-                            clear_callout_recheck(snapshot["id"])
-                        continue
-                    stage = "almost-bonded"
-                if stage == "almost-bonded":
-                    if not _filter_profile_allows_snapshot(
-                        connection, row, snapshot, stage
-                    ) and is_recheck:
                         clear_callout_recheck(snapshot["id"])
                     continue
                 if stage != "post-migration":

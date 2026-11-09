@@ -46,7 +46,7 @@ class VerifiedMigrationCalloutTests(unittest.TestCase):
     def test_verified_migration_does_not_require_prior_active_observation(self):
         self.assertEqual(callouts._stage(self.snapshot), "post-migration")
 
-    def test_verified_exact_pumpswap_pair_recovers_a_missed_stream_event(self):
+    def test_exact_pumpswap_pair_without_pumpportal_event_is_not_eligible(self):
         observed_at = self.snapshot["lifecycle_observed_at"]
         candidate = {
             **self.snapshot,
@@ -72,7 +72,7 @@ class VerifiedMigrationCalloutTests(unittest.TestCase):
                 },
             }),
         }
-        self.assertEqual(callouts._stage(candidate), "post-migration")
+        self.assertIsNone(callouts._stage(candidate))
         self.assertIsNone(callouts._stage({
             **candidate,
             "pair_address": "different-pool",

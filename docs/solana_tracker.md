@@ -19,17 +19,20 @@ per-second rate; set `SOLANA_TRACKER_REQUESTS_PER_MINUTE` lower if the
 subscription has a stricter minute quota.
 
 Migration enrichment is ordered to avoid spending provider requests on
-rejected tokens: a current RugCheck `PASS` is required before `/tokens/{mint}`
-is requested. If RugCheck is unsupported or stale, enrichment waits for a
-fresh result; a RugCheck `FAIL` rejects the migration enrichment. Hunter checks
-the token-info response against the post-bond market, fee, social, and
-liquidity gates before requesting `/stats/{mint}/{pool}`. A failed precheck
-skips the stats request.
+rejected tokens: a fresh RugCheck `PASS` is required before `/search` or any
+other Solana Tracker endpoint is requested. RugCheck failure rejects the
+migration; missing or stale evidence stays queued. Hunter then queries
+`/search` for the exact mint with `maxFeesTotal=2.7` (SOL). An unfiltered exact
+mint lookup distinguishes an over-limit token from a token that is not yet
+indexed; missing or malformed evidence remains queued. Only a passing exact
+mint result proceeds to `/tokens/{mint}` and, when needed, `/stats/{mint}/{pool}`.
+The token-info `risk.fees.total` minimum is a separate gate of 1 SOL.
 
-For request conservation, Solana Tracker enrichment is limited to verified
-migrations. It does not scan or enrich pre-migration candidates, and it stops
-polling a mint after a callout is sent. Migration requests have a per-mint cap;
-post-callout outcome coverage may therefore be incomplete. The provider also
+Solana Tracker enrichment is limited to verified PumpPortal Pump.fun
+migrations; pre-migration tokens and DexScreener-only migration recovery do not
+produce callouts. Migration jobs stay durable and retry in event order with
+backoff until required provider evidence arrives or an explicit eligibility
+failure is recorded. The provider also
 enforces a 2,500-request monthly local
 safety ceiling per active key; this local ceiling does not imply provider
 entitlements.
@@ -64,36 +67,30 @@ requires checking the provider account or plan; the local client cannot restore
 provider authorization.
 
 Hunter's live collection does not call `/tokens/latest`; PumpPortal is the
-discovery source, so Solana Tracker requests are reserved for confirmed
-migrations. On a verified PumpPortal
-migration event, Hunter requests `GET /tokens/{mint}` with the token mint
-(contract address). PumpPortal's `pool` value can be a protocol label such as
-`pump-amm`, not a pool account address. Hunter maps that label to the provider
-market, requires an exact `token.mint` and pool `tokenAddress` match, selects
-the corresponding Solana Tracker `pools[].poolId`, and uses that actual pool
-ID in `GET /stats/{mint}/{poolId}`. It never sends the protocol label as the
-token mint or as the stats pool address. After the single `/tokens/{mint}`
-response, Hunter skips the stats request when known data already fails a hard
-post-bond prerequisite (market-cap bounds, minimum fees, required social link,
-or the frozen liquidity floor), or when token-info lacks fields required for a
-complete market snapshot. Otherwise, it fetches exact-pool stats because the
-frozen rule requires a 24-hour buy ratio. Skipped stats are recorded with the
-precheck reason; missing values remain unknown and never pass a gate. Failed,
-incomplete, or not-yet-indexed responses are not retried.
-Hunter marks market stats
-complete only when the exact-pool response contains the 24-hour buy and sell
-counts required by the frozen eligibility rule. Provider omissions can still
-leave data unavailable; missing data remains unknown
-and does not pass a gate.
-RugCheck holder requests are capped at three attempts per migration event,
-with retry delays capped at 60 seconds. These independent workers start from
-the same migration event, so holder and fee collection can proceed while market
-data is being indexed. Fee eligibility is evaluated separately from market
-data availability.
-Retries do not extend the token's age or market-cap tracking window. Reaching
-a request budget marks that provider stage failed/unknown; it never counts as
-a passed security or eligibility check. A successful stats lookup is reused;
-failed or incomplete 24-hour buy/sell responses are not retried. FDV is calculated as Solana Tracker USD
+discovery source. A validated Pump.fun migration event is persisted before
+eligibility work starts. RugCheck must pass before any Solana Tracker request.
+Hunter then calls `GET /search?query={mint}&maxFeesTotal=2.7`, verifies that a
+returned row has the exact mint and `fees.total` no greater than 2.7 SOL, and
+uses an unfiltered exact-mint search to distinguish an over-limit result from
+an index miss. Unknown or incomplete data remains queued. After this gate,
+Hunter requests `GET /tokens/{mint}`; PumpPortal's `pool` value can be a
+protocol label such as `pump-amm`, not a pool account address. Hunter maps
+that label to the provider market, requires an exact `token.mint` and pool
+`tokenAddress` match, selects the corresponding `Solana Tracker pools[].poolId`,
+and uses that actual pool ID in `GET /stats/{mint}/{poolId}`. The token-info
+`risk.fees.total` minimum is 1 SOL and is independent of the `/search`
+maximum-fees rule. It skips stats only when data already proves a hard
+post-migration prerequisite fails or when required base market fields are
+unavailable. Missing values remain unknown and never pass a gate.
+Hunter marks market stats complete only when the exact-pool response contains
+the 24-hour buy and sell counts required by the frozen eligibility rule.
+Provider omissions can still leave data unavailable; missing data remains
+unknown and does not pass a gate. RugCheck must pass before Solana Tracker
+enrichment. RugCheck, search, token-info, and market evidence retry with
+backoff while unavailable; unsupported data is never treated as a pass. There
+is no migration age cutoff or per-event request cap, so delayed evidence
+remains queued. A successful stats lookup is reused.
+FDV is calculated as Solana Tracker USD
 price multiplied by the provider's exact-pool token supply; both inputs and
 the calculation method are retained with the snapshot. The response-received
 time is stored as the market observation time; it is not represented as an
@@ -104,34 +101,27 @@ not 6h. Hunter keeps 6h volume and buy/sell counts unknown and marks them
 unsupported; it does not relabel 4h values as 6h. Token-info events can
 provide a 6h price change, which Hunter stores when present. The active
 `market_data_provider` is `solana_tracker`; the old DexScreener snapshot worker
-is disabled. One `/tokens/{mint}` response supplies a migration's fee, profile,
-authority, and base market fields. Before requesting exact-pool stats, Hunter
-checks whether token-info already proves a required market-cap, fee, social-link,
+is disabled. A passing `/search` fee result is followed by `/tokens/{mint}`,
+which supplies the independent risk-fee value, profile, authority, and base
+market fields. Before requesting exact-pool stats, Hunter checks whether
+token-info already proves a required market-cap, minimum risk-fee, social-link,
 or liquidity condition fails, or lacks the base fields needed for a complete
-snapshot. Those cases are recorded as skipped and do not spend a stats request.
-For remaining migrations, Hunter requests exact-pool stats because the frozen
-rule requires a 24-hour buy ratio.
-Migration enrichment uses one token-info attempt per event; subsequent
-scheduled polls do not repeat that request for the same event. No Solana
-Tracker observations are requested after a callout is sent. One mint is
-dispatched at a time, with pending migrations first and the provider-wide
-request limiter enforced. Missing or unsupported fields remain unknown, and
-callouts require a verified Solana Tracker snapshot.
+snapshot. For remaining migrations, Hunter requests exact-pool stats because
+the frozen rule requires a 24-hour buy ratio.
 
-The token-info selector keeps at most 55 due migrations queued at once, but
-dispatches only one mint per collection tick so newly received migrations can
-take priority on the next tick. Migration token-info requests are limited to
-one per migration event. Post-callout Solana Tracker polling is disabled. There is no
-Solana Tracker latest-token discovery or pre-migration token-info sampling in
-the live collection pass. Exact-mint validation remains required.
+The selector keeps at most 55 due migrations queued at once and dispatches one
+mint per collection tick, oldest first. Migration enrichment retries missing
+or invalid data with backoff and does not age out events or cap attempts.
+Post-callout and pre-migration token-info sampling are disabled. Exact-mint
+validation remains required.
 DexScreener social fields
 do not determine whether a token is queried; Solana Tracker's exact-mint
 `token.strictSocials` profile supplies links used by social eligibility. The
 worker stores `risk.fees.total` and the fee breakdown with observation time
-and status. This field is only a provisional proxy for the 3-unit Global Fees
-Paid eligibility threshold: the provider's public documentation does not
-establish lifetime completeness or confirm units. Missing, invalid, or stale
-values do not satisfy the threshold.
+and status. This independent risk-fee value must be at least 1 SOL. The
+separate `/search` `maxFeesTotal=2.7` rule enforces a maximum total-fees-paid
+eligibility value. Missing, invalid, stale, or not-yet-indexed values remain
+unsupported and cannot pass either gate.
 
 The same token-info response stores authority evidence only when its
 `token.mint` and pool `tokenAddress` exactly match the requested mint. Hunter
@@ -153,8 +143,7 @@ social posts. The profile is not a social-post ingestion source.
 The Solana Tracker worker selects due migration-enrichment jobs only, queues
 at most 55 per pass, and dispatches one mint at a time. It does not sample
 ordinary candidates, callout watches, or post-callout outcomes. The shared
-provider limiter can pace requests further; the local per-event attempt cap
-prevents repeat billing after a failed request.
+provider limiter paces requests; oldest pending events are processed first.
 
 Candidate dormancy and reactivation are controlled by the collector and
 PumpPortal migration state; Solana Tracker latest-token discovery is disabled
@@ -168,13 +157,12 @@ can be tuned or disabled through `callout_timing.snapshot_retention`.
 KOL trade history and other non-snapshot records are not subject to this
 retention policy.
 
-The steady-state request count is one `/tokens/{mint}` call for each confirmed
-migration that needs enrichment, plus at most one exact-pool `/stats` call when
-the precheck passes and the pool is present. Precheck failures use no stats
-request. The worst case is one token-info attempt and one stats attempt per
-migration; failed or missing data is not retried, and the local monthly request
-ceiling still applies. Solana Tracker discovery and post-callout sampling add
-zero requests in the live collector. Actual provider credits may weight endpoints
+The steady-state request count includes a `/search` eligibility lookup, one
+`/tokens/{mint}` call for each passing migration, and an exact-pool `/stats`
+call when remaining prechecks pass and the pool is present. Failed or missing
+data is retried and the local monthly request ceiling still applies. Solana
+Tracker discovery and post-callout sampling add zero requests in the live
+collector. Actual provider credits may weight endpoints
 differently from raw HTTP request counts, so the provider dashboard remains
 authoritative.
 

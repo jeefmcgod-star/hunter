@@ -12,28 +12,25 @@ audit record.
 |---|---|
 | PumpPortal | `subscribeMigration` only. Hunter does not subscribe to `subscribeNewToken` or per-token trade streams; unsolicited create/trade messages are ignored. Valid migration events are durably spooled and start post-migration enrichment. The feed does not promise historical replay. |
 | Solana RPC | A bounded `getTransaction` lookup uses the exact PumpPortal create-event signature at `finalized` commitment for migrated candidates currently within the configured market-cap range. Hunter accepts the block time only when the returned transaction succeeded, contains the requested signature, and has an exact-mint SPL Token `initializeMint`/`initializeMint2` instruction. Transient failures retry at most twice after the initial attempt; unresolved age blocks callouts. |
-| Solana Tracker | No `/tokens/latest` discovery, candidate polling, or post-callout sampling. Only verified PumpPortal migration jobs can request `/tokens/{mint}` once; exact-pool `/stats` is requested at most once and only if token-info does not already prove a hard prerequisite failure and the frozen 24-hour buy-ratio rule still needs it. Token-info also supplies fee, profile, and provider-reported authority observations. Requests share a provider-wide rate limiter and persisted request budget. |
+| Solana Tracker | No `/tokens/latest` discovery or pre-migration sampling. After fresh RugCheck PASS, each durable PumpPortal migration job queries `/search` with `maxFeesTotal=2.7` and verifies the exact mint; only a pass proceeds to `/tokens/{mint}` and exact-pool `/stats`. Token-info `risk.fees.total` has a separate minimum of 1 SOL. Missing data remains queued with backoff. Requests share a provider-wide rate limiter and persisted request budget. |
 | DexScreener | Routine batched market snapshots and exact-mint pair context remain active for known candidates; migration lookups are skipped after an exact-pool Solana Tracker snapshot has been saved. |
 | RugCheck | Timestamped security reports. Provider-reported authority fields are not direct on-chain proof. |
 
-A new automatic callout requires a verified PumpPortal migration event or a
-recovered exact-mint PumpSwap pair for a token with a valid PumpPortal creation
-event, exact-mint pairing, market cap from $20,000 through $100,000 inclusive, and a verified
-mint-creation age under 60 minutes. Age is derived from the finalized Solana
-RPC block time for the exact PumpPortal create-event transaction, not
-DexScreener pool age. Age at or above 60 minutes, or missing/unverified age,
-blocks the callout; queued messages are rechecked at dispatch. Before
-migration, the curve screen records only provisional results and explicitly
-defers social analysis. USD market-cap, holder, and fee gates remain
-unsupported until their post-migration sources can evaluate them. Full
-eligibility and social analysis run only after verified migration. A callout
-also requires at least one social or website link,
-a fresh `risk.fees.total >= 3` Solana Tracker observation, and fresh exact-mint
-Solana Tracker token-info claims that both mint and freeze authorities are
-`null`. Authority claims are provider-reported, not direct on-chain proof;
-missing, stale, conflicting, or malformed data remains unknown and fails the
-gate. The fee value is a provisional proxy for Global Fees Paid; documented
-lifetime completeness and units are unavailable.
+An automatic callout requires an exact PumpPortal Pump.fun migration event;
+DexScreener-only migration recovery and all pre-migration/Almost Bonded
+callouts are disabled. The checks run in order: fresh RugCheck PASS, exact-mint
+Solana Tracker `/search` `maxFeesTotal=2.7` (SOL), then the remaining filters.
+Hard market-cap bounds are $20,000-$100,000 inclusive; the frozen rule requires
+liquidity >=$10,000 and 24-hour buy ratio >=0.5. Solana Tracker token-info
+`risk.fees.total` must be >=1 SOL and an exact-mint profile must include a
+social link. RugCheck must be fresh (10 minutes), not mark the token rugged,
+have no danger-level risks or explicit concentration warning, and pass the
+complete non-pool holder limits: top 1 <=35%, top 5 <=65%, top 10 <=70%.
+Token age is not an eligibility gate. Directly verified present mint/freeze
+authorities fail; verified absent authorities pass. Missing direct authority
+evidence currently remains NOT_CONFIGURED and does not independently block.
+Missing required market/profile/RugCheck evidence blocks callouts and is
+retried rather than being treated as eligible.
 
 ## Public analysis metrics
 

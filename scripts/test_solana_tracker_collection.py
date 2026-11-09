@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+from app import callouts
 from app.db import (
     SQLITE_RUNTIME_BUSY_TIMEOUT_MS,
     connect as connect_hunter_database,
@@ -16,7 +17,6 @@ from app.solana_tracker_collection import (
     CALLOUT_WATCH_INTERVAL_SECONDS,
     MAX_CALLOUT_WATCH_TOKEN_INFO_ATTEMPTS_PER_MINT,
     MAX_MIGRATION_POOL_STATS_FAILURES,
-    MAX_MIGRATION_TOKEN_INFO_ATTEMPTS_PER_MINT,
     SolanaTrackerCollectionWorker,
     _token_authority_evidence,
     _token_profile_metadata,
@@ -74,6 +74,10 @@ class FakeSolanaTrackerClient:
                 },
             },
         }
+        self.search_payload = {
+            "status": "success",
+            "data": [{"mint": "mint-1", "fees": {"total": 2.0}}],
+        }
 
     def get_latest_tokens(self, page=1):
         self.calls.append(("latest", page))
@@ -86,6 +90,10 @@ class FakeSolanaTrackerClient:
         if self.token_info_error is not None:
             raise self.token_info_error
         return self.token_info_payload
+
+    def search_tokens(self, query, *, max_fees_total=None, limit=100):
+        self.calls.append(("search", query, max_fees_total, limit))
+        return self.search_payload
 
     def get_pool_stats(self, mint, pool_id):
         self.calls.append(("pool_stats", mint, pool_id))
@@ -103,7 +111,6 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         self.assertEqual(MAX_CALLOUT_WATCH_TOKEN_INFO_ATTEMPTS_PER_MINT, 0)
 
     def test_migration_market_data_uses_one_request_per_endpoint(self):
-        self.assertEqual(MAX_MIGRATION_TOKEN_INFO_ATTEMPTS_PER_MINT, 1)
         self.assertEqual(MAX_MIGRATION_POOL_STATS_FAILURES, 1)
 
     def setUp(self):
@@ -159,7 +166,7 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
             "event": {
                 "txType": "migrate",
                 "mint": mint,
-                "signature": "signature",
+                "signature": f"signature-{mint}",
                 "pool": "pool-1",
             } if status == "MIGRATED_CONFIRMED" else None,
         }
@@ -174,13 +181,49 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
                 "pump.fun",
                 status,
                 observed_at.isoformat(),
-                "signature" if status == "MIGRATED_CONFIRMED" else None,
+                f"signature-{mint}" if status == "MIGRATED_CONFIRMED" else None,
                 "pool-1" if status == "MIGRATED_CONFIRMED" else None,
                 json.dumps(evidence),
             ),
         )
 
+    def _insert_migration_job(
+        self, connection, event_id, *, mint=None, received_at=None,
+        pool="pump-amm",
+    ):
+        mint = mint or self.mint
+        received_at = received_at or self.now
+        signature = f"{event_id}-signature"
+        event = {
+            "txType": "migrate",
+            "mint": mint,
+            "signature": signature,
+            "pool": pool,
+        }
+        connection.execute(
+            """INSERT INTO pumpportal_migration_event_inbox
+            (event_id,signature,mint,pool,received_at,event_json,processing_status)
+            VALUES (?,?,?,?,?,?,'associated')""",
+            (
+                event_id, signature, mint, pool, received_at.isoformat(),
+                json.dumps(event),
+            ),
+        )
+        connection.execute(
+            """INSERT INTO migration_enrichment_jobs
+            (event_id,mint,pool,event_received_at,created_at,updated_at)
+            VALUES (?,?,?,?,?,?)""",
+            (
+                event_id, mint, pool, received_at.isoformat(),
+                received_at.isoformat(), received_at.isoformat(),
+            ),
+        )
+
     def test_collects_only_token_info_for_eligible_migrated_tokens(self):
+        connection = connect(self.db_path)
+        self._insert_migration_job(connection, "event-eligible")
+        connection.commit()
+        connection.close()
         result = self.worker.collect_once(now=self.now)
 
         self.assertEqual(
@@ -191,13 +234,17 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
                 "discovery_status": "disabled",
                 "discovery_records": 0,
                 "discovery_candidates_added": 0,
+                "search_requests": 1,
                 "token_info_requests": 1,
                 "token_info_failures": 0,
             },
         )
         self.assertEqual(
             self.api.calls,
-            [("token_info", self.mint)],
+            [
+                ("search", self.mint, 2.7, 100),
+                ("token_info", self.mint),
+            ],
         )
         connection = sqlite3.connect(self.db_path)
         row = connection.execute(
@@ -262,12 +309,17 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
                 evidence_json=? WHERE snapshot_id=?""",
             (json.dumps(evidence), self.snapshot_id),
         )
+        connection.execute(
+            "DELETE FROM migration_enrichment_jobs WHERE mint=?",
+            (self.mint,),
+        )
+        connection.execute(
+            "DELETE FROM pumpportal_migration_event_inbox WHERE mint=?",
+            (self.mint,),
+        )
         eligible = self.worker._eligible_tokens(connection, self.now)
         connection.close()
-        self.assertEqual(
-            [(row["snapshot_id"], row["mint"]) for row in eligible],
-            [(self.snapshot_id, self.mint)],
-        )
+        self.assertEqual(eligible, [])
 
     def test_token_profile_requires_exact_mint_and_filters_unsafe_links(self):
         mismatched = _token_profile_metadata(
@@ -306,31 +358,15 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
             ],
         )
 
-    def test_discovery_recovers_after_persistent_database_lock(self):
-        blocker = sqlite3.connect(self.db_path, timeout=0)
-        blocker.execute("PRAGMA journal_mode=WAL")
-        blocker.execute("BEGIN IMMEDIATE")
-        blocker.execute(
-            "INSERT INTO candidates (mint,first_seen_at) VALUES ('lock-holder',?)",
-            (self.now.isoformat(),),
-        )
-        try:
-            with patch("app.db.SQLITE_RUNTIME_BUSY_TIMEOUT_MS", 1):
-                with patch("app.db.time.sleep"):
-                    deferred = self.worker.discover_if_due(now=self.now)
-            self.assertEqual(deferred["status"], "deferred_database_lock")
-            self.assertEqual(self.api.calls, [])
-        finally:
-            blocker.rollback()
-            blocker.close()
-
+    def test_latest_token_discovery_stays_disabled(self):
         self.api.latest_payload = [{
             "token": {"mint": "So11111111111111111111111111111111111111112", "symbol": "SOL"},
             "pools": [],
         }]
         result = self.worker.discover_if_due(now=self.now)
-        self.assertEqual(result["status"], "completed")
-        self.assertEqual(self.api.calls, [("latest", 1)])
+        self.assertEqual(result["status"], "disabled")
+        self.assertEqual(result["requests"], 0)
+        self.assertEqual(self.api.calls, [])
 
     def test_authority_parser_fails_closed_for_missing_or_malformed_fields(self):
         base = {
@@ -412,6 +448,7 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
 
     def test_confirmed_migration_overrides_old_candidate_exclusion(self):
         connection = connect(self.db_path)
+        self._insert_migration_job(connection, "event-excluded")
         connection.execute(
             """INSERT INTO candidate_tracking_exclusions
             (mint,excluded_at,snapshot_id,failed_criteria_json)
@@ -425,6 +462,7 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         self.assertEqual([row["mint"] for row in eligible], [self.mint])
 
     def test_only_verified_migrated_pairs_are_requested_even_below_market_cap(self):
+        self.api.search_payload["data"][0]["mint"] = "mint-3"
         connection = connect(self.db_path)
         for index, updates in enumerate((
             {"status": "CURVE_ACTIVE"},
@@ -464,6 +502,16 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
                 status=updates["status"],
                 mint=mint,
             )
+            if (
+                updates["status"] == "MIGRATED_CONFIRMED"
+                and columns["pairing_status"] == "verified_exact_mint"
+            ):
+                self._insert_migration_job(
+                    connection,
+                    f"event-{mint}",
+                    mint=mint,
+                    received_at=self.now + timedelta(seconds=index),
+                )
         connection.commit()
         connection.close()
 
@@ -475,9 +523,14 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
             [call for call in self.api.calls if call[0] == "token_info"],
             [("token_info", "mint-3")],
         )
+        self.assertEqual(
+            [call[0] for call in self.api.calls],
+            ["search", "token_info"],
+        )
 
     def test_token_info_is_requested_even_when_legacy_dex_social_flag_is_null(self):
         connection = connect(self.db_path)
+        self._insert_migration_job(connection, "event-null-social")
         connection.execute(
             "UPDATE snapshots SET has_social=NULL WHERE id=?",
             (self.snapshot_id,),
@@ -491,27 +544,26 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         self.assertEqual(result["token_info_requests"], 1)
         self.assertIn(("token_info", self.mint), self.api.calls)
 
-    def test_successful_candidate_request_is_not_repeated_next_day(self):
-        self.worker.collect_once(now=self.now)
-        next_day = self.now + timedelta(days=2)
-        due = self.worker.collect_once(now=next_day)
+    def test_unmigrated_candidate_is_not_enriched(self):
+        result = self.worker.collect_once(now=self.now)
+        self.assertEqual(result["search_requests"], 0)
+        self.assertEqual(result["token_info_requests"], 0)
+        self.assertEqual(self.api.calls, [])
 
-        self.assertEqual(due["token_info_requests"], 0)
-        self.assertEqual(
-            [call[0] for call in self.api.calls].count("token_info"),
-            1,
-        )
-
-    def test_failed_request_is_not_retried(self):
+    def test_failed_migration_request_remains_queued_for_retry(self):
+        connection = connect(self.db_path)
+        self._insert_migration_job(connection, "event-retry")
+        connection.commit()
+        connection.close()
         self.api.token_info_error = SolanaTrackerError("temporary failure")
         first = self.worker.collect_once(now=self.now)
-        later = self.worker.collect_once(now=self.now + timedelta(days=2))
         self.api.token_info_error = None
+        later = self.worker.collect_once(now=self.now + timedelta(days=2))
 
         self.assertEqual(first["token_info_failures"], 1)
-        self.assertEqual(later["token_info_requests"], 0)
+        self.assertEqual(later["token_info_requests"], 1)
         self.assertEqual(
-            [call[0] for call in self.api.calls].count("token_info"), 1
+            [call[0] for call in self.api.calls].count("token_info"), 2
         )
         connection = sqlite3.connect(self.db_path)
         statuses = connection.execute(
@@ -519,27 +571,22 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
             ORDER BY id"""
         ).fetchall()
         connection.close()
-        self.assertEqual(statuses, [("failed",)])
+        self.assertEqual(statuses, [("failed",), ("success",)])
 
-    def test_market_stats_failure_keeps_fee_result_without_retry(self):
+    def test_market_stats_failure_keeps_fee_result_and_retries(self):
         self.api.token_info_payload["pools"] = [{
             "poolId": "11111111111111111111111111111111",
             "tokenAddress": self.mint,
             "quoteToken": "So11111111111111111111111111111111111111112",
             "market": "pumpswap",
             "price": {"usd": 0.01},
+            "marketCap": {"usd": 25_000},
             "tokenSupply": 1000000,
             "liquidity": {"usd": 10000},
         }]
         self.api.pool_stats_error = SolanaTrackerError("temporary stats failure")
         connection = connect(self.db_path)
-        connection.execute(
-            """INSERT INTO migration_enrichment_jobs
-            (event_id,mint,pool,event_received_at,created_at,updated_at)
-            VALUES ('event-1',?,'pump-amm',?,?,?)""",
-            (self.mint, self.now.isoformat(), self.now.isoformat(),
-             self.now.isoformat()),
-        )
+        self._insert_migration_job(connection, "event-1")
         connection.commit()
         connection.close()
 
@@ -558,9 +605,9 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
 
         self.assertEqual(result["token_info_failures"], 0)
         self.assertEqual(observation, ("success", "failed"))
-        self.assertEqual(job[:3], ("complete", "failed", 1))
-        self.assertIsNone(job[3])
-        self.assertIn("remained unavailable", job[4])
+        self.assertEqual(job[:3], ("complete", "pending", 1))
+        self.assertIsNotNone(job[3])
+        self.assertIn("temporary stats failure", job[4])
 
         self.assertEqual(
             [call[0] for call in self.api.calls].count("pool_stats"), 1
@@ -583,13 +630,7 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
             "24h": {"buys": 60, "sells": 40, "volume": {"total": 500}},
         }
         connection = connect(self.db_path)
-        connection.execute(
-            """INSERT INTO migration_enrichment_jobs
-            (event_id,mint,pool,event_received_at,created_at,updated_at)
-            VALUES ('event-fee-fail',?,'pump-amm',?,?,?)""",
-            (self.mint, self.now.isoformat(), self.now.isoformat(),
-             self.now.isoformat()),
-        )
+        self._insert_migration_job(connection, "event-fee-fail")
         connection.commit()
         connection.close()
 
@@ -618,13 +659,7 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
 
     def test_migration_waits_for_rugcheck_pass_before_tracker_request(self):
         connection = connect(self.db_path)
-        connection.execute(
-            """INSERT INTO migration_enrichment_jobs
-            (event_id,mint,pool,event_received_at,created_at,updated_at)
-            VALUES ('event-rugcheck-pending',?,'pump-amm',?,?,?)""",
-            (self.mint, self.now.isoformat(), self.now.isoformat(),
-             self.now.isoformat()),
-        )
+        self._insert_migration_job(connection, "event-rugcheck-pending")
         connection.commit()
         connection.close()
 
@@ -636,6 +671,105 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
 
         self.assertEqual(result["token_info_requests"], 0)
         self.assertEqual(self.api.calls, [])
+
+    def test_search_maximum_total_fees_rejects_before_token_info(self):
+        connection = connect(self.db_path)
+        self._insert_migration_job(connection, "event-fees-over-limit")
+        connection.commit()
+        connection.close()
+        self.api.search_payload = {
+            "status": "success",
+            "data": [{"mint": self.mint, "fees": {"total": 2.71}}],
+        }
+
+        result = self.worker.collect_once(now=self.now)
+
+        self.assertEqual(result["search_requests"], 1)
+        self.assertEqual(result["token_info_requests"], 0)
+        self.assertNotIn(("token_info", self.mint), self.api.calls)
+        connection = sqlite3.connect(self.db_path)
+        status = connection.execute(
+            """SELECT search_status,search_fee_total,fee_status,dex_status
+            FROM migration_enrichment_jobs
+            WHERE event_id='event-fees-over-limit'"""
+        ).fetchone()
+        connection.close()
+        self.assertEqual(
+            status,
+            ("rejected", 2.71, "skipped_fee_ceiling", "skipped_fee_ceiling"),
+        )
+
+    def test_missing_search_fee_evidence_remains_queued_for_retry(self):
+        connection = connect(self.db_path)
+        self._insert_migration_job(connection, "event-search-retry")
+        connection.commit()
+        connection.close()
+        self.api.search_payload = {"status": "success", "data": []}
+
+        first = self.worker.collect_once(now=self.now)
+        later = self.worker.collect_once(now=self.now + timedelta(days=2))
+
+        self.assertEqual(first["search_requests"], 1)
+        self.assertEqual(later["search_requests"], 1)
+        self.assertEqual(first["token_info_requests"], 0)
+        self.assertEqual(later["token_info_requests"], 0)
+        self.assertEqual(
+            [call[0] for call in self.api.calls].count("search"), 4
+        )
+        connection = sqlite3.connect(self.db_path)
+        job = connection.execute(
+            """SELECT search_status,search_attempt_count,search_next_attempt_at
+            FROM migration_enrichment_jobs WHERE event_id='event-search-retry'"""
+        ).fetchone()
+        connection.close()
+        self.assertEqual(job[0:2], ("pending", 2))
+        self.assertIsNotNone(job[2])
+
+    def test_due_migration_events_are_processed_oldest_first(self):
+        connection = connect(self.db_path)
+        self._insert_migration_job(
+            connection,
+            "event-newer",
+            mint="mint-newer",
+            received_at=self.now + timedelta(seconds=2),
+        )
+        self._insert_migration_job(
+            connection,
+            "event-older",
+            mint="mint-older",
+            received_at=self.now + timedelta(seconds=1),
+        )
+        connection.commit()
+        connection.close()
+
+        self.worker.collect_once(now=self.now + timedelta(minutes=1))
+
+        self.assertEqual(self.api.calls[0][0:2], ("search", "mint-older"))
+
+    def test_search_maximum_total_fees_gate_is_inclusive(self):
+        connection = connect(self.db_path)
+        connection.row_factory = sqlite3.Row
+        self._insert_migration_job(connection, "event-fees-boundary")
+        connection.execute(
+            """UPDATE migration_enrichment_jobs
+            SET search_status='complete',search_fee_total=2.7,
+                search_data_received_at=? WHERE event_id='event-fees-boundary'""",
+            (self.now.isoformat(),),
+        )
+        snapshot = {
+            "mint": self.mint,
+            "lifecycle_migration_signature": "event-fees-boundary-signature",
+            "ts": (self.now + timedelta(seconds=1)).isoformat(),
+        }
+        passing = callouts._migration_search_fee_gate(connection, snapshot)
+        connection.execute(
+            """UPDATE migration_enrichment_jobs SET search_fee_total=2.71
+            WHERE event_id='event-fees-boundary'"""
+        )
+        failing = callouts._migration_search_fee_gate(connection, snapshot)
+        connection.close()
+        self.assertEqual(passing["status"], "PASS")
+        self.assertEqual(failing["status"], "FAIL")
 
     def test_legacy_failed_migration_is_not_retried(self):
         pool_id = "11111111111111111111111111111111"
@@ -653,16 +787,19 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
             "24h": {"buys": 60, "sells": 40},
         }
         connection = connect(self.db_path)
+        self._insert_migration_job(connection, "legacy-event")
         connection.execute(
-            """INSERT INTO migration_enrichment_jobs
-            (event_id,mint,pool,event_received_at,fee_status,fee_attempt_count,
-             dex_status,dex_attempt_count,dex_last_error,created_at,updated_at)
-            VALUES ('legacy-event',?,'pump-amm',?,'complete',2,'failed',2,?,?,?)""",
+            """UPDATE migration_enrichment_jobs
+            SET search_status='complete',search_fee_total=2.0,
+                search_data_received_at=?,fee_status='complete',
+                fee_attempt_count=2,dex_status='failed',dex_attempt_count=2,
+                dex_last_error=?,updated_at=?
+            WHERE event_id='legacy-event'""",
             (
-                self.mint, self.now.isoformat(),
+                self.now.isoformat(),
                 "Solana Tracker exact migration market remained unavailable "
                 "after 2 attempts; market fields remain unknown.",
-                self.now.isoformat(), self.now.isoformat(),
+                self.now.isoformat(),
             ),
         )
         connection.execute(
@@ -700,18 +837,13 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
             "quoteToken": "So11111111111111111111111111111111111111112",
             "market": "pumpswap",
             "price": {"usd": 0.01},
+            "marketCap": {"usd": 25_000},
             "tokenSupply": 1_000_000,
             "liquidity": {"usd": 10_000},
         }]
         self.api.pool_stats_payload = {"1h": {"buys": 10, "sells": 2}}
         connection = connect(self.db_path)
-        connection.execute(
-            """INSERT INTO migration_enrichment_jobs
-            (event_id,mint,pool,event_received_at,created_at,updated_at)
-            VALUES ('event-missing-h24',?,'pump-amm',?,?,?)""",
-            (self.mint, self.now.isoformat(), self.now.isoformat(),
-             self.now.isoformat()),
-        )
+        self._insert_migration_job(connection, "event-missing-h24")
         connection.commit()
         connection.close()
 
@@ -729,10 +861,14 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         connection.close()
         self.assertEqual(observation[0], "failed")
         self.assertIn("required 24h buy/sell counts", observation[1])
-        self.assertEqual(job[0], "failed")
-        self.assertIsNone(job[1])
+        self.assertEqual(job[0], "pending")
+        self.assertIsNotNone(job[1])
 
     def test_invalid_fee_payload_counts_as_failure_and_retries(self):
+        connection = connect(self.db_path)
+        self._insert_migration_job(connection, "event-invalid-fees")
+        connection.commit()
+        connection.close()
         self.api.token_info_payload = {"risk": {"fees": {"total": "unknown"}}}
         result = self.worker.collect_once(now=self.now)
         self.assertEqual(result["token_info_failures"], 1)
@@ -746,7 +882,7 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         self.assertIsNone(row[1])
         self.assertIn("token mint", row[2])
 
-    def test_latest_tokens_discovery_adds_candidates_and_pool_metadata(self):
+    def test_latest_tokens_discovery_does_not_add_candidates(self):
         new_mint = "So11111111111111111111111111111111111111112"
         self.api.latest_payload = [
             {
@@ -757,22 +893,21 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
 
         result = self.worker.discover_if_due(now=self.now)
 
-        self.assertEqual(result["status"], "completed")
-        self.assertEqual(result["records_returned"], 1)
-        self.assertEqual(result["candidates_added"], 1)
+        self.assertEqual(result["status"], "disabled")
+        self.assertEqual(result["records_returned"], 0)
+        self.assertEqual(result["candidates_added"], 0)
         connection = sqlite3.connect(self.db_path)
         candidate = connection.execute(
-            """SELECT symbol,first_mcap,last_pool_seen_at
-            FROM candidates WHERE mint=?""",
+            "SELECT 1 FROM candidates WHERE mint=?",
             (new_mint,),
         ).fetchone()
         pool = connection.execute(
             "SELECT mint FROM pools WHERE pool_address='pool-new'"
         ).fetchone()
         connection.close()
-        self.assertEqual(candidate[:2], ("SOL", 12000.0))
-        self.assertEqual(candidate[2], self.now.isoformat())
-        self.assertEqual(pool, (new_mint,))
+        self.assertIsNone(candidate)
+        self.assertIsNone(pool)
+        self.assertEqual(self.api.calls, [])
 
     def test_latest_tokens_discovery_does_not_restore_excluded_mint(self):
         excluded_mint = "So11111111111111111111111111111111111111112"
@@ -806,7 +941,7 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         connection.close()
         self.assertIsNone(pool)
 
-    def test_latest_tokens_reactivates_dormant_exact_mint_at_threshold(self):
+    def test_latest_tokens_does_not_reactivate_dormant_exact_mint(self):
         mint = "So11111111111111111111111111111111111111112"
         connection = connect(self.db_path)
         connection.execute(
@@ -837,23 +972,21 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
 
         result = self.worker.discover_if_due(now=self.now)
 
+        self.assertEqual(result["status"], "disabled")
         self.assertEqual(result["candidates_added"], 0)
         connection = connect(self.db_path)
         try:
-            self.assertIsNone(connection.execute(
+            self.assertIsNotNone(connection.execute(
                 "SELECT 1 FROM candidate_tracking_exclusions WHERE mint=?",
                 (mint,),
             ).fetchone())
-            self.assertEqual(
-                connection.execute(
-                    "SELECT mint FROM pools WHERE pool_address='pool-reactivated'"
-                ).fetchone()[0],
-                mint,
-            )
+            self.assertIsNone(connection.execute(
+                "SELECT 1 FROM pools WHERE pool_address='pool-reactivated'"
+            ).fetchone())
         finally:
             connection.close()
 
-    def test_discovery_is_rate_limited_and_budget_rejections_are_not_http_requests(self):
+    def test_disabled_discovery_does_not_call_latest_tokens(self):
         first = self.worker.discover_if_due(now=self.now)
         second = self.worker.discover_if_due(now=self.now + timedelta(minutes=4))
         self.api.latest_error = SolanaTrackerError(
@@ -862,13 +995,15 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         )
         rejected = self.worker.discover_if_due(now=self.now + timedelta(minutes=30))
 
-        self.assertEqual(first["requests"], 1)
-        self.assertEqual(second["status"], "not_due")
+        self.assertEqual(first["status"], "disabled")
+        self.assertEqual(first["requests"], 0)
+        self.assertEqual(second["status"], "disabled")
         self.assertEqual(second["requests"], 0)
         self.assertEqual(rejected["requests"], 0)
-        self.assertEqual(rejected["status"], "failed")
+        self.assertEqual(rejected["status"], "disabled")
+        self.assertEqual(self.api.calls, [])
 
-    def test_discovery_429_retry_after_overrides_normal_interval(self):
+    def test_disabled_discovery_does_not_retry_rate_limited_latest_request(self):
         self.api.latest_error = SolanaTrackerError(
             "rate limited",
             http_status=429,
@@ -883,12 +1018,16 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
             now=self.now + timedelta(seconds=120)
         )
 
-        self.assertEqual(first["status"], "failed")
-        self.assertEqual(before_retry["status"], "not_due")
-        self.assertEqual(retry["status"], "failed")
-        self.assertEqual([call[0] for call in self.api.calls].count("latest"), 2)
+        self.assertEqual(first["status"], "disabled")
+        self.assertEqual(before_retry["status"], "disabled")
+        self.assertEqual(retry["status"], "disabled")
+        self.assertEqual(self.api.calls, [])
 
-    def test_token_info_429_is_not_retried(self):
+    def test_token_info_429_remains_queued_for_retry(self):
+        connection = connect(self.db_path)
+        self._insert_migration_job(connection, "event-429")
+        connection.commit()
+        connection.close()
         self.api.token_info_error = SolanaTrackerError(
             "rate limited",
             http_status=429,
@@ -896,13 +1035,14 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         )
 
         first = self.worker.collect_once(now=self.now)
+        self.api.token_info_error = None
         retry = self.worker.collect_once(now=self.now + timedelta(days=1))
 
         self.assertEqual(first["token_info_failures"], 1)
-        self.assertEqual(retry["token_info_requests"], 0)
+        self.assertEqual(retry["token_info_requests"], 1)
         self.assertEqual(
             [call[0] for call in self.api.calls].count("token_info"),
-            1,
+            2,
         )
 
 

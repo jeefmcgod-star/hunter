@@ -5,12 +5,6 @@ from datetime import datetime, timedelta, timezone
 from app.db import run_write_transaction
 
 
-# Holder data is migration-triggered. Three bounded requests are enough to
-# allow RugCheck time to index the mint without repeatedly charging/hammering
-# the endpoint for a token whose report is not available.
-MAX_MIGRATION_HOLDER_ATTEMPTS = 3
-
-
 STAGE_FIELDS = {
     "dex": (
         "dex_attempt_count", "dex_status", "dex_first_request_at",

@@ -87,6 +87,31 @@ class SolanaTrackerProviderTests(unittest.TestCase):
         self.assertEqual(seen_keys, ["key-a", "key-b", "key-c", "key-a"])
         client.close()
 
+    def test_token_search_applies_maximum_total_fees_filter(self):
+        requests = []
+
+        def handler(request):
+            requests.append(request)
+            return httpx.Response(
+                200,
+                json={"status": "success", "data": [
+                    {"mint": "mint-1", "fees": {"total": 2.7}}
+                ]},
+            )
+
+        client = self.make_client(
+            api_keys=("key-a",),
+            client=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
+        response = client.search_tokens(
+            "mint-1", max_fees_total=2.7, limit=100,
+        )
+
+        self.assertEqual(response["data"][0]["mint"], "mint-1")
+        self.assertEqual(requests[0].url.path, "/search")
+        self.assertEqual(requests[0].url.params["query"], "mint-1")
+        self.assertEqual(requests[0].url.params["maxFeesTotal"], "2.7")
+        client.close()
 
 
 

@@ -50,11 +50,11 @@ provide a replay guarantee, so received events are spooled and the websocket
 reconnects with bounded backoff. Existing legacy creation records may remain in
 the database, but the active PumpPortal worker no longer creates new ones.
 
-Solana Tracker's `/tokens/latest` page 1 is polled every 30 minutes for
-discovery. It returns at most 100 tokens and is not complete market coverage.
-DexScreener supplies batched market snapshots for known candidates. Solana
-Tracker token-info requests are limited to qualifying migrated candidates;
-shared request pacing, retry handling, request budgets, and usage state are
+Solana Tracker `/tokens/latest` discovery and pre-migration sampling are
+disabled. After a validated PumpPortal migration passes fresh RugCheck,
+Hunter checks the exact mint with `/search?maxFeesTotal=2.7`; only a passing
+result proceeds to token-info and exact-pool market statistics. Solana Tracker
+token-info requests, retry handling, request budgets, and usage state are
 documented in [solana_tracker.md](./solana_tracker.md).
 When a candidate is deferred for missing market history, its next observation
 is scheduled relative to the latest saved market snapshot; rescanning the same
@@ -64,24 +64,29 @@ for observed-history and provider price changes. Conflicting direction across
 sources or a negative 5m, 1h, or 6h reading defers the callout; timing-hold
 expiry cannot override a measured downtrend.
 
-New automatic callouts require all of the following at decision time:
+New automatic callouts require a validated PumpPortal Pump.fun migration and
+the following ordered gates:
 
-- a PumpPortal migration event for the exact mint and destination pool, or a
-  recovered exact-mint PumpSwap pair for a mint with a valid PumpPortal
-  creation event;
-- a finalized, verified mint age under 60 minutes (unknown age blocks);
-- market cap of at least $20,000;
-- at least one provider-reported social or website link;
-- a fresh Solana Tracker `risk.fees.total` observation of at least 10, used
-  only as a provisional proxy for Global Fees Paid;
-- fresh Solana Tracker token-info evidence for the exact mint reporting both
-  mint and freeze authorities as `null`.
+1. Fresh RugCheck evidence must pass; a rug/danger/concentration rejection
+   stops processing.
+2. Solana Tracker `/search` must return the exact mint with total fees paid no
+   greater than 2.7 SOL.
+3. Solana Tracker token-info `risk.fees.total` must be at least 1 SOL, and the
+   exact-mint profile must include a social link.
+4. Remaining eligibility checks require market cap of $20,000-$100,000
+   inclusive, liquidity of at least $10,000, and a 24-hour buy ratio of at
+   least 0.5. RugCheck must have no danger-level risks or explicit
+   concentration warning and must meet the top-1 <=35%, top-5 <=65%, and
+   top-10 <=70% holder limits.
 
-Solana Tracker authority claims are provider-reported, not direct on-chain
-proof. An explicit `null` is treated as disabled only when both authority
-fields are present and valid for the exact mint; missing, stale, conflicting,
-or malformed data remains unknown and does not satisfy a gate. A social link
-is not a social-post narrative or engagement signal.
+The verified migration and fee evidence must be available as of the callout
+decision. Missing provider evidence remains queued for retry; no local
+migration age or per-event request cutoff drops it. Token age is not an
+eligibility gate. Directly verified present mint/freeze authorities fail and
+verified absent authorities pass; missing direct authority evidence remains
+NOT_CONFIGURED and does not independently block. A profile link is not a
+social-post narrative or engagement signal. Existing timing and final
+assessment gates still run after these hard eligibility checks.
 
 After a conclusive hard-gate failure, Hunter excludes that mint from routine
 collection. Existing candidate, snapshot, security, and callout history is

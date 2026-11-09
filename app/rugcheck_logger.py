@@ -32,7 +32,6 @@ from app.db import (
 )
 from app.callout_rechecks import enqueue_latest_callout_recheck
 from app.migration_enrichment import (
-    MAX_MIGRATION_HOLDER_ATTEMPTS,
     record_stage_request,
     stage_retry_at,
 )
@@ -51,7 +50,6 @@ RUGCHECK_DNS_BACKOFF_MAX_SECONDS = 300.0
 CHECK_INTERVAL_SECONDS = 2
 REQUEST_INTERVAL_SECONDS = 3
 MAX_MINTS_PER_PASS = 6
-MIGRATION_ENRICHMENT_MAX_AGE = timedelta(minutes=60)
 RECENT_SNAPSHOT_WINDOW = timedelta(minutes=3)
 HEADERS = {"Accept": "application/json"}
 _SCHEMA_READY_PATHS = set()
@@ -627,31 +625,16 @@ def select_migration_candidates(connection, now=None, limit=MAX_MINTS_PER_PASS):
                      AS sells_h24
            FROM migration_enrichment_jobs j
            WHERE j.holder_status='pending'
-             AND j.holder_attempt_count<?
              AND (j.holder_next_attempt_at IS NULL
                   OR datetime(j.holder_next_attempt_at)<=datetime(?))
-             AND datetime(j.event_received_at)>=datetime(?,'-60 minutes')
-           ORDER BY datetime(j.event_received_at) DESC,j.event_id
+           ORDER BY datetime(j.event_received_at),j.event_id
            LIMIT ?""",
-        (MAX_MIGRATION_HOLDER_ATTEMPTS, now_text, now_text,
-         max(1, int(limit))),
+        (now_text, max(1, int(limit))),
     ).fetchall()
     candidates = []
     for row in rows:
         item = dict(row)
         if item.get("snapshot_id") is None or item.get("snapshot_ts") is None:
-            continue
-        if item.get("mcap") is not None and item["mcap"] >= 100_000:
-            continue
-        try:
-            event_at = datetime.fromisoformat(
-                item["event_received_at"].replace("Z", "+00:00")
-            )
-            if event_at.tzinfo is None:
-                event_at = event_at.replace(tzinfo=timezone.utc)
-        except (AttributeError, ValueError):
-            continue
-        if (now - event_at).total_seconds() >= MIGRATION_ENRICHMENT_MAX_AGE.total_seconds():
             continue
         buys = item.get("buys_h24")
         sells = item.get("sells_h24")
@@ -1689,14 +1672,11 @@ def run_forever():
                         candidate["mint"] for candidate in migration_candidates
                     }
                     now_text = utc_now().isoformat()
-                    exhausted_migration_mints = {
+                    migration_mints = {
                         row[0] for row in connection.execute(
                             """SELECT DISTINCT mint
                             FROM migration_enrichment_jobs
-                            WHERE holder_status='failed'
-                              AND holder_attempt_count>=?
-                              AND datetime(event_received_at)>=datetime(?,'-60 minutes')""",
-                            (MAX_MIGRATION_HOLDER_ATTEMPTS, now_text),
+                            WHERE holder_status='pending'"""
                         )
                     }
                     ordinary_candidates = select_candidates(
@@ -1705,7 +1685,6 @@ def run_forever():
                     candidates = migration_candidates + [
                         candidate for candidate in ordinary_candidates
                         if candidate["mint"] not in migration_mints
-                        and candidate["mint"] not in exhausted_migration_mints
                     ][:max(0, MAX_MINTS_PER_PASS-len(migration_candidates))]
                     for candidate in candidates:
                         request_started_at = utc_now().isoformat()
@@ -1764,31 +1743,14 @@ def run_forever():
                             attempt = int(
                                 candidate.get("holder_attempt_count") or 0
                             ) + 1
-                            holder_attempts_exhausted = (
-                                not check_row["migration_holder_success"]
-                                and attempt >= MAX_MIGRATION_HOLDER_ATTEMPTS
-                            )
-                            check_row["migration_holder_attempts_exhausted"] = int(
-                                holder_attempts_exhausted
-                            )
                             check_row["migration_holder_next_attempt_at"] = (
-                                None if (
-                                    check_row["migration_holder_success"]
-                                    or holder_attempts_exhausted
-                                )
+                                None if check_row["migration_holder_success"]
                                 else stage_retry_at(
                                     attempt,
                                     base_seconds=(120 if status == 429 else 15),
                                     maximum_seconds=(300 if status == 429 else 60),
                                 )
                             )
-                            if holder_attempts_exhausted:
-                                LOGGER.warning(
-                                    "Migration holder request budget exhausted "
-                                    "provider=rugcheck mint=%s event_id=%s attempts=%s; "
-                                    "security data remains unknown.",
-                                    candidate["mint"], migration_event_id, attempt,
-                                )
                         persist_rugcheck_observation(connection, check_row)
                         checked += 1
 

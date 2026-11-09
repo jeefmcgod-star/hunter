@@ -10,6 +10,9 @@ from enum import Enum
 import math
 from typing import Any
 
+MAX_TOTAL_FEES_PAID_SOL = 2.7
+
+
 class CriterionStatus(str, Enum):
     PASS = "PASS"
     FAIL = "FAIL"
@@ -136,7 +139,7 @@ _POST_BOND = _common_settings(social_required=False, tab="migrated")
 _POST_BOND["atLeastOneSocial"] = True
 _POST_BOND["bounds"]["marketCap"]["min"] = 20_000
 _POST_BOND["bounds"]["marketCap"]["max"] = 100_000
-_POST_BOND["bounds"]["fees"]["min"] = 3
+_POST_BOND["bounds"]["fees"]["min"] = 1
 _POST_BOND["required_disabled_authorities"] = (
     "mint_authority",
     "freeze_authority",
@@ -165,7 +168,7 @@ _RANGE_FIELDS = {
     ),
     "fees": (
         "global_fees_paid_sol",
-        "Solana Tracker token-info risk.fees.total (provider unit unverified)",
+        "Solana Tracker token-info risk.fees.total (SOL)",
         "number",
     ),
 }

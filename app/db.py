@@ -1022,6 +1022,13 @@ def initialize_pumpportal_schema(connection):
             mint TEXT NOT NULL,
             pool TEXT,
             event_received_at TEXT NOT NULL,
+            search_status TEXT NOT NULL DEFAULT 'pending',
+            search_attempt_count INTEGER NOT NULL DEFAULT 0,
+            search_first_request_at TEXT,
+            search_data_received_at TEXT,
+            search_next_attempt_at TEXT,
+            search_fee_total REAL,
+            search_last_error TEXT,
             dex_status TEXT NOT NULL DEFAULT 'pending',
             dex_attempt_count INTEGER NOT NULL DEFAULT 0,
             dex_first_request_at TEXT,
@@ -1252,12 +1259,25 @@ def initialize_pumpportal_schema(connection):
     for column, definition in (
         ("market_provider", "TEXT"),
         ("market_pool_id", "TEXT"),
+        ("search_status", "TEXT NOT NULL DEFAULT 'pending'"),
+        ("search_attempt_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("search_first_request_at", "TEXT"),
+        ("search_data_received_at", "TEXT"),
+        ("search_next_attempt_at", "TEXT"),
+        ("search_fee_total", "REAL"),
+        ("search_last_error", "TEXT"),
     ):
         if column not in enrichment_columns:
             connection.execute(
                 "ALTER TABLE migration_enrichment_jobs "
                 f"ADD COLUMN {column} {definition}"
             )
+    connection.execute(
+        """CREATE INDEX IF NOT EXISTS idx_migration_enrichment_search_due
+        ON migration_enrichment_jobs(
+            search_status,search_next_attempt_at,event_received_at
+        )"""
+    )
     connection.execute(
         """UPDATE migration_enrichment_jobs
         SET dex_status='pending',dex_next_attempt_at=NULL,
@@ -1267,6 +1287,22 @@ def initialize_pumpportal_schema(connection):
             'Solana Tracker has not returned the exact migration pool.',
             'Solana Tracker response did not normalize to the exact migration pool.'
         )"""
+    )
+    connection.execute(
+        """UPDATE migration_enrichment_jobs
+        SET holder_status='pending',holder_next_attempt_at=NULL,
+            holder_last_error=NULL
+        WHERE holder_status='failed'"""
+    )
+    connection.execute(
+        """UPDATE migration_enrichment_jobs
+        SET fee_status='pending',fee_next_attempt_at=NULL,fee_last_error=NULL
+        WHERE fee_status='failed'"""
+    )
+    connection.execute(
+        """UPDATE migration_enrichment_jobs
+        SET dex_status='pending',dex_next_attempt_at=NULL,dex_last_error=NULL
+        WHERE dex_status='failed'"""
     )
     connection.execute(
         """INSERT OR IGNORE INTO migration_enrichment_jobs

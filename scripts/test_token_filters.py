@@ -141,7 +141,7 @@ class TokenFilterProfileTests(unittest.TestCase):
         self.assertEqual(post["bounds"]["marketCap"], {"min": 20000, "max": 100000})
         self.assertEqual(post["bounds"]["holders"], {"min": None, "max": None})
         self.assertEqual(post["bounds"]["transactions"], {"min": None, "max": None})
-        self.assertEqual(post["bounds"]["fees"], {"min": 3, "max": None})
+        self.assertEqual(post["bounds"]["fees"], {"min": 1, "max": None})
         self.assertTrue(post["atLeastOneSocial"])
         self.assertEqual(
             post["required_disabled_authorities"],
@@ -568,9 +568,9 @@ class TokenFilterProfileTests(unittest.TestCase):
             ("almost_bonded", 3.99, CriterionStatus.UNSUPPORTED),
             ("almost_bonded", 4, CriterionStatus.UNSUPPORTED),
             ("almost_bonded", 4.01, CriterionStatus.UNSUPPORTED),
-            ("post_bond", 2.99, CriterionStatus.FAIL),
-            ("post_bond", 3, CriterionStatus.PASS),
-            ("post_bond", 3.01, CriterionStatus.PASS),
+            ("post_bond", 0.99, CriterionStatus.FAIL),
+            ("post_bond", 1, CriterionStatus.PASS),
+            ("post_bond", 1.01, CriterionStatus.PASS),
         )
         for profile_name, amount, expected in cases:
             with self.subTest(profile=profile_name, amount=amount):
@@ -656,7 +656,7 @@ class TokenFilterProfileTests(unittest.TestCase):
             self.assertEqual(
                 result.criteria["fees"].status, CriterionStatus.UNSUPPORTED
             )
-        self.assertEqual(get_profile("post_bond")["bounds"]["fees"]["min"], 3)
+        self.assertEqual(get_profile("post_bond")["bounds"]["fees"]["min"], 1)
         self.assertEqual(
             evaluate_profile(
                 "post_bond",
@@ -1063,6 +1063,49 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
                     json.dumps(evidence),
                 ),
             )
+            migration_event = evidence.get("event")
+            if (
+                observed_status == "MIGRATED_CONFIRMED"
+                and lifecycle_source == "pumpportal"
+                and lifecycle_launchpad == "pump.fun"
+                and evidence.get("pumpportal_migration_event") is True
+                and isinstance(migration_event, dict)
+                and migration_event.get("txType") == "migrate"
+                and migration_event.get("mint") == mint
+                and migration_event.get("signature") == "fixture-signature"
+                and migration_event.get("pool") == "fixture-pool"
+            ):
+                event_id = f"fixture-migration-{mint}"
+                event_received_at = lifecycle_observed_at or snapshot_time
+                connection.execute(
+                    """INSERT INTO pumpportal_migration_event_inbox
+                    (event_id,signature,mint,pool,received_at,event_json,
+                     processing_status)
+                    VALUES (?,?,?,?,?,?,'associated')""",
+                    (
+                        event_id,
+                        "fixture-signature",
+                        mint,
+                        "fixture-pool",
+                        event_received_at,
+                        json.dumps(migration_event),
+                    ),
+                )
+                connection.execute(
+                    """INSERT INTO migration_enrichment_jobs
+                    (event_id,mint,pool,event_received_at,search_status,
+                     search_fee_total,search_data_received_at,created_at,updated_at)
+                    VALUES (?,?,?,?,'complete',2.0,?,?,?)""",
+                    (
+                        event_id,
+                        mint,
+                        "fixture-pool",
+                        event_received_at,
+                        snapshot_time,
+                        snapshot_time,
+                        snapshot_time,
+                    ),
+                )
         connection.commit()
         connection.close()
         return snapshot_id
@@ -1869,14 +1912,40 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
 
     def test_active_selection_uses_fresh_token_info_fee_proxy(self):
         self._insert_candidate(
-            stage="post-migration", market_cap=30_000, fee_total=4.99
+            stage="post-migration", market_cap=30_000, fee_total=0.99
+        )
+        self.assertEqual(self._scan(), 0)
+
+        self._insert_candidate(
+            stage="post-migration", market_cap=30_001, fee_total=1
         )
         self.assertEqual(self._scan(), 1)
 
-        self._insert_candidate(
-            stage="post-migration", market_cap=30_001, fee_total=5
+    def test_maximum_total_fees_paid_blocks_callout(self):
+        snapshot_id = self._insert_candidate(
+            stage="post-migration", market_cap=30_000
         )
-        self.assertEqual(self._scan(), 1)
+        connection = sqlite3.connect(self.database_path)
+        connection.execute(
+            """UPDATE migration_enrichment_jobs
+            SET search_fee_total=2.71 WHERE mint=?""",
+            ("mint-post-migration-30000",),
+        )
+        connection.commit()
+        connection.close()
+
+        self.assertEqual(self._scan(), 0)
+        connection = sqlite3.connect(self.database_path)
+        decision = connection.execute(
+            """SELECT decision_status,checks_json
+            FROM callout_eligibility_decisions WHERE snapshot_id=?""",
+            (snapshot_id,),
+        ).fetchone()
+        connection.close()
+        self.assertEqual(decision[0], "INELIGIBLE")
+        self.assertEqual(
+            json.loads(decision[1])["max_total_fees_paid"]["status"], "FAIL"
+        )
 
     def test_active_post_migration_selection_uses_post_bond_threshold_only(self):
         below_message, below = self._blocked_log("post-migration", 19999)
