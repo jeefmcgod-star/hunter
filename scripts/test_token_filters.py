@@ -1095,7 +1095,7 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
                     """INSERT INTO migration_enrichment_jobs
                     (event_id,mint,pool,event_received_at,search_status,
                      search_fee_total,search_data_received_at,created_at,updated_at)
-                    VALUES (?,?,?,?,'complete',2.0,?,?,?)""",
+                    VALUES (?,?,?,?,'complete',2.7,?,?,?)""",
                     (
                         event_id,
                         mint,
@@ -1921,14 +1921,14 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(self._scan(), 1)
 
-    def test_maximum_total_fees_paid_blocks_callout(self):
+    def test_minimum_total_fees_paid_blocks_callout(self):
         snapshot_id = self._insert_candidate(
             stage="post-migration", market_cap=30_000
         )
         connection = sqlite3.connect(self.database_path)
         connection.execute(
             """UPDATE migration_enrichment_jobs
-            SET search_fee_total=2.71 WHERE mint=?""",
+            SET search_fee_total=2.69 WHERE mint=?""",
             ("mint-post-migration-30000",),
         )
         connection.commit()
@@ -1944,7 +1944,7 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
         connection.close()
         self.assertEqual(decision[0], "INELIGIBLE")
         self.assertEqual(
-            json.loads(decision[1])["max_total_fees_paid"]["status"], "FAIL"
+            json.loads(decision[1])["minimum_total_fees_paid"]["status"], "FAIL"
         )
 
     def test_active_post_migration_selection_uses_post_bond_threshold_only(self):

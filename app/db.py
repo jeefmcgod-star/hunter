@@ -1306,6 +1306,23 @@ def initialize_pumpportal_schema(connection):
     )
     connection.execute(
         """UPDATE migration_enrichment_jobs
+        SET search_status='pending',search_next_attempt_at=NULL,
+            search_fee_total=NULL,search_data_received_at=NULL,
+            search_last_error=NULL,
+            fee_status=CASE WHEN fee_status='skipped_fee_ceiling'
+                THEN 'pending' ELSE fee_status END,
+            fee_next_attempt_at=CASE WHEN fee_status='skipped_fee_ceiling'
+                THEN NULL ELSE fee_next_attempt_at END,
+            dex_status=CASE WHEN dex_status='skipped_fee_ceiling'
+                THEN 'pending' ELSE dex_status END,
+            dex_next_attempt_at=CASE WHEN dex_status='skipped_fee_ceiling'
+                THEN NULL ELSE dex_next_attempt_at END,
+            updated_at=STRFTIME('%Y-%m-%dT%H:%M:%f+00:00','now')
+        WHERE search_status='rejected'
+          AND search_last_error='total_fees_paid_above_2_7_sol'"""
+    )
+    connection.execute(
+        """UPDATE migration_enrichment_jobs
         SET search_status='rejected',
             search_next_attempt_at=NULL,
             search_last_error=COALESCE(

@@ -20,7 +20,7 @@ from app.callout_rechecks import enqueue_latest_callout_recheck
 from app.migration_enrichment import record_stage_request
 from app.migration_enrichment import stage_retry_at
 from app.token_creation import is_solana_public_key
-from app.token_filters import MAX_TOTAL_FEES_PAID_SOL
+from app.token_filters import MIN_TOTAL_FEES_PAID_SOL
 
 
 POOL_LIMIT = 55
@@ -182,9 +182,9 @@ def _search_fee_result(payload, mint):
         if total is None or total < 0:
             return "pending", None, "exact_mint_total_fees_missing_or_invalid"
         totals.append(total)
-    if any(total > MAX_TOTAL_FEES_PAID_SOL for total in totals):
-        return "rejected", max(totals), "total_fees_paid_above_2_7_sol"
-    return "passed", max(totals), "total_fees_paid_at_or_below_2_7_sol"
+    if any(total < MIN_TOTAL_FEES_PAID_SOL for total in totals):
+        return "rejected", min(totals), "total_fees_paid_below_2_7_sol"
+    return "passed", min(totals), "total_fees_paid_at_or_above_2_7_sol"
 
 
 def _migration_market_id(pool):
@@ -832,19 +832,12 @@ class SolanaTrackerCollectionWorker:
 
         request_started_at = datetime.now(timezone.utc)
         try:
-            filtered = self.api_client.search_tokens(
-                token["mint"],
-                max_fees_total=MAX_TOTAL_FEES_PAID_SOL,
-                limit=100,
+            search_result = self.api_client.search_tokens(
+                token["mint"], limit=100,
             )
-            status, total, reason = _search_fee_result(filtered, token["mint"])
-            if status != "passed":
-                unfiltered = self.api_client.search_tokens(
-                    token["mint"], limit=100,
-                )
-                status, total, reason = _search_fee_result(
-                    unfiltered, token["mint"]
-                )
+            status, total, reason = _search_fee_result(
+                search_result, token["mint"]
+            )
         except SolanaTrackerError as error:
             status, total, reason = (
                 "pending", None, f"solana_tracker_search_error:{error}"
@@ -890,10 +883,10 @@ class SolanaTrackerCollectionWorker:
                     connection.execute(
                         """UPDATE migration_enrichment_jobs
                         SET fee_status=CASE WHEN fee_status='pending'
-                                THEN 'skipped_fee_ceiling' ELSE fee_status END,
+                                THEN 'skipped_fee_minimum' ELSE fee_status END,
                             fee_next_attempt_at=NULL,
                             dex_status=CASE WHEN dex_status='pending'
-                                THEN 'skipped_fee_ceiling' ELSE dex_status END,
+                                THEN 'skipped_fee_minimum' ELSE dex_status END,
                             dex_next_attempt_at=NULL
                         WHERE event_id=?""",
                         (token["event_id"],),

@@ -12,14 +12,14 @@ audit record.
 |---|---|
 | PumpPortal | `subscribeMigration` only. Hunter does not subscribe to `subscribeNewToken` or per-token trade streams; unsolicited create/trade messages are ignored. Valid migration events are durably spooled and start post-migration enrichment. The feed does not promise historical replay. |
 | Solana RPC | A bounded `getTransaction` lookup uses the exact PumpPortal create-event signature at `finalized` commitment for migrated candidates currently within the configured market-cap range. Hunter accepts the block time only when the returned transaction succeeded, contains the requested signature, and has an exact-mint SPL Token `initializeMint`/`initializeMint2` instruction. Transient failures retry at most twice after the initial attempt; unresolved age blocks callouts. |
-| Solana Tracker | No `/tokens/latest` discovery or pre-migration sampling. After fresh RugCheck PASS, each durable PumpPortal migration job queries `/search` with `maxFeesTotal=2.7` and verifies the exact mint; only a pass proceeds to `/tokens/{mint}` and exact-pool `/stats`. Token-info `risk.fees.total` has a separate minimum of 1 SOL. Missing data remains queued with backoff. Requests share a provider-wide rate limiter and persisted request budget. |
+| Solana Tracker | No `/tokens/latest` discovery or pre-migration sampling. After fresh RugCheck PASS, each durable PumpPortal migration job queries `/search` and requires exact-mint `fees.total >= 2.7 SOL`; only a pass proceeds to `/tokens/{mint}` and exact-pool `/stats`. Token-info `risk.fees.total` has a separate minimum of 1 SOL. Missing data remains queued with backoff. Requests share a provider-wide rate limiter and persisted request budget. |
 | DexScreener | Routine batched market snapshots and exact-mint pair context remain active for known candidates; migration lookups are skipped after an exact-pool Solana Tracker snapshot has been saved. |
 | RugCheck | Timestamped security reports. Provider-reported authority fields are not direct on-chain proof. |
 
 An automatic callout requires an exact PumpPortal Pump.fun migration event;
 DexScreener-only migration recovery and all pre-migration/Almost Bonded
 callouts are disabled. The checks run in order: fresh RugCheck PASS, exact-mint
-Solana Tracker `/search` `maxFeesTotal=2.7` (SOL), then the remaining filters.
+Solana Tracker `/search` `fees.total >= 2.7 SOL`, then the remaining filters.
 Hard market-cap bounds are $20,000-$100,000 inclusive; the frozen rule requires
 liquidity >=$10,000 and 24-hour buy ratio >=0.5. Solana Tracker token-info
 `risk.fees.total` must be >=1 SOL and an exact-mint profile must include a

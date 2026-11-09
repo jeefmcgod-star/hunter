@@ -55,8 +55,8 @@ the database, but the active PumpPortal worker no longer creates new ones.
 
 Solana Tracker `/tokens/latest` discovery and pre-migration sampling are
 disabled. After a validated PumpPortal migration passes fresh RugCheck,
-Hunter checks the exact mint with `/search?maxFeesTotal=2.7`; only a passing
-result proceeds to token-info and exact-pool market statistics. Solana Tracker
+Hunter checks the exact mint with `/search` and requires `fees.total >= 2.7 SOL`;
+only a passing result proceeds to token-info and exact-pool market statistics. Solana Tracker
 token-info requests, retry handling, request budgets, and usage state are
 documented in [solana_tracker.md](./solana_tracker.md).
 When a candidate is deferred for missing market history, its next observation

@@ -77,7 +77,7 @@ class FakeSolanaTrackerClient:
         }
         self.search_payload = {
             "status": "success",
-            "data": [{"mint": "mint-1", "fees": {"total": 2.0}}],
+            "data": [{"mint": "mint-1", "fees": {"total": 2.71}}],
         }
 
     def get_latest_tokens(self, page=1):
@@ -243,7 +243,7 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         self.assertEqual(
             self.api.calls,
             [
-                ("search", self.mint, 2.7, 100),
+                ("search", self.mint, None, 100),
                 ("token_info", self.mint),
             ],
         )
@@ -781,14 +781,40 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         self.assertIsNone(row[1])
         self.assertEqual(event_status, "rejected_rugcheck")
 
-    def test_search_maximum_total_fees_rejects_before_token_info(self):
+    def test_old_fee_ceiling_rejections_are_requeued_for_minimum_rule(self):
         connection = connect(self.db_path)
-        self._insert_migration_job(connection, "event-fees-over-limit")
+        self._insert_migration_job(connection, "event-old-fee-ceiling")
+        connection.execute(
+            """UPDATE migration_enrichment_jobs
+            SET search_status='rejected',search_fee_total=7.1,
+                search_data_received_at=?,search_last_error=
+                    'total_fees_paid_above_2_7_sol',
+                fee_status='skipped_fee_ceiling',
+                dex_status='skipped_fee_ceiling'
+            WHERE event_id='event-old-fee-ceiling'""",
+            (self.now.isoformat(),),
+        )
+        initialize_pumpportal_schema(connection)
+        row = connection.execute(
+            """SELECT search_status,search_fee_total,search_data_received_at,
+                      search_last_error,fee_status,dex_status
+            FROM migration_enrichment_jobs
+            WHERE event_id='event-old-fee-ceiling'"""
+        ).fetchone()
+        connection.close()
+        self.assertEqual(
+            tuple(row),
+            ("pending", None, None, None, "pending", "pending"),
+        )
+
+    def test_search_minimum_total_fees_rejects_before_token_info(self):
+        connection = connect(self.db_path)
+        self._insert_migration_job(connection, "event-fees-below-minimum")
         connection.commit()
         connection.close()
         self.api.search_payload = {
             "status": "success",
-            "data": [{"mint": self.mint, "fees": {"total": 2.71}}],
+            "data": [{"mint": self.mint, "fees": {"total": 2.69}}],
         }
 
         result = self.worker.collect_once(now=self.now)
@@ -800,12 +826,12 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         status = connection.execute(
             """SELECT search_status,search_fee_total,fee_status,dex_status
             FROM migration_enrichment_jobs
-            WHERE event_id='event-fees-over-limit'"""
+            WHERE event_id='event-fees-below-minimum'"""
         ).fetchone()
         connection.close()
         self.assertEqual(
             status,
-            ("rejected", 2.71, "skipped_fee_ceiling", "skipped_fee_ceiling"),
+            ("rejected", 2.69, "skipped_fee_minimum", "skipped_fee_minimum"),
         )
 
     def test_missing_search_fee_evidence_remains_queued_for_retry(self):
@@ -823,7 +849,7 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         self.assertEqual(first["token_info_requests"], 0)
         self.assertEqual(later["token_info_requests"], 0)
         self.assertEqual(
-            [call[0] for call in self.api.calls].count("search"), 4
+            [call[0] for call in self.api.calls].count("search"), 2
         )
         connection = sqlite3.connect(self.db_path)
         job = connection.execute(
@@ -855,7 +881,7 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
 
         self.assertEqual(self.api.calls[0][0:2], ("search", "mint-older"))
 
-    def test_search_maximum_total_fees_gate_is_inclusive(self):
+    def test_search_minimum_total_fees_gate_is_inclusive(self):
         connection = connect(self.db_path)
         connection.row_factory = sqlite3.Row
         self._insert_migration_job(connection, "event-fees-boundary")
@@ -872,7 +898,7 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         }
         passing = callouts._migration_search_fee_gate(connection, snapshot)
         connection.execute(
-            """UPDATE migration_enrichment_jobs SET search_fee_total=2.71
+            """UPDATE migration_enrichment_jobs SET search_fee_total=2.69
             WHERE event_id='event-fees-boundary'"""
         )
         failing = callouts._migration_search_fee_gate(connection, snapshot)

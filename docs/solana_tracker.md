@@ -21,11 +21,11 @@ subscription has a stricter minute quota.
 Migration enrichment is ordered to avoid spending provider requests on
 rejected tokens: a fresh RugCheck `PASS` is required before `/search` or any
 other Solana Tracker endpoint is requested. RugCheck failure rejects the
-migration; missing or stale evidence stays queued. Hunter then queries
-`/search` for the exact mint with `maxFeesTotal=2.7` (SOL). An unfiltered exact
-mint lookup distinguishes an over-limit token from a token that is not yet
-indexed; missing or malformed evidence remains queued. Only a passing exact
-mint result proceeds to `/tokens/{mint}` and, when needed, `/stats/{mint}/{pool}`.
+migration; missing or stale evidence stays queued. Hunter queries `/search`
+for the exact mint without a fee ceiling and requires `fees.total` to be at
+least 2.7 SOL. Missing or malformed evidence remains queued. Only a passing
+exact-mint result proceeds to `/tokens/{mint}` and, when needed,
+`/stats/{mint}/{pool}`.
 The token-info `risk.fees.total` minimum is a separate gate of 1 SOL.
 When RugCheck evidence ages out before search, the migration is deferred with
 backoff and its RugCheck stage is re-queued. This allows refreshed evidence to
@@ -73,17 +73,16 @@ provider authorization.
 Hunter's live collection does not call `/tokens/latest`; PumpPortal is the
 discovery source. A validated Pump.fun migration event is persisted before
 eligibility work starts. RugCheck must pass before any Solana Tracker request.
-Hunter then calls `GET /search?query={mint}&maxFeesTotal=2.7`, verifies that a
-returned row has the exact mint and `fees.total` no greater than 2.7 SOL, and
-uses an unfiltered exact-mint search to distinguish an over-limit result from
-an index miss. Unknown or incomplete data remains queued. After this gate,
+Hunter then calls `GET /search?query={mint}`, verifies that a returned row has
+the exact mint and `fees.total` of at least 2.7 SOL. Unknown or incomplete data
+remains queued. After this gate,
 Hunter requests `GET /tokens/{mint}`; PumpPortal's `pool` value can be a
 protocol label such as `pump-amm`, not a pool account address. Hunter maps
 that label to the provider market, requires an exact `token.mint` and pool
 `tokenAddress` match, selects the corresponding `Solana Tracker pools[].poolId`,
 and uses that actual pool ID in `GET /stats/{mint}/{poolId}`. The token-info
 `risk.fees.total` minimum is 1 SOL and is independent of the `/search`
-maximum-fees rule. It skips stats only when data already proves a hard
+minimum-fees-paid rule. It skips stats only when data already proves a hard
 post-migration prerequisite fails or when required base market fields are
 unavailable. Missing values remain unknown and never pass a gate.
 Hunter marks market stats complete only when the exact-pool response contains
@@ -123,8 +122,8 @@ do not determine whether a token is queried; Solana Tracker's exact-mint
 `token.strictSocials` profile supplies links used by social eligibility. The
 worker stores `risk.fees.total` and the fee breakdown with observation time
 and status. This independent risk-fee value must be at least 1 SOL. The
-separate `/search` `maxFeesTotal=2.7` rule enforces a maximum total-fees-paid
-eligibility value. Missing, invalid, stale, or not-yet-indexed values remain
+separate `/search` rule requires exact-mint `fees.total` to be at least
+2.7 SOL. Missing, invalid, stale, or not-yet-indexed values remain
 unsupported and cannot pass either gate.
 
 The same token-info response stores authority evidence only when its

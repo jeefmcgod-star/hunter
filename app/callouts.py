@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from app.token_filters import (
-    MAX_TOTAL_FEES_PAID_SOL,
+    MIN_TOTAL_FEES_PAID_SOL,
     ObservedField,
     OverallStatus,
     evaluate_profile,
@@ -1837,7 +1837,7 @@ def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
             _json(checks),
         )
         return False
-    checks["max_total_fees_paid"] = _migration_search_fee_gate(
+    checks["minimum_total_fees_paid"] = _migration_search_fee_gate(
         connection, snapshot
     )
     profile_name = _filter_profile_for_stage(stage)
@@ -1898,7 +1898,7 @@ def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
         evaluation.status is OverallStatus.ELIGIBLE
         and checks["hard_market_cap_minimum"]["status"] == "PASS"
         and checks["hard_market_cap_maximum"]["status"] == "PASS"
-        and checks["max_total_fees_paid"]["status"] == "PASS"
+        and checks["minimum_total_fees_paid"]["status"] == "PASS"
         and checks["frozen_rule"]["status"] == "PASS"
         and checks["rug_risk_gate"]["status"] == "PASS"
         and checks["holder_concentration_gate"]["status"] == "PASS"
@@ -1959,30 +1959,30 @@ def _migration_search_fee_gate(connection, snapshot):
         return {
             "status": "UNSUPPORTED",
             "observed_value_sol": fee_total,
-            "required_maximum_sol": MAX_TOTAL_FEES_PAID_SOL,
+            "required_minimum_sol": MIN_TOTAL_FEES_PAID_SOL,
             "reason": "solana_tracker_search_evidence_missing_or_not_as_of",
         }
     return {
         "status": (
             "PASS" if row["search_status"] == "complete"
             and fee_total is not None
-            and fee_total <= MAX_TOTAL_FEES_PAID_SOL
+            and fee_total >= MIN_TOTAL_FEES_PAID_SOL
             else "FAIL" if row["search_status"] == "rejected"
-            or fee_total is not None and fee_total > MAX_TOTAL_FEES_PAID_SOL
+            or fee_total is not None and fee_total < MIN_TOTAL_FEES_PAID_SOL
             else "UNSUPPORTED"
         ),
         "observed_value_sol": fee_total,
-        "required_maximum_sol": MAX_TOTAL_FEES_PAID_SOL,
-        "source": "Solana Tracker GET /search maxFeesTotal",
+        "required_minimum_sol": MIN_TOTAL_FEES_PAID_SOL,
+        "source": "Solana Tracker exact-mint GET /search fees.total",
         "observed_at": row["search_data_received_at"],
         "reason": (
-            "total_fees_paid_at_or_below_maximum"
+            "total_fees_paid_at_or_above_minimum"
             if row["search_status"] == "complete"
             and fee_total is not None
-            and fee_total <= MAX_TOTAL_FEES_PAID_SOL
-            else "total_fees_paid_above_maximum"
+            and fee_total >= MIN_TOTAL_FEES_PAID_SOL
+            else "total_fees_paid_below_minimum"
             if row["search_status"] == "rejected"
-            or fee_total is not None and fee_total > MAX_TOTAL_FEES_PAID_SOL
+            or fee_total is not None and fee_total < MIN_TOTAL_FEES_PAID_SOL
             else "total_fees_paid_missing_or_invalid"
         ),
     }
@@ -2749,8 +2749,9 @@ def _snapshot_features(connection, row):
             "market_cap_usd_maximum": 100_000,
             "token_age_is_eligibility_gate": False,
             "risk_fees_total_sol_minimum": 1,
-            "max_total_fees_paid_sol": MAX_TOTAL_FEES_PAID_SOL,
-            "max_total_fees_paid_source": "Solana Tracker GET /search maxFeesTotal",
+            "minimum_total_fees_paid_sol": MIN_TOTAL_FEES_PAID_SOL,
+            "minimum_total_fees_paid_source":
+                "Solana Tracker exact-mint GET /search fees.total",
             "at_least_one_social_link_required": True,
             "social_links_source": "Solana Tracker exact-mint token.strictSocials",
             "mint_authority_must_be_verified_absent": True,
