@@ -594,6 +594,7 @@ def select_migration_candidates(connection, now=None, limit=MAX_MINTS_PER_PASS):
                      AS sells_h24
            FROM migration_enrichment_jobs j
            WHERE j.holder_status='pending'
+             AND j.event_id NOT LIKE 'pre:%'
              AND (j.holder_next_attempt_at IS NULL
                   OR datetime(j.holder_next_attempt_at)<=datetime(?))
            ORDER BY datetime(j.event_received_at),j.event_id
@@ -1645,7 +1646,8 @@ def run_forever():
                         row[0] for row in connection.execute(
                             """SELECT DISTINCT mint
                             FROM migration_enrichment_jobs
-                            WHERE holder_status='pending'"""
+                            WHERE holder_status='pending'
+                              AND event_id NOT LIKE 'pre:%'"""
                         )
                     }
                     ordinary_candidates = select_candidates(

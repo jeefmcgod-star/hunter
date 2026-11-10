@@ -385,7 +385,7 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
             ["token_info", "pool_stats"],
         )
 
-    def test_premigration_search_waits_for_rugcheck_and_exact_age(self):
+    def test_premigration_search_discards_candidates_without_required_evidence(self):
         connection = connect(self.db_path)
         self._insert_premigration_job(connection)
         connection.execute(
@@ -410,19 +410,24 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         try:
             row = connection.execute(
                 """SELECT search_status,search_next_attempt_at,
-                          holder_status
+                          fee_status,dex_status,holder_status,
+                          holder_next_attempt_at
                 FROM migration_enrichment_jobs
                 WHERE event_id='pre:create-signature'"""
             ).fetchone()
         finally:
             connection.close()
         self.assertEqual(requested, 0)
-        self.assertEqual(row[0], "pending")
-        self.assertIsNotNone(row[1])
-        self.assertEqual(row[2], "pending")
+        self.assertEqual(
+            row,
+            (
+                "rejected", None, "skipped_eligibility",
+                "skipped_eligibility", "skipped_eligibility", None,
+            ),
+        )
         self.assertEqual(self.api.calls, [])
 
-    def test_premigration_cluster_schema_gap_does_not_repeat_rugcheck_fetches(self):
+    def test_premigration_cluster_schema_gap_is_terminal(self):
         connection = connect(self.db_path)
         self._insert_premigration_job(connection)
         connection.execute(
@@ -458,15 +463,147 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         connection = connect(self.db_path)
         try:
             row = connection.execute(
-                """SELECT search_status,holder_status
+                """SELECT search_status,search_next_attempt_at,
+                          fee_status,dex_status,holder_status
                 FROM migration_enrichment_jobs
                 WHERE event_id='pre:create-signature'"""
             ).fetchone()
         finally:
             connection.close()
         self.assertEqual(requested, 0)
-        self.assertEqual(row, ("pending", "complete"))
+        self.assertEqual(
+            row,
+            (
+                "rejected", None, "skipped_eligibility",
+                "skipped_eligibility", "complete",
+            ),
+        )
         self.assertEqual(self.api.calls, [])
+
+    def test_premigration_search_discards_failed_candidates_and_keeps_scanning(self):
+        connection = connect(self.db_path)
+        self._insert_premigration_job(connection)
+        second_event_id = "create-signature-2"
+        received_at = self.now.isoformat()
+        connection.execute(
+            """INSERT INTO pumpportal_token_creation_event_inbox
+            (event_id,mint,received_at,event_json,processing_status)
+            VALUES (?,?,?,?,'candidate_saved')""",
+            (
+                second_event_id, self.mint, received_at,
+                json.dumps({
+                    "txType": "create",
+                    "mint": self.mint,
+                    "signature": second_event_id,
+                }),
+            ),
+        )
+        connection.execute(
+            """INSERT INTO migration_enrichment_jobs
+            (event_id,mint,event_received_at,search_status,created_at,updated_at)
+            VALUES (?,?,?,'pending',?,?)""",
+            (
+                f"pre:{second_event_id}", self.mint, received_at,
+                received_at, received_at,
+            ),
+        )
+        connection.execute(
+            """UPDATE migration_enrichment_jobs
+            SET search_status='pending',search_fee_total=NULL,
+                search_data_received_at=NULL
+            WHERE event_id='pre:create-signature'"""
+        )
+        connection.commit()
+        connection.close()
+
+        with (
+            patch(
+                "app.callouts._premigration_rug_gate",
+                side_effect=[
+                    {
+                        "status": "UNSUPPORTED",
+                        "reason": "rugcheck_single_cluster_share_missing",
+                    },
+                    {"status": "PASS"},
+                ],
+            ),
+            patch(
+                "app.callouts._premigration_token_age_gate",
+                return_value={"status": "PASS"},
+            ),
+        ):
+            requested = self.worker._request_premigration_search(
+                [
+                    {
+                        "event_id": "pre:create-signature",
+                        "mint": self.mint,
+                        "search_pending": True,
+                    },
+                    {
+                        "event_id": f"pre:{second_event_id}",
+                        "mint": self.mint,
+                        "search_pending": True,
+                    },
+                ],
+                self.now,
+            )
+
+        connection = connect(self.db_path)
+        try:
+            statuses = connection.execute(
+                """SELECT event_id,search_status
+                FROM migration_enrichment_jobs
+                WHERE event_id IN ('pre:create-signature',
+                                   'pre:create-signature-2')
+                ORDER BY event_id"""
+            ).fetchall()
+        finally:
+            connection.close()
+        self.assertEqual(requested, 1)
+        self.assertEqual(
+            [tuple(row) for row in statuses],
+            [
+                ("pre:create-signature", "rejected"),
+                ("pre:create-signature-2", "complete"),
+            ],
+        )
+        self.assertEqual(
+            [call[0] for call in self.api.calls],
+            ["search"],
+        )
+
+    def test_premigration_jobs_are_terminal_after_migration(self):
+        connection = connect(self.db_path)
+        self._insert_premigration_job(connection)
+        connection.execute(
+            """UPDATE pumpportal_curve_tracking SET migration_seen=1
+            WHERE mint=?""",
+            (self.mint,),
+        )
+        connection.commit()
+        connection.close()
+
+        count = self.worker._expire_premigration_jobs(self.now)
+
+        connection = connect(self.db_path)
+        try:
+            row = connection.execute(
+                """SELECT search_status,fee_status,dex_status,holder_status,
+                          search_next_attempt_at,fee_next_attempt_at,
+                          dex_next_attempt_at,holder_next_attempt_at
+                FROM migration_enrichment_jobs
+                WHERE event_id='pre:create-signature'"""
+            ).fetchone()
+        finally:
+            connection.close()
+        self.assertEqual(count, 1)
+        self.assertEqual(
+            row,
+            (
+                "complete", "skipped_eligibility", "skipped_eligibility",
+                "skipped_eligibility", None, None, None, None,
+            ),
+        )
 
     def test_premigration_retries_do_not_starve_newer_creation_events(self):
         connection = connect(self.db_path)

@@ -74,6 +74,37 @@ class RugCheckValidityTests(unittest.TestCase):
         self.connection.close()
         self.tempdir.cleanup()
 
+    def test_only_confirmed_migrations_enter_migration_holder_priority(self):
+        now = datetime.now(timezone.utc)
+        for event_id, mint in (
+            ("pre:create-signature", "pre-migration-mint"),
+            ("migration-signature", "migrated-mint"),
+        ):
+            received_at = now.isoformat()
+            self.connection.execute(
+                """INSERT INTO snapshots
+                (mint,ts,found,pair_address,market_cap_usd,liquidity_usd)
+                VALUES (?,?,1,?,20000,10000)""",
+                (mint, received_at, f"pool-{mint}"),
+            )
+            self.connection.execute(
+                """INSERT INTO migration_enrichment_jobs
+                (event_id,mint,event_received_at,holder_status,created_at,
+                 updated_at)
+                VALUES (?,?,?,'pending',?,?)""",
+                (event_id, mint, received_at, received_at, received_at),
+            )
+        self.connection.commit()
+
+        candidates = rugcheck_logger.select_migration_candidates(
+            self.connection, now, limit=6
+        )
+
+        self.assertEqual(
+            [candidate["mint"] for candidate in candidates],
+            ["migrated-mint"],
+        )
+
     def _insert_holder_gate_observation(
         self, snapshot_id, percentages, semantic_status="valid", risks=None,
         danger_risk_count=0,
@@ -242,7 +273,11 @@ class RugCheckValidityTests(unittest.TestCase):
         }
         callouts._persist_eligibility_decision(
             self.connection,
-            {"id": 70001, "mint": "mint-stale"},
+            {
+                "id": 70001,
+                "mint": "mint-stale",
+                "lifecycle_migration_signature": "event-stale",
+            },
             "post-migration",
             checks,
         )

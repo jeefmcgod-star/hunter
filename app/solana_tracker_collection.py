@@ -776,6 +776,131 @@ class SolanaTrackerCollectionWorker:
             tokens.append(item)
         return tokens
 
+    def _terminalize_premigration_job(self, event_id, reason, now):
+        connection = self._connect_db()
+        try:
+            reason = str(reason)[:500]
+
+            def persist_terminal_status():
+                connection.execute(
+                    """UPDATE migration_enrichment_jobs
+                    SET search_status=CASE WHEN search_status='pending'
+                            THEN 'rejected' ELSE search_status END,
+                        search_next_attempt_at=NULL,
+                        search_last_error=CASE WHEN search_status='pending'
+                            THEN ? ELSE search_last_error END,
+                        fee_status=CASE WHEN fee_status='pending'
+                            THEN 'skipped_eligibility' ELSE fee_status END,
+                        fee_next_attempt_at=NULL,
+                        fee_last_error=CASE WHEN fee_status='pending'
+                            THEN ? ELSE fee_last_error END,
+                        dex_status=CASE WHEN dex_status='pending'
+                            THEN 'skipped_eligibility' ELSE dex_status END,
+                        dex_next_attempt_at=NULL,
+                        dex_last_error=CASE WHEN dex_status='pending'
+                            THEN ? ELSE dex_last_error END,
+                        holder_status=CASE WHEN holder_status='pending'
+                            THEN 'skipped_eligibility' ELSE holder_status END,
+                        holder_next_attempt_at=NULL,
+                        holder_last_error=CASE WHEN holder_status='pending'
+                            THEN ? ELSE holder_last_error END,
+                        updated_at=?
+                    WHERE event_id=?""",
+                    (
+                        reason, reason, reason, reason,
+                        now.isoformat(), event_id,
+                    ),
+                )
+
+            run_write_transaction(
+                connection,
+                "terminalize_premigration_job",
+                persist_terminal_status,
+                component="solana_tracker_collection",
+            )
+        finally:
+            connection.close()
+
+    def _expire_premigration_jobs(self, now):
+        cutoff = (now - timedelta(minutes=60)).isoformat()
+        connection = self._connect_db()
+        try:
+            def terminalize_expired():
+                cursor = connection.execute(
+                    """UPDATE migration_enrichment_jobs
+                    SET search_status=CASE WHEN search_status='pending'
+                            THEN 'rejected' ELSE search_status END,
+                        search_next_attempt_at=NULL,
+                        search_last_error=CASE
+                            WHEN search_status='pending'
+                             AND EXISTS (
+                                SELECT 1 FROM pumpportal_curve_tracking curve
+                                WHERE curve.mint=migration_enrichment_jobs.mint
+                                  AND curve.migration_seen=1
+                             )
+                            THEN 'premigration_superseded_by_migration'
+                            WHEN search_status='pending'
+                            THEN 'premigration_age_window_expired'
+                            ELSE search_last_error END,
+                        fee_status=CASE WHEN fee_status='pending'
+                            THEN 'skipped_eligibility' ELSE fee_status END,
+                        fee_next_attempt_at=NULL,
+                        fee_last_error=CASE WHEN fee_status='pending'
+                            THEN 'premigration eligibility window closed'
+                            ELSE fee_last_error END,
+                        dex_status=CASE WHEN dex_status='pending'
+                            THEN 'skipped_eligibility' ELSE dex_status END,
+                        dex_next_attempt_at=NULL,
+                        dex_last_error=CASE WHEN dex_status='pending'
+                            THEN 'premigration eligibility window closed'
+                            ELSE dex_last_error END,
+                        holder_status=CASE WHEN holder_status='pending'
+                            THEN 'skipped_eligibility' ELSE holder_status END,
+                        holder_next_attempt_at=NULL,
+                        holder_last_error=CASE WHEN holder_status='pending'
+                            THEN 'premigration eligibility window closed'
+                            ELSE holder_last_error END,
+                        updated_at=?
+                    WHERE event_id LIKE 'pre:%'
+                      AND (
+                        EXISTS (
+                            SELECT 1 FROM pumpportal_curve_tracking curve
+                            WHERE curve.mint=migration_enrichment_jobs.mint
+                              AND curve.migration_seen=1
+                        )
+                        OR EXISTS (
+                            SELECT 1 FROM pumpportal_migration_event_inbox event
+                            WHERE event.mint=migration_enrichment_jobs.mint
+                              AND event.processing_status NOT LIKE 'rejected%'
+                        )
+                        OR EXISTS (
+                            SELECT 1 FROM pumpportal_token_creation_event_inbox
+                                creation
+                            WHERE creation.event_id=
+                                      substr(migration_enrichment_jobs.event_id,5)
+                              AND datetime(creation.received_at)<=datetime(?)
+                        )
+                      )
+                      AND (
+                        search_status='pending'
+                        OR fee_status='pending'
+                        OR dex_status='pending'
+                        OR holder_status='pending'
+                      )""",
+                    (now.isoformat(), cutoff),
+                )
+                return cursor.rowcount
+
+            result, _ = run_write_transaction(
+                connection,
+                "expire_premigration_jobs",
+                terminalize_expired,
+                component="solana_tracker_collection",
+            )
+            return result
+        finally:
+            connection.close()
+
     def _request_migration_search(self, tokens, now):
         token = next(
             (item for item in tokens if item.get("search_pending")), None
@@ -989,110 +1114,59 @@ class SolanaTrackerCollectionWorker:
         return 1
 
     def _request_premigration_search(self, tokens, now):
-        token = next(
-            (item for item in tokens if item.get("search_pending")), None
-        )
-        if token is None:
-            return 0
         from app.callouts import (
             _premigration_rug_gate,
             _premigration_token_age_gate,
         )
 
-        gate_connection = self._connect_db()
-        try:
-            gate_snapshot = {"mint": token["mint"], "ts": now.isoformat()}
-            gate = _premigration_rug_gate(
-                gate_connection, gate_snapshot,
-            )
-            age_gate = _premigration_token_age_gate(
-                gate_connection, gate_snapshot
-            )
-        finally:
-            gate_connection.close()
-        if gate.get("status") != "PASS" or age_gate.get("status") != "PASS":
-            connection = self._connect_db()
+        token = None
+        for candidate in tokens:
+            if not candidate.get("search_pending"):
+                continue
+            gate_connection = self._connect_db()
             try:
-                status = gate.get("status")
-                age_status = age_gate.get("status")
-                rejected = status == "FAIL" or age_status == "FAIL"
-                reason = (
-                    age_gate.get("reason")
-                    if age_status != "PASS"
-                    else ",".join(gate.get("reasons") or [])
-                    if status == "FAIL" else gate.get("reason")
-                    or (
-                        gate.get("single_cluster_concentration_gate", {})
-                        .get("reason")
-                    )
-                    or "rugcheck_evidence_not_ready"
+                gate_snapshot = {
+                    "mint": candidate["mint"],
+                    "ts": now.isoformat(),
+                }
+                gate = _premigration_rug_gate(
+                    gate_connection, gate_snapshot,
                 )
-                refresh_rugcheck = (
-                    status == "UNSUPPORTED"
-                    and gate.get("reason") in RUGCHECK_REFRESH_REASONS
-                )
-                retry_at = (
-                    None if rejected
-                    else (now + timedelta(seconds=RUGCHECK_RECHECK_SECONDS))
-                    .isoformat()
-                )
-
-                def persist_gate_result():
-                    connection.execute(
-                        """UPDATE migration_enrichment_jobs
-                        SET search_status=?,
-                            search_next_attempt_at=?,
-                            search_last_error=?,
-                        holder_status=CASE WHEN ?=1
-                                THEN 'pending' ELSE holder_status END,
-                        holder_next_attempt_at=CASE WHEN ?=1
-                                THEN ? ELSE holder_next_attempt_at END,
-                        holder_last_error=CASE WHEN ?=1
-                                THEN ? ELSE holder_last_error END,
-                            updated_at=?
-                        WHERE event_id=? AND search_status='pending'""",
-                        (
-                            "rejected" if rejected else "pending",
-                            retry_at,
-                            f"premigration_rugcheck_{status.lower()}:{reason}"[:500],
-                            int(refresh_rugcheck), int(refresh_rugcheck),
-                            retry_at, int(refresh_rugcheck),
-                            f"refresh RugCheck cluster evidence: {reason}"[:500],
-                            now.isoformat(),
-                            token["event_id"],
-                        ),
-                    )
-                    if rejected:
-                        skipped_status = (
-                            "skipped_premigration_age"
-                            if age_status == "FAIL"
-                            else "skipped_rugcheck_rejected"
-                        )
-                        connection.execute(
-                            """UPDATE migration_enrichment_jobs
-                            SET fee_status=?,
-                                fee_next_attempt_at=NULL,
-                                dex_status=?,
-                                dex_next_attempt_at=NULL
-                            WHERE event_id=?""",
-                            (skipped_status, skipped_status, token["event_id"]),
-                        )
-
-                run_write_transaction(
-                    connection,
-                    "persist_premigration_rugcheck_gate",
-                    persist_gate_result,
-                    component="solana_tracker_collection",
+                age_gate = _premigration_token_age_gate(
+                    gate_connection, gate_snapshot
                 )
             finally:
-                connection.close()
-            LOGGER.info(
-                "Pre-migration Solana Tracker search %s mint=%s event_id=%s "
-                "retry_at=%s reason=%s",
-                "rejected by eligibility" if rejected
-                else "deferred until RugCheck and creation-time evidence is complete",
-                token["mint"], token["event_id"], retry_at, reason,
+                gate_connection.close()
+            if gate.get("status") == "PASS" and age_gate.get("status") == "PASS":
+                token = candidate
+                break
+
+            reason = (
+                age_gate.get("reason")
+                if age_gate.get("status") != "PASS"
+                else ",".join(gate.get("reasons") or [])
+                if gate.get("status") == "FAIL"
+                else gate.get("reason")
+                or (
+                    gate.get("single_cluster_concentration_gate", {})
+                    .get("reason")
+                )
+                or "premigration_evidence_not_ready"
             )
+            reason = (
+                f"premigration_rugcheck_{gate.get('status', 'UNKNOWN').lower()}:"
+                f"{reason}"
+            )
+            self._terminalize_premigration_job(
+                candidate["event_id"], reason, now
+            )
+            LOGGER.info(
+                "Pre-migration candidate discarded before Solana Tracker "
+                "search mint=%s event_id=%s reason=%s",
+                candidate["mint"], candidate["event_id"], reason,
+            )
+
+        if token is None:
             return 0
 
         request_started_at = datetime.now(timezone.utc)
@@ -1152,7 +1226,13 @@ class SolanaTrackerCollectionWorker:
                         SET fee_status='skipped_fee_minimum',
                             fee_next_attempt_at=NULL,
                             dex_status='skipped_fee_minimum',
-                            dex_next_attempt_at=NULL
+                            dex_next_attempt_at=NULL,
+                            holder_status=CASE WHEN holder_status='pending'
+                                THEN 'skipped_eligibility' ELSE holder_status END,
+                            holder_next_attempt_at=NULL,
+                            holder_last_error=CASE WHEN holder_status='pending'
+                                THEN 'premigration_total_fees_below_minimum'
+                                ELSE holder_last_error END
                         WHERE event_id=?""",
                         (token["event_id"],),
                     )
@@ -2081,93 +2161,58 @@ class SolanaTrackerCollectionWorker:
         return failures, len(results)
 
     def _request_premigration_token_info(self, tokens, now):
-        token = next(
-            (item for item in tokens if item.get("premigration_pending")), None
-        )
-        if token is None:
-            return 0, 0
         from app.callouts import (
             _premigration_rug_gate,
             _premigration_token_age_gate,
         )
 
-        gate_connection = self._connect_db()
-        try:
-            gate_snapshot = {"mint": token["mint"], "ts": now.isoformat()}
-            rug_gate = _premigration_rug_gate(gate_connection, gate_snapshot)
-            age_gate = _premigration_token_age_gate(
-                gate_connection, gate_snapshot
-            )
-        finally:
-            gate_connection.close()
-        if rug_gate.get("status") != "PASS" or age_gate.get("status") != "PASS":
-            connection = self._connect_db()
+        token = None
+        for candidate in tokens:
+            if not candidate.get("premigration_pending"):
+                continue
+            gate_connection = self._connect_db()
             try:
-                status = (
-                    "rejected"
-                    if rug_gate.get("status") == "FAIL"
-                    or age_gate.get("status") == "FAIL"
-                    else "pending"
+                gate_snapshot = {
+                    "mint": candidate["mint"],
+                    "ts": now.isoformat(),
+                }
+                rug_gate = _premigration_rug_gate(
+                    gate_connection, gate_snapshot
                 )
-                reason = (
-                    rug_gate.get("reason")
-                    or rug_gate.get("single_cluster_concentration_gate", {}).get(
-                        "reason"
-                    )
-                    or age_gate.get("reason")
-                    or "premigration_evidence_not_ready"
-                )
-                refresh_rugcheck = (
-                    rug_gate.get("status") == "UNSUPPORTED"
-                    and rug_gate.get("reason") in RUGCHECK_REFRESH_REASONS
-                )
-                retry_at = (
-                    None if status == "rejected"
-                    else (now + timedelta(seconds=RUGCHECK_RECHECK_SECONDS))
-                    .isoformat()
-                )
-
-                def persist_gate_result():
-                    connection.execute(
-                        """UPDATE migration_enrichment_jobs
-                        SET fee_status=?,fee_next_attempt_at=?,
-                            fee_last_error=?,dex_status=?,dex_next_attempt_at=?,
-                            dex_last_error=?,
-                            holder_status=CASE WHEN ?=1
-                                THEN 'pending' ELSE holder_status END,
-                            holder_next_attempt_at=CASE WHEN ?=1
-                                THEN ? ELSE holder_next_attempt_at END,
-                            holder_last_error=CASE WHEN ?=1
-                                THEN ? ELSE holder_last_error END,
-                            updated_at=?
-                        WHERE event_id=?""",
-                        (
-                            "skipped_eligibility" if status == "rejected"
-                            else "pending",
-                            retry_at,
-                            str(reason)[:500],
-                            "skipped_eligibility" if status == "rejected"
-                            else "pending",
-                            retry_at,
-                            str(reason)[:500],
-                            int(refresh_rugcheck),
-                            int(refresh_rugcheck),
-                            retry_at,
-                            int(refresh_rugcheck),
-                            f"refresh RugCheck cluster evidence: {reason}"[:500],
-                            now.isoformat(),
-                            token["event_id"],
-                        ),
-                    )
-
-                run_write_transaction(
-                    connection,
-                    "persist_premigration_token_info_gate",
-                    persist_gate_result,
-                    component="solana_tracker_collection",
+                age_gate = _premigration_token_age_gate(
+                    gate_connection, gate_snapshot
                 )
             finally:
-                connection.close()
+                gate_connection.close()
+            if (
+                rug_gate.get("status") == "PASS"
+                and age_gate.get("status") == "PASS"
+            ):
+                token = candidate
+                break
+
+            reason = (
+                rug_gate.get("reason")
+                or rug_gate.get("single_cluster_concentration_gate", {}).get(
+                    "reason"
+                )
+                or age_gate.get("reason")
+                or "premigration_evidence_not_ready"
+            )
+            reason = (
+                f"premigration_token_info_eligibility:"
+                f"{reason}"
+            )
+            self._terminalize_premigration_job(
+                candidate["event_id"], reason, now
+            )
+            LOGGER.info(
+                "Pre-migration candidate discarded before token-info "
+                "mint=%s event_id=%s reason=%s",
+                candidate["mint"], candidate["event_id"], reason,
+            )
+
+        if token is None:
             return 0, 0
 
         request_started_at = datetime.now(timezone.utc)
@@ -2179,15 +2224,20 @@ class SolanaTrackerCollectionWorker:
         else:
             request_error = None
         observed_at = datetime.now(timezone.utc)
+        terminal_status = None
         exact_token = (
             payload.get("token")
             if isinstance(payload, dict) else None
         )
-        if not isinstance(exact_token, dict) or exact_token.get("mint") != token["mint"]:
+        if request_error is None and (
+            not isinstance(exact_token, dict)
+            or exact_token.get("mint") != token["mint"]
+        ):
             request_error = request_error or (
                 "Solana Tracker token-info token mint was missing or "
                 "did not match the requested mint."
             )
+            terminal_status = "rejected"
         market_pair = (
             _solana_tracker_market_pair(payload, token["mint"], None, {})
             if request_error is None else None
@@ -2197,6 +2247,7 @@ class SolanaTrackerCollectionWorker:
                 "Solana Tracker token-info response did not contain a "
                 "normalizable exact-mint pool."
             )
+            terminal_status = "rejected"
 
         risk = payload.get("risk") if isinstance(payload, dict) else None
         risk = risk if isinstance(risk, dict) else {}
@@ -2206,7 +2257,6 @@ class SolanaTrackerCollectionWorker:
         )
         token_profile = _token_profile_metadata(payload, token["mint"])
         authority_evidence = _token_authority_evidence(payload, token["mint"])
-        terminal_status = None
         if request_error is None and (
             fee_total is None or fee_total < 1
         ):
@@ -2238,14 +2288,13 @@ class SolanaTrackerCollectionWorker:
                 "Solana Tracker token-info did not provide exact-mint "
                 "market cap and liquidity."
             )
+            terminal_status = "rejected"
         if request_error is None and market_cap < 8_000:
             request_error = "market_cap_below_8000_usd"
             terminal_status = "rejected"
         elif request_error is None and liquidity < 9_000:
             request_error = "liquidity_below_9000_usd"
             terminal_status = "rejected"
-        else:
-            terminal_status = None
 
         stats = None
         stats_error = None
@@ -2425,6 +2474,12 @@ class SolanaTrackerCollectionWorker:
             )
         finally:
             connection.close()
+        if terminal_status == "rejected":
+            self._terminalize_premigration_job(
+                token["event_id"],
+                f"premigration_eligibility:{request_error}",
+                observed_at,
+            )
         if request_error is not None:
             LOGGER.info(
                 "Pre-migration token-info deferred or rejected mint=%s "
@@ -2444,6 +2499,12 @@ class SolanaTrackerCollectionWorker:
         if now.tzinfo is None:
             now = now.replace(tzinfo=timezone.utc)
         now = now.astimezone(timezone.utc)
+        terminalized = self._expire_premigration_jobs(now)
+        if terminalized:
+            LOGGER.info(
+                "Closed stale or migrated pre-migration jobs count=%s",
+                terminalized,
+            )
         # PumpPortal is Hunter's configured discovery source. Do not spend a
         # second Solana Tracker request scanning its independent latest-token
         # feed; enrich only PumpPortal candidates and recorded migrations.
