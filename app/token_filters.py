@@ -145,8 +145,18 @@ _POST_BOND["required_disabled_authorities"] = (
     "freeze_authority",
 )
 
+_PRE_MIGRATION = _common_settings(social_required=True, tab="finalStretch")
+_PRE_MIGRATION["bounds"]["marketCap"]["min"] = 8_000
+_PRE_MIGRATION["bounds"]["fees"]["min"] = 1
+_PRE_MIGRATION["bounds"]["liquidity"]["min"] = 9_000
+_PRE_MIGRATION["required_disabled_authorities"] = (
+    "mint_authority",
+    "freeze_authority",
+)
+
 _PROFILES = {
     "almost_bonded": _ALMOST_BONDED,
+    "pre_migration": _PRE_MIGRATION,
     "post_bond": _POST_BOND,
 }
 
@@ -169,6 +179,11 @@ _RANGE_FIELDS = {
     "fees": (
         "global_fees_paid_sol",
         "Solana Tracker token-info risk.fees.total (SOL)",
+        "number",
+    ),
+    "liquidity": (
+        "liquidity_usd",
+        "exact-mint Solana Tracker market snapshot liquidity_usd (USD)",
         "number",
     ),
 }

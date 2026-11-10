@@ -945,7 +945,14 @@ class NarrativeAnalysisTests(unittest.TestCase):
                 "market_source": "dexscreener",
                 "market_source_ts": self.AS_OF,
             },
-            "metrics": {},
+            "metrics": {
+                "liquidity_usd": 12_345,
+                "volume_m5_usd": 6_789,
+                "txns_m5": 45,
+                "token_age_minutes": 12,
+                "price_change_m5_pct": 20,
+                "market_cap_usd": 40_000,
+            },
             "coverage": {"groups": {}, "source_timestamps": {}},
             "security_observation": None,
             "token_profile": token_profile,
@@ -1071,18 +1078,27 @@ class NarrativeAnalysisTests(unittest.TestCase):
             ["profile_or_community"],
         )
         self.assertEqual(
-            evidence_payload["solana_tracker"]["fee_observation"]["value"],
-            12.5,
+            evidence_payload["social_posts"][0]["evidence_id"],
+            "at://did:fixture/post/1",
         )
-        self.assertEqual(
-            evidence_payload["social_posts"][0]["metrics"],
-            {"like_count": 4, "repost_count": 2},
+        self.assertIn(
+            self.THESIS_MINT,
+            evidence_payload["social_posts"][0]["text"],
         )
         self.assertEqual(evidence_payload["social_momentum"]["trend"], "rising")
-        self.assertTrue(any(
-            item["type"] == "provider_risk_metric"
+        self.assertEqual(
+            evidence_payload["social_momentum"]["current_window"],
+            {"post_count": 3, "distinct_authors": 2},
+        )
+        token_metric_fields = {
+            item["field"]
             for item in evidence_payload["available_evidence"].values()
-        ))
+            if item.get("type") == "token_metric"
+        }
+        self.assertEqual(
+            token_metric_fields,
+            {"liquidity_usd", "volume_m5_usd", "txns_m5", "token_age_minutes"},
+        )
 
     def test_kol_confidence_bands_are_one_non_gating_directional_group(self):
         kol_group = lambda count, complete=False: next(

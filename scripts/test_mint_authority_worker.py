@@ -237,6 +237,53 @@ class MintAuthorityWorkerTests(unittest.TestCase):
         self.assertEqual(result, {"attempted": 1, "verified": 1, "failed": 0})
         self.assertEqual(len(client.calls), 1)
 
+    def test_creation_time_lookup_includes_verified_pre_migration_candidate(self):
+        self._insert_pending_creation_event(market_cap=7_999)
+        connection = connect(self.db_path)
+        observed_at = datetime.now(timezone.utc).isoformat()
+        evidence = {
+            "pumpportal_token_creation_event": True,
+            "event": {
+                "txType": "create",
+                "mint": MINT,
+                "signature": CREATE_SIGNATURE,
+            },
+        }
+
+        def persist_premigration_lifecycle():
+            connection.execute(
+                """UPDATE token_lifecycle_observations
+                SET status='CURVE_ACTIVE'"""
+            )
+            snapshot_id = connection.execute(
+                """SELECT id FROM snapshots
+                WHERE market_cap_usd=7_999 ORDER BY id DESC LIMIT 1"""
+            ).fetchone()[0]
+            connection.execute(
+                """UPDATE token_lifecycle_observations
+                SET launchpad='pump.fun',status='PRE_MIGRATION_CONFIRMED',
+                    observed_at=?,source='pumpportal',evidence_json=?
+                WHERE snapshot_id=?""",
+                (observed_at, json.dumps(evidence), snapshot_id),
+            )
+
+        run_write_transaction(
+            connection,
+            "test_prepare_premigration_creation_event",
+            persist_premigration_lifecycle,
+            component="test",
+        )
+        connection.close()
+        client = _CreationClient()
+        worker = MintAuthorityWorker(
+            self.db_path, self.stop_event, client=client
+        )
+
+        result = worker.collect_mint_creation_once()
+
+        self.assertEqual(result, {"attempted": 1, "verified": 1, "failed": 0})
+        self.assertEqual(len(client.calls), 1)
+
     def test_creation_time_lookup_excludes_market_cap_above_100k(self):
         self._insert_pending_creation_event(market_cap=100_001)
         client = _CreationClient()

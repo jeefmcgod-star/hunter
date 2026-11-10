@@ -20,6 +20,7 @@ from app.solana_tracker_collection import (
     MAX_MIGRATION_POOL_STATS_FAILURES,
     RUGCHECK_RECHECK_SECONDS,
     SolanaTrackerCollectionWorker,
+    _search_fee_result,
     _token_authority_evidence,
     _token_profile_metadata,
 )
@@ -108,6 +109,22 @@ class FakeSolanaTrackerClient:
 
 
 class SolanaTrackerCollectionTests(unittest.TestCase):
+    def test_premigration_search_fee_floor_is_inclusive_at_2_5_sol(self):
+        mint = "TrackedMint"
+        passed, total, _ = _search_fee_result(
+            {"data": [{"mint": mint, "fees": {"total": 2.5}}]},
+            mint,
+            minimum_fees_sol=2.5,
+        )
+        rejected, rejected_total, _ = _search_fee_result(
+            {"data": [{"mint": mint, "fees": {"total": 2.499}}]},
+            mint,
+            minimum_fees_sol=2.5,
+        )
+
+        self.assertEqual((passed, total), ("passed", 2.5))
+        self.assertEqual((rejected, rejected_total), ("rejected", 2.499))
+
     def test_callout_watch_does_not_spend_solana_tracker_requests(self):
         self.assertEqual(CALLOUT_WATCH_INTERVAL_SECONDS, 60 * 60)
         self.assertEqual(MAX_CALLOUT_WATCH_TOKEN_INFO_ATTEMPTS_PER_MINT, 0)
@@ -221,6 +238,287 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
             ),
         )
 
+    def _insert_premigration_job(self, connection, event_id="create-signature"):
+        received_at = self.now.isoformat()
+        connection.execute(
+            """INSERT INTO pumpportal_token_creation_event_inbox
+            (event_id,mint,received_at,event_json,processing_status)
+            VALUES (?,?,?,?, 'candidate_saved')""",
+            (
+                event_id,
+                self.mint,
+                received_at,
+                json.dumps({
+                    "txType": "create",
+                    "mint": self.mint,
+                    "signature": event_id,
+                }),
+            ),
+        )
+        connection.execute(
+            """INSERT INTO migration_enrichment_jobs
+            (event_id,mint,event_received_at,search_status,search_fee_total,
+             search_data_received_at,created_at,updated_at)
+            VALUES (?,?,?,'complete',2.5,?,?,?)""",
+            (
+                f"pre:{event_id}",
+                self.mint,
+                received_at,
+                received_at,
+                received_at,
+                received_at,
+            ),
+        )
+        connection.execute(
+            """INSERT INTO pumpportal_curve_tracking
+            (mint,created_at,updated_at)
+            VALUES (?,?,?)""",
+            (self.mint, received_at, received_at),
+        )
+
+    def test_premigration_token_info_rejects_below_market_or_liquidity_floor(self):
+        pair = {
+            "pairAddress": "pre-pool",
+            "baseToken": {"address": self.mint},
+            "marketCap": 7_999,
+            "priceUsd": 0.01,
+            "liquidity": {"usd": 9_000},
+        }
+        connection = connect(self.db_path)
+        self._insert_premigration_job(connection)
+        connection.commit()
+        connection.close()
+
+        with (
+            patch(
+                "app.callouts._premigration_rug_gate",
+                return_value={"status": "PASS"},
+            ),
+            patch(
+                "app.callouts._premigration_token_age_gate",
+                return_value={"status": "PASS"},
+            ),
+            patch(
+                "app.solana_tracker_collection._solana_tracker_market_pair",
+                return_value=pair,
+            ),
+            patch(
+                "app.collector.write_snapshot",
+                return_value=(999, "pre-pool", True),
+            ),
+            patch(
+                "app.solana_tracker_collection.enqueue_latest_callout_recheck"
+            ),
+        ):
+            failures, requested = self.worker._request_premigration_token_info(
+                [{
+                    "event_id": "pre:create-signature",
+                    "creation_event_id": "create-signature",
+                    "mint": self.mint,
+                    "premigration_pending": True,
+                }],
+                self.now,
+            )
+
+        connection = connect(self.db_path)
+        try:
+            statuses = connection.execute(
+                """SELECT fee_status,dex_status
+                FROM migration_enrichment_jobs
+                WHERE event_id='pre:create-signature'"""
+            ).fetchone()
+        finally:
+            connection.close()
+        self.assertEqual((failures, requested), (1, 0))
+        self.assertEqual(statuses, ("rejected", "rejected"))
+        self.assertFalse(any(
+            call[0] == "pool_stats" for call in self.api.calls
+        ))
+
+    def test_premigration_token_info_accepts_market_and_liquidity_floors(self):
+        pair = {
+            "pairAddress": "pre-pool",
+            "baseToken": {"address": self.mint},
+            "marketCap": 8_000,
+            "priceUsd": 0.01,
+            "liquidity": {"usd": 9_000},
+        }
+        connection = connect(self.db_path)
+        self._insert_premigration_job(connection)
+        connection.commit()
+        connection.close()
+
+        with (
+            patch(
+                "app.callouts._premigration_rug_gate",
+                return_value={"status": "PASS"},
+            ),
+            patch(
+                "app.callouts._premigration_token_age_gate",
+                return_value={"status": "PASS"},
+            ),
+            patch(
+                "app.solana_tracker_collection._solana_tracker_market_pair",
+                return_value=pair,
+            ),
+            patch(
+                "app.collector.write_snapshot",
+                return_value=(999, "pre-pool", True),
+            ),
+            patch(
+                "app.solana_tracker_collection.enqueue_latest_callout_recheck"
+            ),
+        ):
+            failures, requested = self.worker._request_premigration_token_info(
+                [{
+                    "event_id": "pre:create-signature",
+                    "creation_event_id": "create-signature",
+                    "mint": self.mint,
+                    "premigration_pending": True,
+                }],
+                self.now,
+            )
+
+        self.assertEqual((failures, requested), (0, 1))
+        self.assertEqual(
+            [call[0] for call in self.api.calls],
+            ["token_info", "pool_stats"],
+        )
+
+    def test_premigration_search_waits_for_rugcheck_and_exact_age(self):
+        connection = connect(self.db_path)
+        self._insert_premigration_job(connection)
+        connection.execute(
+            """UPDATE migration_enrichment_jobs
+            SET search_status='pending',search_fee_total=NULL,
+                search_data_received_at=NULL
+            WHERE event_id='pre:create-signature'"""
+        )
+        connection.commit()
+        connection.close()
+
+        requested = self.worker._request_premigration_search(
+            [{
+                "event_id": "pre:create-signature",
+                "mint": self.mint,
+                "search_pending": True,
+            }],
+            self.now,
+        )
+
+        connection = connect(self.db_path)
+        try:
+            row = connection.execute(
+                """SELECT search_status,search_next_attempt_at,
+                          holder_status
+                FROM migration_enrichment_jobs
+                WHERE event_id='pre:create-signature'"""
+            ).fetchone()
+        finally:
+            connection.close()
+        self.assertEqual(requested, 0)
+        self.assertEqual(row[0], "pending")
+        self.assertIsNotNone(row[1])
+        self.assertEqual(row[2], "pending")
+        self.assertEqual(self.api.calls, [])
+
+    def test_premigration_cluster_schema_gap_does_not_repeat_rugcheck_fetches(self):
+        connection = connect(self.db_path)
+        self._insert_premigration_job(connection)
+        connection.execute(
+            """UPDATE migration_enrichment_jobs
+            SET search_status='pending',holder_status='complete'
+            WHERE event_id='pre:create-signature'"""
+        )
+        connection.commit()
+        connection.close()
+
+        with (
+            patch(
+                "app.callouts._premigration_rug_gate",
+                return_value={
+                    "status": "UNSUPPORTED",
+                    "reason": "rugcheck_cluster_share_schema_not_verified",
+                },
+            ),
+            patch(
+                "app.callouts._premigration_token_age_gate",
+                return_value={"status": "PASS"},
+            ),
+        ):
+            requested = self.worker._request_premigration_search(
+                [{
+                    "event_id": "pre:create-signature",
+                    "mint": self.mint,
+                    "search_pending": True,
+                }],
+                self.now,
+            )
+
+        connection = connect(self.db_path)
+        try:
+            row = connection.execute(
+                """SELECT search_status,holder_status
+                FROM migration_enrichment_jobs
+                WHERE event_id='pre:create-signature'"""
+            ).fetchone()
+        finally:
+            connection.close()
+        self.assertEqual(requested, 0)
+        self.assertEqual(row, ("pending", "complete"))
+        self.assertEqual(self.api.calls, [])
+
+    def test_premigration_retries_do_not_starve_newer_creation_events(self):
+        connection = connect(self.db_path)
+        self._insert_premigration_job(connection)
+        second_received_at = (self.now - timedelta(seconds=5)).isoformat()
+        connection.execute(
+            """INSERT INTO pumpportal_token_creation_event_inbox
+            (event_id,mint,received_at,event_json,processing_status)
+            VALUES ('create-signature-2',?,?,?,'candidate_saved')""",
+            (
+                self.mint,
+                second_received_at,
+                json.dumps({
+                    "txType": "create",
+                    "mint": self.mint,
+                    "signature": "create-signature-2",
+                }),
+            ),
+        )
+        connection.execute(
+            """INSERT INTO migration_enrichment_jobs
+            (event_id,mint,event_received_at,search_status,created_at,updated_at)
+            VALUES ('pre:create-signature-2',?,?,'pending',?,?)""",
+            (
+                self.mint,
+                second_received_at,
+                second_received_at,
+                second_received_at,
+            ),
+        )
+        connection.execute(
+            """UPDATE migration_enrichment_jobs
+            SET search_status='pending',search_next_attempt_at=?,
+                updated_at=?
+            WHERE event_id='pre:create-signature'""",
+            (
+                (self.now + timedelta(seconds=5)).isoformat(),
+                self.now.isoformat(),
+            ),
+        )
+        connection.commit()
+
+        due = self.worker._eligible_premigration_tokens(
+            connection, self.now + timedelta(seconds=5)
+        )
+
+        connection.close()
+        self.assertEqual(
+            [token["event_id"] for token in due],
+            ["pre:create-signature-2"],
+        )
+
     def test_collects_only_token_info_for_eligible_migrated_tokens(self):
         connection = connect(self.db_path)
         self._insert_migration_job(connection, "event-eligible")
@@ -232,6 +530,10 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
             result,
             {
                 "eligible_tokens": 1,
+                "premigration_eligible_tokens": 0,
+                "premigration_search_requests": 0,
+                "premigration_token_info_requests": 0,
+                "premigration_token_info_failures": 0,
                 "discovery_requests": 0,
                 "discovery_status": "disabled",
                 "discovery_records": 0,

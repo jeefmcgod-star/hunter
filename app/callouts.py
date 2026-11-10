@@ -79,6 +79,8 @@ CALLOUT_HOLDER_CONCENTRATION_LIMITS_PCT = {
     "top5_nonpool_pct": 65.0,
     "top10_nonpool_pct": 70.0,
 }
+PRE_MIGRATION_MIN_MARKET_CAP_USD = 8_000
+PRE_MIGRATION_MIN_LIQUIDITY_USD = 9_000
 RECENT_SAME_PAIR_MIN_GAP_SECONDS = 60
 RECENT_SAME_PAIR_MAX_GAP_SECONDS = 300
 CALLOUT_THESIS_MAX_ATTEMPTS = 2
@@ -805,6 +807,23 @@ def _read_rule(stage=None):
         rule.get("conditions"), list
     ):
         raise ValueError("frozen_rule_b.json must describe a pool rule.")
+    if stage == "pre-migration":
+        liquidity_conditions = [
+            condition for condition in rule["conditions"]
+            if isinstance(condition, dict)
+            and condition.get("field") == "liquidity_usd"
+            and condition.get("op") == ">="
+        ]
+        if len(liquidity_conditions) != 1:
+            raise ValueError(
+                "The frozen pool rule must define exactly one "
+                "liquidity_usd >= condition for pre-migration callouts."
+            )
+        liquidity_conditions[0]["value"] = PRE_MIGRATION_MIN_LIQUIDITY_USD
+        rule["name"] = (
+            f"{rule.get('name', 'pool rule')} "
+            f"(pre-migration liquidity >= {PRE_MIGRATION_MIN_LIQUIDITY_USD} USD)"
+        )
     return rule
 
 
@@ -1058,7 +1077,9 @@ def _persist_eligibility_decision(
     status = decision_status or (
         "ELIGIBLE"
         if all(
-            value in {"PASS", "NOT_CONFIGURED", "ELIGIBLE"}
+            value in {
+                "PASS", "NOT_CONFIGURED", "NOT_APPLICABLE", "ELIGIBLE"
+            }
             for value in flattened_statuses
         )
         else "INELIGIBLE"
@@ -1080,16 +1101,30 @@ def _persist_eligibility_decision(
             ),
         )
         _discard_failed_migration(connection, snapshot, stage, checks)
-        connection.execute(
-            """UPDATE migration_enrichment_jobs
-            SET eligibility_evaluated_at=?,
-                eligibility_evaluation_count=eligibility_evaluation_count+1,
-                updated_at=?
-            WHERE event_id=(SELECT event_id FROM migration_enrichment_jobs
-                WHERE mint=? ORDER BY datetime(event_received_at) DESC,event_id DESC
-                LIMIT 1)""",
-            (evaluated_at, evaluated_at, snapshot.get("mint") or ""),
+        try:
+            lifecycle_evidence = json.loads(
+                snapshot.get("lifecycle_evidence_json") or "{}"
+            )
+        except (TypeError, json.JSONDecodeError):
+            lifecycle_evidence = {}
+        enrichment_event_id = (
+            lifecycle_evidence.get("event_id")
+            if stage == "pre-migration"
+            and isinstance(lifecycle_evidence, dict)
+            else snapshot.get("lifecycle_migration_signature")
         )
+        if isinstance(enrichment_event_id, str) and enrichment_event_id:
+            connection.execute(
+                """UPDATE migration_enrichment_jobs
+                SET eligibility_evaluated_at=?,
+                    eligibility_evaluation_count=eligibility_evaluation_count+1,
+                    updated_at=?
+                WHERE event_id=? AND mint=?""",
+                (
+                    evaluated_at, evaluated_at, enrichment_event_id,
+                    snapshot.get("mint") or "",
+                ),
+            )
         profile_check = checks.get("profile", {})
         frozen_check = checks.get("frozen_rule", {})
         rugcheck_check = checks.get("rug_risk_gate", {})
@@ -1113,22 +1148,22 @@ def _persist_eligibility_decision(
                 "holder_concentration_coverage_incomplete",
             }
         )
-        if needs_fresh_rugcheck:
+        if needs_fresh_rugcheck and isinstance(
+            enrichment_event_id, str
+        ) and enrichment_event_id:
             connection.execute(
                 """UPDATE migration_enrichment_jobs
                 SET holder_status='pending',holder_next_attempt_at=?,
                     holder_last_error='fresh_rugcheck_required_for_eligibility',
                     updated_at=?
-                WHERE event_id=(SELECT event_id FROM migration_enrichment_jobs
-                    WHERE mint=? ORDER BY datetime(event_received_at) DESC,event_id DESC
-                    LIMIT 1)
+                WHERE event_id=? AND mint=?
                   AND (holder_status='complete' OR
                        (holder_status='pending' AND
                         (holder_next_attempt_at IS NULL OR
                          datetime(holder_next_attempt_at)<=datetime(?))))""",
                 (
-                    evaluated_at, evaluated_at, snapshot.get("mint") or "",
-                    evaluated_at,
+                    evaluated_at, evaluated_at, enrichment_event_id,
+                    snapshot.get("mint") or "", evaluated_at,
                 ),
             )
 
@@ -1184,7 +1219,9 @@ def _persist_groq_gate_decision(connection, snapshot, stage, gate):
             "BLOCKED"
             if gate_status == "UNAVAILABLE"
             else "ELIGIBLE" if all(
-                value in {"PASS", "NOT_CONFIGURED", "ELIGIBLE"}
+                value in {
+                    "PASS", "NOT_CONFIGURED", "NOT_APPLICABLE", "ELIGIBLE"
+                }
                 for value in flattened
             ) else "INELIGIBLE"
         )
@@ -1321,6 +1358,10 @@ def _stage(snapshot):
         verified, _ = _verified_migration_evidence(snapshot, evidence)
         if verified:
             return "post-migration"
+    if status == "PRE_MIGRATION_CONFIRMED" and source == "pumpportal":
+        verified, _ = _verified_premigration_evidence(snapshot, evidence)
+        if verified:
+            return "pre-migration"
     return None
 
 
@@ -1362,7 +1403,36 @@ def _verified_migration_evidence(snapshot, evidence):
     return True, "verified_pumpportal_migration_event"
 
 
+def _verified_premigration_evidence(snapshot, evidence):
+    if not isinstance(evidence, dict):
+        return False, "invalid_token_creation_evidence"
+    event = evidence.get("event")
+    signature = event.get("signature") if isinstance(event, dict) else None
+    event_id = evidence.get("event_id")
+    received_at = _profile_time(evidence.get("received_at"))
+    observed_at = _profile_time(snapshot.get("lifecycle_observed_at"))
+    snapshot_time = _profile_time(snapshot.get("ts"))
+    if (
+        evidence.get("pumpportal_token_creation_event") is not True
+        or not isinstance(event, dict)
+        or event.get("txType") != "create"
+        or event.get("mint") != snapshot.get("mint")
+        or not isinstance(signature, str)
+        or not signature.strip()
+        or event_id != f"pre:{signature}"
+        or received_at is None
+        or observed_at is None
+        or snapshot_time is None
+        or received_at != observed_at
+        or received_at > snapshot_time
+    ):
+        return False, "pumpportal_token_creation_event_missing_or_mismatched"
+    return True, "verified_pumpportal_token_creation_event"
+
+
 def _filter_profile_for_stage(stage):
+    if stage == "pre-migration":
+        return "pre_migration"
     if stage == "post-migration":
         return "post_bond"
     raise ValueError(f"Unsupported callout stage: {stage!r}")
@@ -1548,7 +1618,7 @@ def _tracker_fee_observation(connection, snapshot):
     )
 
 
-def _rug_risk_gate(connection, snapshot):
+def _rug_risk_gate(connection, snapshot, *, check_holder_concentration=True):
     """Fail closed on missing/stale RugCheck evidence and strong rug signals.
 
     RugCheck's score scale is undocumented, so only its explicit rugged flag,
@@ -1736,7 +1806,7 @@ def _rug_risk_gate(connection, snapshot):
             ignored_danger_risks = ["Missing metadata"]
         else:
             reasons.append("rugcheck_reports_danger_level_risks")
-    if holder_gate["status"] == "FAIL":
+    if check_holder_concentration and holder_gate["status"] == "FAIL":
         reasons.append("holder_concentration_exceeds_configured_maximum")
     explicit_concentration_warning = any(
         isinstance(item, dict)
@@ -1747,7 +1817,7 @@ def _rug_risk_gate(connection, snapshot):
         )
         for item in risk_items
     ) if isinstance(risk_items, list) else False
-    if explicit_concentration_warning:
+    if check_holder_concentration and explicit_concentration_warning:
         reasons.append("rugcheck_flags_holder_concentration")
     if reasons:
         return {
@@ -1762,7 +1832,7 @@ def _rug_risk_gate(connection, snapshot):
             "limits_pct": CALLOUT_HOLDER_CONCENTRATION_LIMITS_PCT,
             "reasons": reasons,
         }
-    if holder_gate["status"] != "PASS":
+    if check_holder_concentration and holder_gate["status"] != "PASS":
         return {
             "status": "UNSUPPORTED",
             "holder_concentration_gate": holder_gate,
@@ -1774,6 +1844,12 @@ def _rug_risk_gate(connection, snapshot):
             "concentration_pct": concentrations,
             "limits_pct": CALLOUT_HOLDER_CONCENTRATION_LIMITS_PCT,
             "reason": holder_gate["reason"],
+        }
+    if not check_holder_concentration:
+        holder_gate = {
+            "status": "NOT_APPLICABLE",
+            "reason": "stage_uses_single_cluster_threshold_instead",
+            "observed_at": row["observed_at"],
         }
     return {
         "status": "PASS",
@@ -1791,6 +1867,65 @@ def _rug_risk_gate(connection, snapshot):
             else "no_configured_rug_or_concentration_veto_observed"
         ),
     }
+
+
+def _premigration_single_cluster_gate(connection, snapshot):
+    as_of = _profile_time(
+        snapshot.get("eligibility_as_of", snapshot.get("ts"))
+    )
+    mint = snapshot.get("mint")
+    if connection is None or not isinstance(mint, str) or as_of is None:
+        return {
+            "status": "UNSUPPORTED",
+            "reason": "exact_mint_rugcheck_cluster_evidence_unavailable",
+        }
+    row = connection.execute(
+        """SELECT report_json,observed_at,report_parse_status,
+                  report_semantic_status
+        FROM security_observations
+        WHERE mint=? AND datetime(observed_at)<=datetime(?)
+        ORDER BY datetime(observed_at) DESC,id DESC LIMIT 1""",
+        (mint, as_of.isoformat()),
+    ).fetchone()
+    if (
+        row is None
+        or row["report_parse_status"] != "valid"
+        or row["report_semantic_status"] not in {"valid", "partial"}
+    ):
+        return {
+            "status": "UNSUPPORTED",
+            "reason": "exact_mint_rugcheck_cluster_evidence_unavailable",
+        }
+    try:
+        report = json.loads(row["report_json"] or "null")
+    except (TypeError, json.JSONDecodeError):
+        report = None
+    networks = report.get("insiderNetworks") if isinstance(report, dict) else None
+    if not isinstance(networks, list):
+        return {
+            "status": "UNSUPPORTED",
+            "reason": "rugcheck_single_cluster_share_missing",
+            "observed_at": row["observed_at"],
+        }
+    return {
+        "status": "UNSUPPORTED",
+        "reason": "rugcheck_cluster_share_schema_not_verified",
+        "observed_at": row["observed_at"],
+    }
+
+
+def _premigration_rug_gate(connection, snapshot):
+    risk = _rug_risk_gate(
+        connection, snapshot, check_holder_concentration=False
+    )
+    if risk.get("status") != "PASS":
+        return risk
+    cluster = _premigration_single_cluster_gate(connection, snapshot)
+    result = dict(risk)
+    result["single_cluster_concentration_gate"] = cluster
+    result["status"] = cluster["status"]
+    result["reason"] = cluster.get("reason")
+    return result
 
 
 def _filter_profile_observation(
@@ -1811,6 +1946,11 @@ def _filter_profile_observation(
         "authority_evidence": authority_evidence,
         "market_cap_usd": ObservedField(
             snapshot["market_cap_usd"],
+            observed_at=snapshot.get("market_source_ts"),
+            unavailable_reason=market_unavailable,
+        ),
+        "liquidity_usd": ObservedField(
+            snapshot.get("liquidity_usd"),
             observed_at=snapshot.get("market_source_ts"),
             unavailable_reason=market_unavailable,
         ),
@@ -1872,6 +2012,12 @@ def _filter_profile_observation(
 
 def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
     market_cap = _number(snapshot.get("market_cap_usd"))
+    liquidity = _number(snapshot.get("liquidity_usd"))
+    premigration = stage == "pre-migration"
+    minimum_market_cap = (
+        PRE_MIGRATION_MIN_MARKET_CAP_USD if premigration else 20_000
+    )
+    maximum_market_cap = None if premigration else 100_000
     checks = {
         "verified_pump_migration": {
             "status": (
@@ -1887,41 +2033,83 @@ def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
                 else "awaiting_verified_migration"
             ),
         },
+        "verified_pump_token_creation": {
+            "status": (
+                "PASS"
+                if premigration
+                and snapshot.get("lifecycle_source") == "pumpportal"
+                else "NOT_APPLICABLE" if not premigration
+                else "FAIL"
+            ),
+            "observed_value": (
+                "PumpPortal token-creation event"
+                if snapshot.get("lifecycle_source") == "pumpportal"
+                else "awaiting_verified_token_creation"
+            ),
+        },
         "hard_market_cap_minimum": {
             "status": (
                 "UNSUPPORTED" if market_cap is None
-                else "PASS" if market_cap >= 20_000 else "FAIL"
+                else "PASS" if market_cap >= minimum_market_cap else "FAIL"
             ),
             "observed_value": market_cap,
-            "required": {"operator": ">=", "value_usd": 20_000},
+            "required": {"operator": ">=", "value_usd": minimum_market_cap},
             "source": "snapshots.market_cap_usd",
             "reason": (
                 "market_cap_missing" if market_cap is None
-                else "market_cap_below_minimum" if market_cap < 20_000
+                else "market_cap_below_minimum"
+                if market_cap < minimum_market_cap
                 else "configured_threshold_satisfied"
             ),
         },
         "hard_market_cap_maximum": {
             "status": (
                 "UNSUPPORTED" if market_cap is None
-                else "FAIL" if market_cap > 100_000
-                else "PASS"
+                else "NOT_CONFIGURED" if maximum_market_cap is None
+                else "FAIL" if market_cap > maximum_market_cap else "PASS"
             ),
             "observed_value": market_cap,
-            "required": {"operator": "<=", "value_usd": 100_000},
+            "required": (
+                {"operator": "<=", "value_usd": maximum_market_cap}
+                if maximum_market_cap is not None else None
+            ),
             "source": "snapshots.market_cap_usd",
             "reason": (
                 "market_cap_missing" if market_cap is None
-                else "market_cap_above_maximum" if market_cap > 100_000
+                else "market_cap_above_maximum"
+                if maximum_market_cap is not None
+                and market_cap > maximum_market_cap
+                else "not_configured"
+                if maximum_market_cap is None
                 else "configured_threshold_satisfied"
             ),
         },
-        "token_age": {
+        "hard_liquidity_minimum": (
+            {
+                "status": (
+                    "UNSUPPORTED" if liquidity is None
+                    else "PASS"
+                    if liquidity >= PRE_MIGRATION_MIN_LIQUIDITY_USD
+                    else "FAIL"
+                ),
+                "observed_value_usd": liquidity,
+                "required": {
+                    "operator": ">=",
+                    "value_usd": PRE_MIGRATION_MIN_LIQUIDITY_USD,
+                },
+                "source": "snapshots.liquidity_usd",
+            }
+            if premigration else {"status": "NOT_APPLICABLE"}
+        ),
+    }
+    checks["token_age"] = (
+        _premigration_token_age_gate(connection, snapshot)
+        if premigration else {
             "status": "NOT_CONFIGURED",
             "eligibility_gate": False,
             "reason": "token_age_is_not_a_callout_eligibility_requirement",
-        },
-    }
+        }
+    )
     mint = snapshot.get("mint")
     if connection is not None and isinstance(mint, str):
         excluded = connection.execute(
@@ -1956,8 +2144,9 @@ def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
             _json(checks),
         )
         return False
-    checks["minimum_total_fees_paid"] = _migration_search_fee_gate(
-        connection, snapshot
+    checks["minimum_total_fees_paid"] = (
+        _premigration_search_fee_gate(connection, snapshot)
+        if premigration else _migration_search_fee_gate(connection, snapshot)
     )
     profile_name = _filter_profile_for_stage(stage)
     authority_evidence = _authority_resolution(
@@ -2004,23 +2193,46 @@ def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
         ),
         "criteria": frozen_results,
     }
-    checks["rug_risk_gate"] = _rug_risk_gate(connection, snapshot)
-    checks["holder_concentration_gate"] = checks["rug_risk_gate"].get(
-        "holder_concentration_gate",
-        {
-            "status": "UNSUPPORTED",
-            "reason": "holder_concentration_gate_result_missing",
-            "limits_pct": CALLOUT_HOLDER_CONCENTRATION_LIMITS_PCT,
-        },
+    checks["rug_risk_gate"] = (
+        _premigration_rug_gate(connection, snapshot)
+        if premigration else _rug_risk_gate(connection, snapshot)
     )
+    checks["holder_concentration_gate"] = (
+        checks["rug_risk_gate"].get("single_cluster_concentration_gate")
+        if premigration else checks["rug_risk_gate"].get(
+            "holder_concentration_gate",
+            {
+                "status": "UNSUPPORTED",
+                "reason": "holder_concentration_gate_result_missing",
+                "limits_pct": CALLOUT_HOLDER_CONCENTRATION_LIMITS_PCT,
+            },
+        )
+    )
+    if premigration:
+        checks["single_cluster_concentration_gate"] = (
+            checks["rug_risk_gate"].get(
+                "single_cluster_concentration_gate",
+                {
+                    "status": "UNSUPPORTED",
+                    "reason": "rugcheck_single_cluster_evidence_missing",
+                },
+            )
+        )
     eligible = (
         evaluation.status is OverallStatus.ELIGIBLE
         and checks["hard_market_cap_minimum"]["status"] == "PASS"
-        and checks["hard_market_cap_maximum"]["status"] == "PASS"
+        and checks["hard_market_cap_maximum"]["status"]
+        in {"PASS", "NOT_CONFIGURED"}
         and checks["minimum_total_fees_paid"]["status"] == "PASS"
         and checks["frozen_rule"]["status"] == "PASS"
         and checks["rug_risk_gate"]["status"] == "PASS"
         and checks["holder_concentration_gate"]["status"] == "PASS"
+        and (
+            not premigration
+            or checks["token_age"]["status"] == "PASS"
+            and checks["hard_liquidity_minimum"]["status"] == "PASS"
+            and checks["single_cluster_concentration_gate"]["status"] == "PASS"
+        )
     )
     _persist_eligibility_decision(connection, snapshot, stage, checks)
     if not eligible:
@@ -2108,6 +2320,124 @@ def _migration_search_fee_gate(connection, snapshot):
             if row["search_status"] == "rejected"
             or fee_total is not None and fee_total < MIN_TOTAL_FEES_PAID_SOL
             else "total_fees_paid_missing_or_invalid"
+        ),
+    }
+
+
+def _premigration_search_fee_gate(connection, snapshot):
+    mint = snapshot.get("mint")
+    decision_time = _profile_time(snapshot.get("ts"))
+    try:
+        evidence = json.loads(snapshot.get("lifecycle_evidence_json") or "{}")
+    except (TypeError, json.JSONDecodeError):
+        evidence = {}
+    event_id = evidence.get("event_id") if isinstance(evidence, dict) else None
+    if (
+        not isinstance(mint, str)
+        or decision_time is None
+        or not isinstance(event_id, str)
+        or not event_id.startswith("pre:")
+    ):
+        return {
+            "status": "UNSUPPORTED",
+            "reason": "verified_pumpportal_token_creation_search_missing",
+        }
+    row = connection.execute(
+        """SELECT j.search_status,j.search_fee_total,
+                  j.search_data_received_at,e.processing_status
+        FROM migration_enrichment_jobs j
+        JOIN pumpportal_token_creation_event_inbox e
+          ON j.event_id='pre:'||e.event_id AND e.mint=j.mint
+        WHERE j.event_id=? AND j.mint=?
+          AND datetime(j.event_received_at)<=datetime(?)
+          AND datetime(e.received_at)<=datetime(?)""",
+        (event_id, mint, decision_time.isoformat(), decision_time.isoformat()),
+    ).fetchone()
+    if row is None:
+        return {
+            "status": "UNSUPPORTED",
+            "reason": "verified_pumpportal_token_creation_search_missing",
+        }
+    if row["processing_status"] != "candidate_saved":
+        return {
+            "status": "FAIL",
+            "reason": "pumpportal_token_creation_event_rejected",
+        }
+    fee_total = _number(row["search_fee_total"])
+    observed_at = _profile_time(row["search_data_received_at"])
+    if (
+        observed_at is None
+        or observed_at > decision_time
+        or row["search_status"] not in {"complete", "rejected"}
+    ):
+        return {
+            "status": "UNSUPPORTED",
+            "observed_value_sol": fee_total,
+            "required_minimum_sol": 2.5,
+            "reason": "solana_tracker_search_evidence_missing_or_not_as_of",
+        }
+    passed = (
+        row["search_status"] == "complete"
+        and fee_total is not None
+        and fee_total >= 2.5
+    )
+    return {
+        "status": (
+            "PASS" if passed
+            else "FAIL" if row["search_status"] == "rejected"
+            or fee_total is not None and fee_total < 2.5
+            else "UNSUPPORTED"
+        ),
+        "observed_value_sol": fee_total,
+        "required_minimum_sol": 2.5,
+        "source": "Solana Tracker exact-mint GET /search fees.total",
+        "observed_at": row["search_data_received_at"],
+        "reason": (
+            "total_fees_paid_at_or_above_minimum"
+            if passed else "total_fees_paid_below_minimum"
+            if row["search_status"] == "rejected"
+            or fee_total is not None and fee_total < 2.5
+            else "total_fees_paid_missing_or_invalid"
+        ),
+    }
+
+
+def _premigration_token_age_gate(connection, snapshot):
+    mint = snapshot.get("mint")
+    decision_time = _profile_time(snapshot.get("ts"))
+    if not isinstance(mint, str) or decision_time is None:
+        return {
+            "status": "UNSUPPORTED",
+            "reason": "exact_mint_creation_time_unavailable",
+        }
+    row = connection.execute(
+        """SELECT block_time FROM mint_creation_observations
+        WHERE mint=? AND verification_status='verified'
+          AND block_time IS NOT NULL
+          AND datetime(block_time)<=datetime(?)
+          AND datetime(observed_at)<=datetime(?)
+        ORDER BY datetime(block_time),id LIMIT 1""",
+        (mint, decision_time.isoformat(), decision_time.isoformat()),
+    ).fetchone()
+    created_at = _profile_time(row["block_time"]) if row is not None else None
+    if created_at is None:
+        return {
+            "status": "UNSUPPORTED",
+            "reason": "verified_exact_mint_creation_time_missing",
+        }
+    age_minutes = (decision_time - created_at).total_seconds() / 60
+    return {
+        "status": (
+            "PASS" if 0 <= age_minutes < 60
+            else "FAIL" if age_minutes >= 60 or age_minutes < 0
+            else "UNSUPPORTED"
+        ),
+        "observed_value_minutes": age_minutes,
+        "required": {"operator": "<", "value_minutes": 60},
+        "source": "finalized mint-creation transaction blockTime",
+        "reason": (
+            "token_age_under_one_hour"
+            if 0 <= age_minutes < 60 else "token_age_not_under_one_hour"
         ),
     }
 
@@ -3198,17 +3528,31 @@ def scan_new_snapshots():
             LEFT JOIN security_observations so ON so.snapshot_id=s.id
             LEFT JOIN token_lifecycle_observations lo
               ON lo.snapshot_id=(
-                  SELECT migration.snapshot_id
-                  FROM token_lifecycle_observations migration
-                  WHERE migration.mint=s.mint
-                    AND migration.launchpad='pump.fun'
-                    AND migration.status='MIGRATED_CONFIRMED'
-                    AND migration.destination_pool IS NOT NULL
-                    AND datetime(migration.observed_at)<=datetime(s.ts)
-                    AND migration.source='pumpportal'
-                    AND migration.migration_signature IS NOT NULL
-                  ORDER BY datetime(migration.observed_at),
-                           migration.snapshot_id
+                  SELECT lifecycle.snapshot_id
+                  FROM token_lifecycle_observations lifecycle
+                  WHERE lifecycle.mint=s.mint
+                    AND lifecycle.launchpad='pump.fun'
+                    AND datetime(lifecycle.observed_at)<=datetime(s.ts)
+                    AND lifecycle.source='pumpportal'
+                    AND (
+                        (
+                            lifecycle.status='MIGRATED_CONFIRMED'
+                            AND lifecycle.destination_pool IS NOT NULL
+                            AND lifecycle.migration_signature IS NOT NULL
+                        )
+                        OR (
+                            lifecycle.status='PRE_MIGRATION_CONFIRMED'
+                            AND json_valid(lifecycle.evidence_json)
+                            AND json_type(lifecycle.evidence_json,
+                                '$.pumpportal_token_creation_event')='true'
+                            AND json_extract(lifecycle.evidence_json,
+                                '$.event.mint')=s.mint
+                            AND json_extract(lifecycle.evidence_json,
+                                '$.event.signature') IS NOT NULL
+                        )
+                    )
+                  ORDER BY datetime(lifecycle.observed_at) DESC,
+                           lifecycle.snapshot_id DESC
                   LIMIT 1
               )
             WHERE s.id > ? OR EXISTS (
@@ -3276,15 +3620,30 @@ def scan_new_snapshots():
                     if is_recheck:
                         clear_callout_recheck(snapshot["id"])
                     continue
-                if stage != "post-migration":
+                if stage not in {"pre-migration", "post-migration"}:
                     if is_recheck:
                         clear_callout_recheck(snapshot["id"])
                     continue
-                # Migration callouts must be based on the Solana Tracker
-                # market observation. DexScreener snapshots may still be
-                # collected for tracking, but cannot create a callout; the
-                # Solana Tracker worker queues a fresh recheck when its exact
-                # mint/pool snapshot is persisted.
+                if stage == "post-migration":
+                    prior_premigration_callout = connection.execute(
+                        """SELECT 1 FROM automatic_callouts
+                        WHERE mint=? AND stage='pre-migration'
+                          AND delivery_status IN ('queued','sending','sent')
+                        LIMIT 1""",
+                        (snapshot["mint"],),
+                    ).fetchone()
+                    if prior_premigration_callout is not None:
+                        _persist_callout_dispatch_outcome(
+                            connection,
+                            snapshot["id"],
+                            "ineligible",
+                            "premigration_callout_already_created",
+                        )
+                        if is_recheck:
+                            clear_callout_recheck(snapshot["id"])
+                        continue
+                # Callouts must use exact-mint Solana Tracker market data.
+                # Other market feeds remain available for tracking only.
                 if snapshot.get("market_source") != "solana_tracker":
                     if is_recheck:
                         clear_callout_recheck(snapshot["id"])
@@ -3897,7 +4256,8 @@ def get_queued_callouts(limit=25):
         now = _now()
         queued = connection.execute(
             """SELECT * FROM automatic_callouts
-            WHERE delivery_status='queued' AND stage='post-migration'
+            WHERE delivery_status='queued'
+              AND stage IN ('pre-migration','post-migration')
             ORDER BY id"""
         ).fetchall()
         eligible = []
@@ -3921,7 +4281,7 @@ def mark_callout_sending(callout_id, channel_id):
             row = connection.execute(
                 """SELECT mint FROM automatic_callouts
                 WHERE id=? AND delivery_status='queued'
-                  AND stage='post-migration'""",
+                  AND stage IN ('pre-migration','post-migration')""",
                 (callout_id,),
             ).fetchone()
             if row is None:
@@ -3932,7 +4292,7 @@ def mark_callout_sending(callout_id, channel_id):
                     discord_channel_id=?,next_attempt_at=NULL,last_error=NULL,
                     updated_at=?
                 WHERE id=? AND delivery_status='queued'
-                  AND stage='post-migration'""",
+                  AND stage IN ('pre-migration','post-migration')""",
                 (str(channel_id), now, callout_id),
             )
             return cursor.rowcount == 1
@@ -3973,25 +4333,38 @@ def mark_callout_sent(callout_id, message_id):
             SET delivery_status='sent',discord_message_id=?,discord_sent_at=?,
                 last_error=NULL,
                 updated_at=? WHERE id=? AND delivery_status='sending'
-                  AND stage='post-migration'""",
+                  AND stage IN ('pre-migration','post-migration')""",
             (str(message_id), delivered_at, delivered_at, callout_id),
             )
             if cursor.rowcount:
                 _enqueue_callout_thesis(connection, callout_id)
                 callout = connection.execute(
-                    "SELECT mint FROM automatic_callouts WHERE id=?",
+                    """SELECT c.mint,c.stage,l.migration_signature,
+                              l.evidence_json
+                    FROM automatic_callouts c
+                    LEFT JOIN token_lifecycle_observations l
+                      ON l.snapshot_id=c.snapshot_id
+                    WHERE c.id=?""",
                     (callout_id,),
                 ).fetchone()
                 if callout is not None:
-                    connection.execute(
-                        """UPDATE migration_enrichment_jobs
-                        SET callout_delivered_at=?,updated_at=?
-                        WHERE event_id=(SELECT event_id
-                            FROM migration_enrichment_jobs WHERE mint=?
-                            ORDER BY datetime(event_received_at) DESC,event_id DESC
-                            LIMIT 1)""",
-                        (delivered_at, delivered_at, callout[0]),
+                    evidence = _decoded_json(callout["evidence_json"])
+                    event_id = (
+                        evidence.get("event_id")
+                        if callout["stage"] == "pre-migration"
+                        and isinstance(evidence, dict)
+                        else callout["migration_signature"]
                     )
+                    if isinstance(event_id, str) and event_id:
+                        connection.execute(
+                            """UPDATE migration_enrichment_jobs
+                            SET callout_delivered_at=?,updated_at=?
+                            WHERE event_id=? AND mint=?""",
+                            (
+                                delivered_at, delivered_at, event_id,
+                                callout["mint"],
+                            ),
+                        )
             return cursor
         cursor, _ = run_write_transaction(
             connection, "mark_callout_sent", persist_sent,
@@ -4009,7 +4382,7 @@ def _enqueue_callout_thesis(connection, callout_id):
         (callout_id,status,attempts,created_at,updated_at)
         SELECT id,'queued',0,?,? FROM automatic_callouts
         WHERE id=? AND delivery_status='sent'
-          AND stage='post-migration'""",
+          AND stage IN ('pre-migration','post-migration')""",
         (now, now, callout_id),
     )
 
@@ -4023,7 +4396,7 @@ def reconcile_callout_thesis_jobs(limit=100):
         missing_jobs = connection.execute(
             """SELECT c.id FROM automatic_callouts c
             WHERE c.delivery_status='sent'
-              AND c.stage='post-migration'
+              AND c.stage IN ('pre-migration','post-migration')
               AND c.narrative_status<>'generated'
               AND NOT EXISTS (
                   SELECT 1 FROM callout_thesis_jobs j
@@ -4038,7 +4411,7 @@ def reconcile_callout_thesis_jobs(limit=100):
             JOIN automatic_callouts c ON c.id=j.callout_id
             WHERE j.status='failed' AND j.recovery_count<?
               AND c.delivery_status='sent'
-              AND c.stage='post-migration'
+              AND c.stage IN ('pre-migration','post-migration')
               AND c.narrative_status<>'generated'
             ORDER BY j.callout_id LIMIT ?""",
             (CALLOUT_THESIS_MAX_RECOVERIES, limit),
@@ -4077,7 +4450,7 @@ def reconcile_callout_thesis_jobs(limit=100):
                 SELECT c.id,'queued',0,0,?,?
                 FROM automatic_callouts c
                 WHERE c.delivery_status='sent'
-                  AND c.stage='post-migration'
+                  AND c.stage IN ('pre-migration','post-migration')
                   AND c.narrative_status<>'generated'
                   AND NOT EXISTS (
                       SELECT 1 FROM callout_thesis_jobs j
@@ -4132,7 +4505,7 @@ def mark_callout_console_printed(callout_id):
             """UPDATE automatic_callouts
             SET delivery_status='sent',last_error=NULL,updated_at=?
             WHERE id=? AND delivery_status='queued'
-              AND stage='post-migration'""",
+              AND stage IN ('pre-migration','post-migration')""",
             (_now(), callout_id),
             )
             if cursor.rowcount:
@@ -4167,7 +4540,7 @@ def process_next_callout_thesis_job():
                       SELECT 1 FROM automatic_callouts c
                       WHERE c.id=callout_thesis_jobs.callout_id
                         AND c.delivery_status='sent'
-                        AND c.stage='post-migration'
+                        AND c.stage IN ('pre-migration','post-migration')
                   )
                   AND (
                       (status IN ('queued','retry')
@@ -4197,13 +4570,13 @@ def process_next_callout_thesis_job():
                         SELECT 1 FROM callout_eligibility_decisions d
                         WHERE d.snapshot_id=automatic_callouts.snapshot_id
                           AND d.mint=automatic_callouts.mint
-                          AND d.stage='post-migration'
+                          AND d.stage IN ('pre-migration','post-migration')
                           AND d.decision_status='ELIGIBLE'
                     ) AS eligibility_passed
                 """
                 "FROM automatic_callouts "
                 "WHERE id=? AND delivery_status='sent' "
-                "AND stage='post-migration'",
+                "AND stage IN ('pre-migration','post-migration')",
                 (callout_id,),
             ).fetchone()
             if callout is None:

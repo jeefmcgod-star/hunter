@@ -2908,7 +2908,7 @@ def run_cycle(
     solana_tracker_worker=None,
 ):
     cycle_ts = utc_now()
-    # PumpPortal owns discovery; Solana Tracker only enriches new migration events.
+    # PumpPortal owns discovery; Solana Tracker enriches Pump.fun creates and migrations.
     discovery = {
         "status": "disabled",
         "requests": 0,
@@ -3370,11 +3370,11 @@ def _run_forever(stop_event):
                 "set SOLANA_TRACKER_API_KEY_9, _10, _11, or _12 to enable it.",
                 flush=True,
             )
-        # Solana Tracker is used only for PumpPortal migration enrichment.
+        # Solana Tracker is used only to enrich PumpPortal Pump.fun candidates.
         # Never start its separate KOL Data Stream from this collector.
         _safe_print(
             "Solana Tracker KOL wallet streaming is disabled; "
-            "only PumpPortal migration enrichment is enabled.",
+            "only PumpPortal migration and pre-migration enrichment is enabled.",
             flush=True,
         )
     except BaseException:

@@ -120,6 +120,19 @@ def parse_migration_event(message):
     }
 
 
+def parse_token_creation_event(message):
+    if not isinstance(message, dict) or message.get("txType") != "create":
+        return None
+    mint = message.get("mint")
+    signature = message.get("signature")
+    if (
+        not is_solana_public_key(mint)
+        or not isinstance(signature, str)
+        or not signature.strip()
+    ):
+        return None
+    return {"mint": mint, "signature": signature.strip(), "event": message}
+
 
 def is_pumpswap_balance_warning(message):
     """Match PumpPortal's unsolicited PumpSwap funding warning narrowly."""
@@ -161,6 +174,8 @@ def classify_pumpportal_message(message):
     tx_type = str(message.get("txType", "")).strip().casefold()
     if tx_type == "migrate":
         return "migration"
+    if tx_type == "create":
+        return "token_creation"
     message_type = str(message.get("type", message.get("status", ""))).lower()
     if message_type in {"error", "subscription_error", "failed"}:
         return "error"
@@ -259,12 +274,145 @@ class PumpPortalMigrationWorker:
             (mint,),
         ).rowcount
 
+    def _persist_token_creation(self, connection, message, *, received_at=None):
+        event = parse_token_creation_event(message)
+        event_json = json.dumps(
+            message, ensure_ascii=True, separators=(",", ":"), sort_keys=True
+        )
+        received_at = received_at or utc_now()
+        explicit_id = message.get("signature") or message.get("eventId") or message.get("id")
+        event_id = (
+            explicit_id.strip()
+            if isinstance(explicit_id, str) and explicit_id.strip()
+            else hashlib.sha256(event_json.encode("utf-8")).hexdigest()
+        )
+        status = "candidate_saved" if event else "rejected_invalid_event"
+        reason = None if event else "Token creation mint failed validation."
+        mint = event["mint"] if event else (
+            message.get("mint") if isinstance(message.get("mint"), str) else ""
+        )
+
+        def persist():
+            inserted = connection.execute(
+                """INSERT OR IGNORE INTO pumpportal_token_creation_event_inbox
+                (event_id,mint,received_at,event_json,processing_status,
+                 processing_error) VALUES (?,?,?,?,?,?)""",
+                (event_id, mint, received_at, event_json, status, reason),
+            ).rowcount
+            if not event:
+                return bool(inserted)
+            self._ensure_candidate(connection, mint, received_at)
+            symbol = message.get("symbol")
+            candidate_columns = {
+                row[1] for row in connection.execute(
+                    "PRAGMA table_info(candidates)"
+                )
+            }
+            if "symbol" in candidate_columns:
+                connection.execute(
+                    """UPDATE candidates SET symbol=COALESCE(symbol,?)
+                    WHERE mint=?""",
+                    (symbol if isinstance(symbol, str) else None, mint),
+                )
+            connection.execute(
+                """INSERT OR IGNORE INTO pumpportal_curve_tracking
+                (mint,created_at,updated_at) VALUES (?,?,?)""",
+                (mint, received_at, received_at),
+            )
+            premigration_event_id = f"pre:{event_id}"
+            connection.execute(
+                """INSERT OR IGNORE INTO migration_enrichment_jobs
+                (event_id,mint,pool,event_received_at,created_at,updated_at)
+                VALUES (?,?,NULL,?,?,?)""",
+                (
+                    premigration_event_id,
+                    mint,
+                    received_at,
+                    received_at,
+                    received_at,
+                ),
+            )
+            snapshots_ready = connection.execute(
+                """SELECT 1 FROM sqlite_master
+                WHERE type='table' AND name='snapshots'"""
+            ).fetchone() is not None
+            lifecycle_columns = {
+                row[1] for row in connection.execute(
+                    "PRAGMA table_info(token_lifecycle_observations)"
+                )
+            }
+            lifecycle_ready = {
+                "snapshot_id", "mint", "launchpad", "status",
+                "observed_at", "source", "evidence_json",
+            }.issubset(lifecycle_columns)
+            lifecycle_exists = (
+                connection.execute(
+                    """SELECT 1 FROM token_lifecycle_observations
+                    WHERE mint=? AND status='PRE_MIGRATION_CONFIRMED'
+                      AND source='pumpportal' AND json_valid(evidence_json)
+                      AND json_extract(evidence_json,'$.event_id')=?
+                    LIMIT 1""",
+                    (mint, premigration_event_id),
+                ).fetchone()
+                if lifecycle_ready else None
+            )
+            if snapshots_ready and lifecycle_ready and lifecycle_exists is None:
+                snapshot_columns = {
+                    row[1] for row in connection.execute(
+                        "PRAGMA table_info(snapshots)"
+                    )
+                }
+                values = {
+                    "mint": mint,
+                    "ts": received_at,
+                    "found": 0,
+                    "market_source": "pumpportal_token_creation_event",
+                    "market_data_status": "awaiting_market_snapshot",
+                }
+                columns = [name for name in values if name in snapshot_columns]
+                if {"mint", "ts", "found"}.issubset(columns):
+                    cursor = connection.execute(
+                        f"INSERT INTO snapshots ({','.join(columns)}) "
+                        f"VALUES ({','.join('?' for _ in columns)})",
+                        [values[name] for name in columns],
+                    )
+                    snapshot_id = cursor.lastrowid
+                    evidence = {
+                        "pumpportal_token_creation_event": True,
+                        "event_id": premigration_event_id,
+                        "received_at": received_at,
+                        "event": message,
+                    }
+                    connection.execute(
+                        """INSERT INTO token_lifecycle_observations
+                        (snapshot_id,mint,launchpad,status,observed_at,source,
+                         evidence_json)
+                        VALUES (?,?,'pump.fun','PRE_MIGRATION_CONFIRMED',?,
+                                'pumpportal',?)""",
+                        (
+                            snapshot_id,
+                            mint,
+                            received_at,
+                            json.dumps(
+                                evidence, ensure_ascii=True,
+                                separators=(",", ":"),
+                            ),
+                        ),
+                    )
+            return bool(inserted)
+
+        saved, _ = run_write_transaction(
+            connection, "persist_token_creation", persist,
+            component="pumpportal", base_delay=0.05,
+        )
+        return saved
+
     def start(self):
         if not self.enabled:
             print(
-                "PumpPortal migration stream disabled; set "
-                "PUMPPORTAL_API_KEY to enable it. Migration and authority "
-                "gates remain fail-closed.",
+                "PumpPortal stream disabled; set "
+                "PUMPPORTAL_API_KEY to enable it. Pre- and post-migration "
+                "eligibility gates remain fail-closed.",
                 flush=True,
             )
             return
@@ -612,6 +760,13 @@ class PumpPortalMigrationWorker:
             if valid:
                 self._ensure_candidate(connection, mint, received_at)
                 connection.execute(
+                    """UPDATE pumpportal_curve_tracking
+                    SET migration_seen=1,unsubscribed_at=COALESCE(
+                        unsubscribed_at,?),updated_at=?
+                    WHERE mint=?""",
+                    (received_at, received_at, mint),
+                )
+                connection.execute(
                     """INSERT OR IGNORE INTO migration_enrichment_jobs
                     (event_id,mint,pool,event_received_at,created_at,updated_at)
                     VALUES (?,?,?,?,?,?)""",
@@ -675,13 +830,13 @@ class PumpPortalMigrationWorker:
             pool,
         ):
             self._log_error(
-                "PumpPortal reused a migration event identifier for "
+                "PumpPortal reused an event identifier for "
                 "different event data."
             )
         return False
 
     def _spool_event(self, message):
-        """Durably stage a received migration event until SQLite commits it."""
+        """Durably stage a PumpPortal event until SQLite commits it."""
         payload = json.dumps(
             message, ensure_ascii=True, separators=(",", ":"), sort_keys=True
         )
@@ -734,9 +889,9 @@ class PumpPortalMigrationWorker:
                 if (
                     not isinstance(message, dict)
                     or str(message.get("txType", "")).strip().casefold()
-                    != "migrate"
+                    not in {"migrate", "create"}
                 ):
-                    raise ValueError("Temporary spool file is not a migration event.")
+                    raise ValueError("Temporary spool file has an unsupported event.")
                 self._spool_event(message)
             except (OSError, ValueError, RuntimeError):
                 LOGGER.exception(
@@ -772,7 +927,7 @@ class PumpPortalMigrationWorker:
                 if (
                     isinstance(message, dict)
                     and str(message.get("txType", "")).strip().casefold()
-                    == "migrate"
+                    in {"migrate", "create"}
                 ):
                     inserted = self._persist_event(connection, message)
                     self._reconcile_received_migrations(connection)
@@ -788,12 +943,8 @@ class PumpPortalMigrationWorker:
                     and str(message.get("txType", "")).strip().casefold()
                     == "create"
                 ):
-                    # Old versions also spooled pre-migration create events.
-                    # Discard those on replay; only migration events may enter
-                    # the active collection pipeline now.
-                    LOGGER.info(
-                        "Discarding legacy PumpPortal token-creation spool entry: %s",
-                        path.name,
+                    self._persist_token_creation(
+                        connection, message, received_at=received_at
                     )
                 else:
                     raise ValueError("PumpPortal spool contains an invalid event.")
@@ -870,6 +1021,17 @@ class PumpPortalMigrationWorker:
     def _queue_received_event(self, message):
         self._spool_event(message)
         self._persistence_wakeup.set()
+
+    def _queue_received_token_creation(self, connection, message):
+        spool_file = self._spool_event(message)
+        inserted = self._persist_token_creation(connection, message)
+        self._remove_spooled_event(spool_file)
+        if inserted:
+            LOGGER.info(
+                "PumpPortal token creation durably recorded mint=%s",
+                message.get("mint"),
+            )
+        return inserted
 
     def _queue_connection_event(self, event_type, error=None):
         self._persistence_queue.put((event_type, error))
@@ -954,6 +1116,8 @@ class PumpPortalMigrationWorker:
         ).lower()
         if "migration" in text or "migrate" in text:
             return "subscribeMigration"
+        if "new token" in text or "token creation" in text:
+            return "subscribeNewToken"
         return None
 
     def _run_supervised(self):
@@ -964,7 +1128,7 @@ class PumpPortalMigrationWorker:
                 break
             retry_after = delay + random.uniform(0, delay * 0.25)
             LOGGER.error(
-                "PumpPortal migration worker exited unexpectedly; "
+                "PumpPortal stream worker exited unexpectedly; "
                 "restarting in %.1fs.",
                 retry_after,
             )
@@ -974,13 +1138,16 @@ class PumpPortalMigrationWorker:
     def _run(self):
         self._recover_interrupted_spool_writes()
         self._persistence_stop.clear()
+        connection = None
         self.persistence_thread = threading.Thread(
             target=self._persist_spooled_events,
             name="pumpportal-event-persistence",
             daemon=True,
         )
-        self.persistence_thread.start()
         try:
+            connection = connect_database(self.db_path)
+            connection.row_factory = sqlite3.Row
+            self.persistence_thread.start()
             while not self.stop_event.is_set():
                 try:
                     uri = pumpportal_websocket_url(self.api_key)
@@ -993,15 +1160,16 @@ class PumpPortalMigrationWorker:
                         close_timeout=10,
                         ping_interval=20,
                         # Allow short provider/network stalls before tearing
-                        # down the migration feed and creating a blind interval.
+                        # down the event feed and creating a blind interval.
                         ping_timeout=60,
                         max_size=MAX_EVENT_BYTES,
                     ) as websocket:
-                        # PumpPortal is only a migration-event trigger. Do not
-                        # subscribe to token creation or per-token trades; those
-                        # would collect pre-migration activity.
-                        subscriptions = ("subscribeMigration",)
+                        subscriptions = (
+                            "subscribeMigration",
+                            "subscribeNewToken",
+                        )
                         websocket.send(json.dumps({"method": "subscribeMigration"}))
+                        websocket.send(json.dumps({"method": "subscribeNewToken"}))
                         subscription_started = time.monotonic()
                         acknowledged = set()
                         connected_recorded = False
@@ -1015,7 +1183,7 @@ class PumpPortalMigrationWorker:
                                     >= SUBSCRIPTION_ACK_TIMEOUT_SECONDS
                                 ):
                                     raise RuntimeError(
-                                        "PumpPortal migration subscription was "
+                                        "PumpPortal required subscriptions were "
                                         "not acknowledged before the timeout."
                                     )
                                 continue
@@ -1065,10 +1233,7 @@ class PumpPortalMigrationWorker:
                                     self._backoff_seconds = 2.0
                                     self._dns_backoff_seconds = 2.0
                                     connected_recorded = True
-                                    print(
-                                        "PumpPortal migration subscription accepted.",
-                                        flush=True,
-                                    )
+                                    print("PumpPortal subscriptions accepted.", flush=True)
                                 continue
                             if category == "migration":
                                 try:
@@ -1097,6 +1262,17 @@ class PumpPortalMigrationWorker:
                                         event["mint"], event["signature"],
                                         event["pool"],
                                     )
+                            elif category == "token_creation":
+                                try:
+                                    self._queue_received_token_creation(
+                                        connection, message
+                                    )
+                                except (OSError, RuntimeError):
+                                    LOGGER.exception(
+                                        "PumpPortal token creation could not be "
+                                        "durably spooled; reconnecting to retry intake."
+                                    )
+                                    raise
                             elif category == "other":
                                 LOGGER.debug("Ignoring unclassified PumpPortal message: %r", message)
                 except Exception as error:
@@ -1112,20 +1288,23 @@ class PumpPortalMigrationWorker:
                         retry_after = delay + random.uniform(0, delay * 0.25)
                         self._backoff_seconds = min(delay * 2, 60.0)
                     self._log_error(
-                        f"PumpPortal migration stream disconnected "
+                        f"PumpPortal event stream disconnected "
                         f"({type(error).__name__}): {self._redact(error)}; "
                         f"retrying in {retry_after:.1f}s"
                     )
                     self.stop_event.wait(retry_after)
         except Exception as error:
             self._log_error(
-                f"PumpPortal migration worker stopped "
+                f"PumpPortal stream worker stopped "
                 f"({type(error).__name__}): {self._redact(error)}"
             )
         finally:
+            if connection is not None:
+                connection.close()
             self._persistence_stop.set()
             self._persistence_wakeup.set()
-            self.persistence_thread.join(timeout=10)
+            if self.persistence_thread.ident is not None:
+                self.persistence_thread.join(timeout=10)
             if self.persistence_thread.is_alive():
                 LOGGER.error(
                     "PumpPortal persistence worker did not stop; "

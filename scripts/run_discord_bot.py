@@ -557,7 +557,7 @@ def _callout_embed(callout):
         if isinstance(positive_points, list) and positive_points:
             point_texts = [
                 str(item["text"]).strip()
-                for item in positive_points[:2]
+                for item in positive_points[:3]
                 if (
                     isinstance(item, dict)
                     and isinstance(item.get("text"), str)

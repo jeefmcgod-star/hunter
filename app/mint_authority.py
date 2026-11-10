@@ -1096,20 +1096,37 @@ class MintAuthorityWorker:
                       ORDER BY datetime(earliest.received_at),earliest.event_id
                       LIMIT 1
                   )
-                  AND EXISTS (
-                      SELECT 1 FROM token_lifecycle_observations lifecycle
-                      WHERE lifecycle.mint=e.mint
-                        AND lifecycle.status='MIGRATED_CONFIRMED'
-                  )
-                  AND EXISTS (
-                      SELECT 1 FROM snapshots s
-                      WHERE s.mint=e.mint AND s.found=1
-                        AND s.id=(
-                            SELECT latest.id FROM snapshots latest
-                            WHERE latest.mint=e.mint AND latest.found=1
-                            ORDER BY latest.id DESC LIMIT 1
-                        )
-                        AND s.market_cap_usd BETWEEN 20000 AND 100000
+                  AND (
+                      EXISTS (
+                          SELECT 1
+                          FROM token_lifecycle_observations lifecycle
+                          JOIN snapshots s ON s.id=lifecycle.snapshot_id
+                          WHERE lifecycle.mint=e.mint
+                            AND lifecycle.status='MIGRATED_CONFIRMED'
+                            AND s.found=1
+                            AND s.market_cap_usd BETWEEN 20000 AND 100000
+                            AND s.id=(
+                                SELECT latest.id FROM snapshots latest
+                                WHERE latest.mint=e.mint AND latest.found=1
+                                ORDER BY datetime(latest.ts) DESC,latest.id DESC
+                                LIMIT 1
+                            )
+                      )
+                      OR EXISTS (
+                          SELECT 1
+                          FROM token_lifecycle_observations lifecycle
+                          WHERE lifecycle.mint=e.mint
+                            AND lifecycle.launchpad='pump.fun'
+                            AND lifecycle.source='pumpportal'
+                            AND lifecycle.status='PRE_MIGRATION_CONFIRMED'
+                            AND json_valid(lifecycle.evidence_json)
+                            AND json_type(lifecycle.evidence_json,
+                                 '$.pumpportal_token_creation_event')='true'
+                            AND json_extract(lifecycle.evidence_json,
+                                 '$.event.mint')=e.mint
+                            AND json_extract(lifecycle.evidence_json,
+                                 '$.event.signature')=e.event_id
+                      )
                   )
                 ORDER BY datetime(e.received_at) DESC,e.event_id
                 LIMIT ?""",

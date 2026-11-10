@@ -19,7 +19,7 @@ class GroqCalloutGateTests(unittest.TestCase):
             "thesis_sentences": [{
                 "text": f"Evidence-supported sentence {index}.",
                 "evidence_ids": ["snapshot:1"],
-            } for index in range(1, 3)],
+            } for index in range(1, 4)],
             "confidence": {
                 "level": "moderate",
                 "basis": "The available evidence is limited.",
@@ -33,7 +33,7 @@ class GroqCalloutGateTests(unittest.TestCase):
 
         self.assertEqual(
             result["core_thesis"]["text"].count("."),
-            2,
+            3,
         )
         self.assertNotIn("downside", result)
         self.assertEqual(result["confidence"]["level"], "medium")
@@ -49,7 +49,8 @@ class GroqCalloutGateTests(unittest.TestCase):
         evidence = {"snapshot:1": {"type": "market_snapshot"}}
 
         with self.assertRaisesRegex(
-            thesis.SocialAnalysisError, "one or two concise sentences"
+            thesis.SocialAnalysisError,
+            "one to three concise sentences",
         ):
             thesis._validate_token_thesis(response, evidence)
 
@@ -59,6 +60,15 @@ class GroqCalloutGateTests(unittest.TestCase):
         })
         with self.assertRaisesRegex(
             thesis.SocialAnalysisError, "invalid evidence IDs"
+        ):
+            thesis._validate_token_thesis(response, evidence)
+
+        response["thesis_sentences"] = [{
+            "text": f"Evidence-supported sentence {index}.",
+            "evidence_ids": ["snapshot:1"],
+        } for index in range(1, 5)]
+        with self.assertRaisesRegex(
+            thesis.SocialAnalysisError, "one to three concise sentences"
         ):
             thesis._validate_token_thesis(response, evidence)
 

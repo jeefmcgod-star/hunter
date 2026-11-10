@@ -15,7 +15,7 @@ class CalloutRewardDisplayTests(unittest.TestCase):
         self.assertEqual(embed.fields[2].name, "Market cap")
         self.assertEqual(embed.fields[2].value, "$12,345.00")
 
-    def test_post_callout_thesis_omits_downside_and_caps_sentences(self):
+    def test_post_callout_thesis_shows_three_brief_evidence_points(self):
         embed = _callout_embed({
             "mint": "ExampleMintAddress",
             "decision_features_json": "{}",
@@ -26,7 +26,8 @@ class CalloutRewardDisplayTests(unittest.TestCase):
                 '"positive_points":['
                 '{"text":"The project describes a creator tool."},'
                 '{"text":"Posts explain its intended use."},'
-                '{"text":"A third sentence should not be displayed."}],'
+                '{"text":"Recent token activity is recorded in the snapshot."},'
+                '{"text":"A fourth sentence should not be displayed."}],'
                 '"downside":{"text":"Downside: the social sample is limited."}}}}'
             ),
         })
@@ -37,7 +38,8 @@ class CalloutRewardDisplayTests(unittest.TestCase):
         self.assertIn("> The project describes a creator tool.", thesis_field.value)
         self.assertIn("The project describes a creator tool.", thesis_field.value)
         self.assertIn("Posts explain its intended use.", thesis_field.value)
-        self.assertNotIn("third sentence", thesis_field.value)
+        self.assertIn("Recent token activity is recorded in the snapshot.", thesis_field.value)
+        self.assertNotIn("fourth sentence", thesis_field.value)
         self.assertNotIn("Downside:", thesis_field.value)
 
     def test_unavailable_social_evidence_is_explained_in_thesis(self):

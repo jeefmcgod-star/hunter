@@ -276,7 +276,7 @@ def _console_thesis_worker(stop_event):
                     if isinstance(positive_points, list) and positive_points:
                         thesis_text = "\n".join(
                             f"• {item.get('text')}"
-                            for item in positive_points[:2]
+                            for item in positive_points[:3]
                             if isinstance(item, dict) and item.get("text")
                         )
                     else:

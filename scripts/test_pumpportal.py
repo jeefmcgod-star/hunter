@@ -11,6 +11,7 @@ from app import collector
 from app.pumpportal import (
     PumpPortalMigrationWorker,
     parse_migration_event,
+    parse_token_creation_event,
     pumpportal_websocket_url,
 )
 from app.db import initialize_pumpportal_schema
@@ -91,6 +92,85 @@ class PumpPortalMigrationTests(unittest.TestCase):
         parsed_case_variant = parse_migration_event(self._event(txType=" Migrate "))
         self.assertIsNotNone(parsed_case_variant)
         self.assertIsNone(parse_migration_event(self._event(signature="")))
+
+    def test_creation_parser_validates_exact_mint_events(self):
+        create = {
+            "txType": "create",
+            "mint": MINT,
+            "signature": "create-signature",
+        }
+
+        self.assertEqual(
+            parse_token_creation_event(create)["signature"],
+            "create-signature",
+        )
+        self.assertIsNone(parse_token_creation_event({
+            **create, "signature": ""
+        }))
+
+    def test_token_creation_is_durably_persisted_and_idempotent(self):
+        event = {
+            "txType": "create",
+            "mint": MINT,
+            "signature": "create-signature",
+            "symbol": "NEW",
+            "vSolInBondingCurve": 30.0,
+        }
+        received_at = "2026-10-15T12:00:00+00:00"
+        self.connection.execute(
+            """INSERT INTO snapshots (mint,ts,found,pair_address)
+            VALUES (?,?,1,'existing-pool')""",
+            (MINT, received_at),
+        )
+
+        self.assertTrue(self.worker._persist_token_creation(
+            self.connection, event, received_at=received_at
+        ))
+        self.assertFalse(self.worker._persist_token_creation(
+            self.connection, event, received_at=received_at
+        ))
+        self.assertEqual(
+            self.connection.execute(
+                """SELECT processing_status FROM
+                pumpportal_token_creation_event_inbox
+                WHERE event_id='create-signature'"""
+            ).fetchone(),
+            ("candidate_saved",),
+        )
+        self.assertEqual(
+            self.connection.execute(
+                """SELECT mint,search_status FROM migration_enrichment_jobs
+                WHERE event_id='pre:create-signature'"""
+            ).fetchone(),
+            (MINT, "pending"),
+        )
+        self.assertEqual(
+            self.connection.execute(
+                """SELECT symbol FROM candidates WHERE mint=?""", (MINT,)
+            ).fetchone(),
+            ("NEW",),
+        )
+        self.assertEqual(
+            self.connection.execute(
+                "SELECT trade_count,migration_seen FROM pumpportal_curve_tracking WHERE mint=?",
+                (MINT,),
+            ).fetchone(),
+            (0, 0),
+        )
+        self.assertEqual(
+            self.connection.execute(
+                """SELECT status,source FROM token_lifecycle_observations
+                WHERE mint=?""",
+                (MINT,),
+            ).fetchone(),
+            ("PRE_MIGRATION_CONFIRMED", "pumpportal"),
+        )
+        self.assertEqual(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM snapshots WHERE mint=?", (MINT,)
+            ).fetchone(),
+            (2,),
+        )
 
     def test_websocket_url_encodes_api_key_as_query_parameter(self):
         self.assertEqual(
@@ -480,6 +560,7 @@ class PumpPortalMigrationTests(unittest.TestCase):
                         json.dumps({
                             "errors": "Minimum balance not met for PumpSwap websocket data."
                         }),
+                        json.dumps({"message": "Successfully subscribed to new token events."}),
                         json.dumps({"message": "Successfully subscribed to migration events."}),
                         json.dumps({
                             "txType": "create", "mint": MINT,
@@ -525,7 +606,10 @@ class PumpPortalMigrationTests(unittest.TestCase):
             self.assertEqual(
                 sent_methods,
                 [
-                    "subscribeMigration", "subscribeMigration",
+                    "subscribeMigration",
+                    "subscribeNewToken",
+                    "subscribeMigration",
+                    "subscribeNewToken",
                 ],
             )
             self.assertFalse(any(
@@ -554,13 +638,13 @@ class PumpPortalMigrationTests(unittest.TestCase):
                     connection.execute(
                         "SELECT symbol FROM candidates WHERE mint=?", (MINT,)
                     ).fetchone(),
-                    (None,),
+                    ("LIVE",),
                 )
                 self.assertEqual(
                     connection.execute(
                         "SELECT COUNT(*) FROM pumpportal_token_creation_event_inbox"
                     ).fetchone(),
-                    (0,),
+                    (1,),
                 )
                 self.assertEqual(
                     connection.execute(

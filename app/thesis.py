@@ -77,10 +77,10 @@ THESIS_MAX_OUTPUT_TOKENS = max(
     1,
     min(7900, int(os.getenv("GROQ_THESIS_MAX_OUTPUT_TOKENS", "7900"))),
 )
-# Market statistics (price, cap, liquidity, volume, and returns) are excluded
-# from the post-callout narrative. Analytical security/holder/authority and
-# provider risk evidence remains available alongside social evidence.
-THESIS_PROMPT_METRIC_FIELDS = frozenset()
+# Keep the post-callout narrative to a few useful activity/context metrics.
+THESIS_PROMPT_METRIC_FIELDS = frozenset({
+    "liquidity_usd", "volume_m5_usd", "txns_m5", "token_age_minutes",
+})
 NARRATIVE_PROMPT_VERSION = "hunter-narrative-thesis-v1"
 NARRATIVE_MAX_OUTPUT_TOKENS = 400
 MAX_THESIS_SOCIAL_POSTS = 3
@@ -1274,10 +1274,10 @@ def _validate_token_thesis(payload, evidence):
         sentences = payload.get("thesis_sentences")
         if (
             not isinstance(sentences, list)
-            or not 1 <= len(sentences) <= 2
+            or not 1 <= len(sentences) <= 3
         ):
             raise SocialAnalysisError(
-                "Groq token thesis must contain one or two concise sentences."
+                "Groq token thesis must contain one to three concise sentences."
             )
 
         def compact_claim(value, field):
@@ -1893,7 +1893,12 @@ def generate_token_thesis(
         },
         "social_momentum": {
             key: supplied["social_momentum"].get(key)
-            for key in ("status", "trend", "evidence_id")
+            for key in (
+                "status", "attention_level", "current_window_hours",
+                "current_window", "previous_window",
+                "post_count_change_fraction", "trend", "freshest_post_at",
+                "limitations", "evidence_id",
+            )
         },
         "social_evidence_status": supplied["social_evidence_status"],
         "x_social_evidence": thesis_x_social_evidence,
@@ -1911,7 +1916,7 @@ def generate_token_thesis(
         "requested_output_schema": {
             "thesis_sentences": [
                 {
-                    "text": "one concise social-focused sentence",
+                    "text": "one concise, evidence-cited social or token-context sentence",
                     "evidence_ids": ["exact IDs"],
                 },
             ],
@@ -1920,23 +1925,25 @@ def generate_token_thesis(
             },
         },
         "instructions": (
-            "Return one or two short sentences summarizing what the token is "
-            "about and its available social analysis; do not add a downside "
-            "or other narrative "
-            "claims. Keep it as short as the evidence supports; do not pad "
-            "it. Each text field must contain exactly one sentence and "
-            "one sentence-ending punctuation mark. Avoid abbreviations, "
-            "decimal numbers, semicolon-separated clauses, and fragments. "
-            "Keep each sentence concise and "
+            "Return up to three short sentences: explain the token's social "
+            "narrative, add one observed social-activity detail when available, "
+            "and add concise token context from supplied metrics. Do not add a "
+            "downside section. Keep it concise and do not pad missing evidence. "
+            "Each text field must contain exactly one sentence and one "
+            "sentence-ending punctuation mark. Keep each sentence concise and "
             "cite its exact evidence. "
             "Follow social_analysis_guidance. Lead with the social narrative "
-            "and explain what the token/project is about. Use qualitative "
-            "security or authority evidence only when it helps explain the "
-            "token, not as a downside section. Do not include numerical market, volume, transaction, "
-            "follower, engagement, or provider-risk statistics. A short thesis "
-            "is fine. Use only the most decision-relevant supplied facts. The "
-            "summary must be evidence-backed, not speculative. Missing or "
-            "stale data is unknown, never zero or a bearish fact. "
+            "and explain what the token/project is about. Social activity "
+            "counts or trends may be summarized only as observations from the "
+            "collected sample; do not infer broad popularity, community "
+            "strength, or sentiment from them. Use only the supplied liquidity, "
+            "recent volume, transaction count, and token-age metrics for "
+            "numerical context; use simple rounded values with units and omit "
+            "unavailable values. Do not include price changes or market cap. "
+            "Use qualitative security or authority evidence only when it "
+            "clarifies the token context. Use only the most decision-relevant "
+            "facts; the summary must be evidence-backed, not speculative. "
+            "Missing or stale data is unknown, never zero or a bearish fact. "
             "Do not infer sentiment, community, audience, or activity from "
             "profile metadata or link existence. A description may be "
             "summarized only as provider-reported profile text, and links "
