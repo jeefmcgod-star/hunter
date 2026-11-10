@@ -1710,14 +1710,34 @@ def _rug_risk_gate(connection, snapshot):
     if rugged in (1, True):
         reasons.append("rugcheck_explicitly_marks_token_rugged")
     danger_count = row["danger_risk_count"]
-    if isinstance(danger_count, (int, float)) and danger_count > 0:
-        reasons.append("rugcheck_reports_danger_level_risks")
-    if holder_gate["status"] == "FAIL":
-        reasons.append("holder_concentration_exceeds_configured_maximum")
     try:
         risk_items = json.loads(row["risks_json"] or "[]")
     except (TypeError, json.JSONDecodeError):
         risk_items = []
+    danger_items = (
+        [
+            item for item in risk_items
+            if isinstance(item, dict)
+            and str(item.get("level", "")).lower() == "danger"
+        ]
+        if isinstance(risk_items, list) else []
+    )
+    ignored_danger_risks = []
+    if isinstance(danger_count, (int, float)) and danger_count > 0:
+        missing_metadata_only = (
+            len(danger_items) == danger_count
+            and all(
+                str(item.get("name", "")).strip().casefold()
+                == "missing metadata"
+                for item in danger_items
+            )
+        )
+        if missing_metadata_only:
+            ignored_danger_risks = ["Missing metadata"]
+        else:
+            reasons.append("rugcheck_reports_danger_level_risks")
+    if holder_gate["status"] == "FAIL":
+        reasons.append("holder_concentration_exceeds_configured_maximum")
     explicit_concentration_warning = any(
         isinstance(item, dict)
         and str(item.get("level", "")).lower() in {"warn", "danger"}
@@ -1736,6 +1756,7 @@ def _rug_risk_gate(connection, snapshot):
             "observed_at": row["observed_at"],
             "rugged": rugged,
             "danger_risk_count": danger_count,
+            "ignored_danger_risks": ignored_danger_risks,
             "warn_risk_count": row["warn_risk_count"],
             "concentration_pct": concentrations,
             "limits_pct": CALLOUT_HOLDER_CONCENTRATION_LIMITS_PCT,
@@ -1748,6 +1769,7 @@ def _rug_risk_gate(connection, snapshot):
             "observed_at": row["observed_at"],
             "rugged": rugged,
             "danger_risk_count": danger_count,
+            "ignored_danger_risks": ignored_danger_risks,
             "warn_risk_count": row["warn_risk_count"],
             "concentration_pct": concentrations,
             "limits_pct": CALLOUT_HOLDER_CONCENTRATION_LIMITS_PCT,
@@ -1759,10 +1781,15 @@ def _rug_risk_gate(connection, snapshot):
         "observed_at": row["observed_at"],
         "rugged": rugged,
         "danger_risk_count": danger_count,
+        "ignored_danger_risks": ignored_danger_risks,
         "warn_risk_count": row["warn_risk_count"],
         "concentration_pct": concentrations,
         "limits_pct": CALLOUT_HOLDER_CONCENTRATION_LIMITS_PCT,
-        "reason": "no_configured_rug_or_concentration_veto_observed",
+        "reason": (
+            "missing_metadata_only_rugcheck_danger_ignored"
+            if ignored_danger_risks
+            else "no_configured_rug_or_concentration_veto_observed"
+        ),
     }
 
 

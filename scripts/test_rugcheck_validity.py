@@ -75,8 +75,10 @@ class RugCheckValidityTests(unittest.TestCase):
         self.tempdir.cleanup()
 
     def _insert_holder_gate_observation(
-        self, snapshot_id, percentages, semantic_status="valid"
+        self, snapshot_id, percentages, semantic_status="valid", risks=None,
+        danger_risk_count=0,
     ):
+        risks = risks or []
         self.connection.execute(
             """INSERT INTO security_observations
             (snapshot_id,mint,observed_at,http_status,rugged,
@@ -84,11 +86,13 @@ class RugCheckValidityTests(unittest.TestCase):
              report_parse_status,report_semantic_status,
              top1_nonpool_pct,top5_nonpool_pct,top10_nonpool_pct,
              top_holders_json)
-            VALUES (?,?,?,200,0,0,0,'[]','valid',?,?,?,?,?)""",
+            VALUES (?,?,?,200,0,?,0,?,'valid',?,?,?,?,?)""",
             (
                 snapshot_id,
                 f"holder-gate-{snapshot_id}",
                 self.now,
+                danger_risk_count,
+                json.dumps(risks),
                 semantic_status,
                 sum(percentages[:1]),
                 sum(percentages[:5]),
@@ -107,6 +111,53 @@ class RugCheckValidityTests(unittest.TestCase):
         return callouts._rug_risk_gate(
             self.connection,
             {"mint": f"holder-gate-{snapshot_id}", "ts": self.now},
+        )
+
+    def test_missing_metadata_danger_alone_does_not_veto_rugcheck_gate(self):
+        result = self._insert_holder_gate_observation(
+            9010,
+            [30, 10, 8, 6, 6, 1, 1, 1, 1, 1],
+            risks=[{"name": "Missing metadata", "level": "danger"}],
+            danger_risk_count=1,
+        )
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(
+            result["ignored_danger_risks"], ["Missing metadata"]
+        )
+        self.assertEqual(
+            result["reason"],
+            "missing_metadata_only_rugcheck_danger_ignored",
+        )
+
+    def test_missing_metadata_does_not_mask_other_danger_risks(self):
+        result = self._insert_holder_gate_observation(
+            9011,
+            [30, 10, 8, 6, 6, 1, 1, 1, 1, 1],
+            risks=[
+                {"name": "Missing metadata", "level": "danger"},
+                {"name": "Low Liquidity", "level": "danger"},
+            ],
+            danger_risk_count=2,
+        )
+        self.assertEqual(result["status"], "FAIL")
+        self.assertIn(
+            "rugcheck_reports_danger_level_risks", result["reasons"]
+        )
+        self.assertEqual(result["ignored_danger_risks"], [])
+
+    def test_missing_metadata_does_not_bypass_missing_holder_coverage(self):
+        result = self._insert_holder_gate_observation(
+            9012,
+            [],
+            risks=[{"name": "Missing metadata", "level": "danger"}],
+            danger_risk_count=1,
+        )
+        self.assertEqual(result["status"], "UNSUPPORTED")
+        self.assertEqual(
+            result["holder_concentration_gate"]["status"], "UNSUPPORTED"
+        )
+        self.assertEqual(
+            result["ignored_danger_risks"], ["Missing metadata"]
         )
 
     def test_compulsory_holder_concentration_gate_enforces_caps(self):
