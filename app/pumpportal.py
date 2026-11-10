@@ -121,7 +121,10 @@ def parse_migration_event(message):
 
 
 def parse_token_creation_event(message):
-    if not isinstance(message, dict) or message.get("txType") != "create":
+    if (
+        not isinstance(message, dict)
+        or str(message.get("txType", "")).strip().casefold() != "create"
+    ):
         return None
     mint = message.get("mint")
     signature = message.get("signature")
@@ -707,14 +710,14 @@ class PumpPortalMigrationWorker:
             )
         return True
 
-    def _persist_event(self, connection, message):
+    def _persist_event(self, connection, message, *, received_at=None):
         if (
             not isinstance(message, dict)
             or str(message.get("txType", "")).strip().casefold() != "migrate"
         ):
             return False
         event = parse_migration_event(message)
-        received_at = utc_now()
+        received_at = received_at or utc_now()
         event_json = json.dumps(
             message, ensure_ascii=True, separators=(",", ":"), sort_keys=True
         )
@@ -835,16 +838,27 @@ class PumpPortalMigrationWorker:
             )
         return False
 
-    def _spool_event(self, message):
+    def _spool_event(self, message, *, received_at=None):
         """Durably stage a PumpPortal event until SQLite commits it."""
-        payload = json.dumps(
+        received_at = received_at or utc_now()
+        event_payload = json.dumps(
             message, ensure_ascii=True, separators=(",", ":"), sort_keys=True
+        )
+        payload = json.dumps(
+            {
+                "_hunter_event_spool_version": 1,
+                "received_at": received_at,
+                "event": message,
+            },
+            ensure_ascii=True,
+            separators=(",", ":"),
+            sort_keys=True,
         )
         event = parse_migration_event(message)
         identifier = (
             event["signature"] if event else
             str(message.get("signature") or message.get("eventId") or message.get("id") or
-                hashlib.sha256(payload.encode("utf-8")).hexdigest())
+                hashlib.sha256(event_payload.encode("utf-8")).hexdigest())
         )
         filename = hashlib.sha256(identifier.encode("utf-8")).hexdigest() + ".json"
         self.spool_path.mkdir(parents=True, exist_ok=True)
@@ -852,10 +866,16 @@ class PumpPortalMigrationWorker:
         if target.exists():
             try:
                 with target.open("r", encoding="utf-8") as spool_file:
-                    if json.load(spool_file) != message:
-                        raise RuntimeError(
-                            "PumpPortal spool identifier collision; existing event retained."
-                        )
+                    existing = json.load(spool_file)
+                if (
+                    isinstance(existing, dict)
+                    and existing.get("_hunter_event_spool_version") == 1
+                ):
+                    existing = existing.get("event")
+                if existing != message:
+                    raise RuntimeError(
+                        "PumpPortal spool identifier collision; existing event retained."
+                    )
             except (OSError, ValueError) as error:
                 raise RuntimeError(
                     "PumpPortal spool file is unreadable; existing event retained."
@@ -885,14 +905,23 @@ class PumpPortalMigrationWorker:
         for path in paths:
             try:
                 with path.open("r", encoding="utf-8") as spool_file:
-                    message = json.load(spool_file)
+                    payload = json.load(spool_file)
+                received_at = None
+                if (
+                    isinstance(payload, dict)
+                    and payload.get("_hunter_event_spool_version") == 1
+                ):
+                    message = payload.get("event")
+                    received_at = payload.get("received_at")
+                else:
+                    message = payload
                 if (
                     not isinstance(message, dict)
                     or str(message.get("txType", "")).strip().casefold()
                     not in {"migrate", "create"}
                 ):
                     raise ValueError("Temporary spool file has an unsupported event.")
-                self._spool_event(message)
+                self._spool_event(message, received_at=received_at)
             except (OSError, ValueError, RuntimeError):
                 LOGGER.exception(
                     "PumpPortal interrupted spool write could not be recovered; "
@@ -905,7 +934,27 @@ class PumpPortalMigrationWorker:
     def _replay_spooled_events(self, connection):
         """Replay spool files and remove each only after its DB commit."""
         try:
-            paths = sorted(self.spool_path.glob("*.json"))
+            paths = list(self.spool_path.glob("*.json"))
+
+            def spool_order(path):
+                try:
+                    with path.open("r", encoding="utf-8") as spool_file:
+                        payload = json.load(spool_file)
+                    received_at = (
+                        payload.get("received_at")
+                        if isinstance(payload, dict)
+                        and payload.get("_hunter_event_spool_version") == 1
+                        else None
+                    )
+                    parsed_at = _parse_utc(received_at)
+                except (OSError, ValueError):
+                    parsed_at = None
+                return (
+                    parsed_at.timestamp() if parsed_at is not None else float("inf"),
+                    path.name,
+                )
+
+            paths.sort(key=spool_order)
         except OSError:
             LOGGER.exception("PumpPortal event spool could not be listed.")
             return
@@ -927,9 +976,11 @@ class PumpPortalMigrationWorker:
                 if (
                     isinstance(message, dict)
                     and str(message.get("txType", "")).strip().casefold()
-                    in {"migrate", "create"}
+                    == "migrate"
                 ):
-                    inserted = self._persist_event(connection, message)
+                    inserted = self._persist_event(
+                        connection, message, received_at=received_at
+                    )
                     self._reconcile_received_migrations(connection)
                     event = parse_migration_event(message)
                     if event is not None and inserted:
@@ -943,9 +994,16 @@ class PumpPortalMigrationWorker:
                     and str(message.get("txType", "")).strip().casefold()
                     == "create"
                 ):
-                    self._persist_token_creation(
+                    inserted = self._persist_token_creation(
                         connection, message, received_at=received_at
                     )
+                    event = parse_token_creation_event(message)
+                    if event is not None and inserted:
+                        LOGGER.info(
+                            "PumpPortal token creation durably recorded "
+                            "mint=%s",
+                            event["mint"],
+                        )
                 else:
                     raise ValueError("PumpPortal spool contains an invalid event.")
             except (OSError, ValueError, sqlite3.Error):
@@ -993,8 +1051,11 @@ class PumpPortalMigrationWorker:
             )
 
     def _persist_received_event(self, connection, message):
-        spool_file = self._spool_event(message)
-        inserted = self._persist_event(connection, message)
+        received_at = utc_now()
+        spool_file = self._spool_event(message, received_at=received_at)
+        inserted = self._persist_event(
+            connection, message, received_at=received_at
+        )
         if parse_migration_event(message) is not None:
             # The socket is independent of the collector's 15-second poll.
             # Reconcile against snapshots already in SQLite now; snapshots
@@ -1023,15 +1084,14 @@ class PumpPortalMigrationWorker:
         self._persistence_wakeup.set()
 
     def _queue_received_token_creation(self, connection, message):
-        spool_file = self._spool_event(message)
-        inserted = self._persist_token_creation(connection, message)
-        self._remove_spooled_event(spool_file)
-        if inserted:
+        self._queue_received_event(message)
+        event = parse_token_creation_event(message)
+        if event is not None:
             LOGGER.info(
-                "PumpPortal token creation durably recorded mint=%s",
-                message.get("mint"),
+                "PumpPortal token creation durably spooled mint=%s",
+                event["mint"],
             )
-        return inserted
+        return event is not None
 
     def _queue_connection_event(self, event_type, error=None):
         self._persistence_queue.put((event_type, error))
@@ -1251,11 +1311,6 @@ class PumpPortalMigrationWorker:
                                         "durably spooled but failed validation."
                                     )
                                 else:
-                                    if not connected_recorded:
-                                        self._queue_connection_event("connected")
-                                        connected_recorded = True
-                                        self._backoff_seconds = 2.0
-                                        self._dns_backoff_seconds = 2.0
                                     LOGGER.info(
                                         "PumpPortal migration durably spooled "
                                         "mint=%s signature=%s pool=%s",

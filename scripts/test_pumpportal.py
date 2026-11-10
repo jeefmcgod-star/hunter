@@ -104,6 +104,12 @@ class PumpPortalMigrationTests(unittest.TestCase):
             parse_token_creation_event(create)["signature"],
             "create-signature",
         )
+        self.assertEqual(
+            parse_token_creation_event({
+                **create, "txType": " CREATE "
+            })["signature"],
+            "create-signature",
+        )
         self.assertIsNone(parse_token_creation_event({
             **create, "signature": ""
         }))
@@ -398,6 +404,85 @@ class PumpPortalMigrationTests(unittest.TestCase):
             )
         finally:
             connection.close()
+
+    def test_database_persistence_cannot_block_token_creation_intake(self):
+        events = [
+            {
+                "txType": "create",
+                "mint": MINT,
+                "signature": f"queued-create-{index}",
+                "symbol": "LIVE",
+            }
+            for index in (1, 2)
+        ]
+        persistence_started = threading.Event()
+        release_persistence = threading.Event()
+        spool_count_while_blocked = []
+        worker = self.worker
+
+        class FakeSocket:
+            def __init__(self):
+                self.messages = iter(json.dumps(event) for event in events)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def send(self, _message):
+                return None
+
+            def recv(self, timeout):
+                try:
+                    return next(self.messages)
+                except StopIteration:
+                    persistence_started.wait(timeout=2)
+                    spool_count_while_blocked.append(
+                        len(list(worker.spool_path.glob("*.json")))
+                    )
+                    release_persistence.set()
+                    worker.stop_event.set()
+                    raise TimeoutError
+
+        class FakeSocketContext:
+            def __enter__(self):
+                return FakeSocket()
+
+            def __exit__(self, *_args):
+                return False
+
+        with tempfile.TemporaryDirectory() as directory:
+            self.worker.db_path = Path(directory) / "hunter.db"
+            self.worker.spool_path = Path(directory) / "spool"
+            original_persist = self.worker._persist_token_creation
+
+            def blocked_persist(*args, **kwargs):
+                persistence_started.set()
+                release_persistence.wait(timeout=5)
+                return original_persist(*args, **kwargs)
+
+            with patch(
+                "app.pumpportal.websocket_connect",
+                return_value=FakeSocketContext(),
+            ), patch.object(
+                self.worker, "_persist_token_creation",
+                side_effect=blocked_persist,
+            ), patch.object(self.worker, "_log_error"):
+                self.worker._run()
+
+            self.assertEqual(spool_count_while_blocked, [2])
+            connection = sqlite3.connect(self.worker.db_path)
+            try:
+                self.assertEqual(
+                    connection.execute(
+                        """SELECT COUNT(*) FROM
+                        pumpportal_token_creation_event_inbox"""
+                    ).fetchone()[0],
+                    2,
+                )
+            finally:
+                connection.close()
 
     def test_missing_snapshot_keeps_valid_event_pending(self):
         received_at = datetime(2026, 10, 15, 12, 0, tzinfo=timezone.utc)
@@ -701,10 +786,10 @@ class PumpPortalMigrationTests(unittest.TestCase):
             def __exit__(self, *_args):
                 return False
 
-        def blocked_persist(connection, message):
+        def blocked_persist(connection, message, **kwargs):
             persistence_started.set()
             release_persistence.wait(timeout=5)
-            return original_persist(connection, message)
+            return original_persist(connection, message, **kwargs)
 
         with tempfile.TemporaryDirectory() as directory:
             self.worker.db_path = Path(directory) / "hunter.db"
@@ -838,6 +923,70 @@ class PumpPortalMigrationTests(unittest.TestCase):
                 for call in log_error.call_args_list
             ))
 
+    def test_migration_event_does_not_replace_missing_subscription_ack(self):
+        calls = []
+        connection_events = []
+        migration = self._event(signature="migration-before-ack")
+
+        class FakeSocket:
+            def __init__(self, index):
+                self.index = index
+                self.received = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def send(self, _message):
+                return None
+
+            def recv(self, timeout):
+                if self.index == 1 and not self.received:
+                    self.received = True
+                    return json.dumps(migration)
+                if self.index == 2:
+                    self.worker.stop_event.set()
+                raise TimeoutError
+
+        class FakeSocketContext:
+            def __init__(self, socket):
+                self.socket = socket
+
+            def __enter__(self):
+                return self.socket
+
+            def __exit__(self, *_args):
+                return False
+
+        with tempfile.TemporaryDirectory() as directory:
+            self.worker.db_path = Path(directory) / "hunter.db"
+            self.worker.spool_path = Path(directory) / "spool"
+
+            def fake_connect(*_args, **_kwargs):
+                calls.append(1)
+                socket = FakeSocket(len(calls))
+                socket.worker = self.worker
+                return FakeSocketContext(socket)
+
+            with patch(
+                "app.pumpportal.websocket_connect", side_effect=fake_connect
+            ), patch(
+                "app.pumpportal.SUBSCRIPTION_ACK_TIMEOUT_SECONDS", 0
+            ), patch.object(
+                self.worker, "_queue_connection_event",
+                side_effect=lambda event_type, _error=None:
+                    connection_events.append(event_type),
+            ), patch.object(self.worker, "_log_error"), patch.object(
+                self.worker.stop_event, "wait", return_value=False
+            ):
+                self.worker._run()
+
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("connected", connection_events)
+        self.assertIn("disconnected", connection_events)
+
     def test_supervisor_restarts_worker_after_unexpected_exit(self):
         calls = []
 
@@ -926,6 +1075,39 @@ class PumpPortalMigrationTests(unittest.TestCase):
             ):
                 self.worker._replay_spooled_events(self.connection)
             self.assertEqual(len(list(self.worker.spool_path.glob("*.json"))), 1)
+
+    def test_spooled_token_creation_is_persisted_before_spool_removal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.worker.spool_path = Path(directory) / "spool"
+            event = {
+                "txType": "create",
+                "mint": MINT,
+                "signature": "spooled-create-signature",
+                "symbol": "NEW",
+            }
+            staged = self.worker._spool_event(event)
+
+            self.worker._replay_spooled_events(self.connection)
+
+            self.assertEqual(
+                self.connection.execute(
+                    """SELECT event_id,mint,processing_status
+                    FROM pumpportal_token_creation_event_inbox"""
+                ).fetchall(),
+                [(
+                    "spooled-create-signature",
+                    MINT,
+                    "candidate_saved",
+                )],
+            )
+            self.assertEqual(
+                self.connection.execute(
+                    """SELECT mint,search_status FROM migration_enrichment_jobs
+                    WHERE event_id='pre:spooled-create-signature'"""
+                ).fetchone(),
+                (MINT, "pending"),
+            )
+            self.assertFalse(staged.exists())
 
     def test_unknown_pool_migration_spool_replays_into_inbox(self):
         with tempfile.TemporaryDirectory() as directory:
