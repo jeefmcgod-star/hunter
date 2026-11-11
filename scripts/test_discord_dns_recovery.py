@@ -133,7 +133,6 @@ class DiscordDnsRecoveryTests(unittest.IsolatedAsyncioTestCase):
             patch.object(run_discord_bot, "mark_callout_sending", return_value=True),
             patch.object(run_discord_bot, "mark_callout_delivery_error") as mark_error,
             patch.object(run_discord_bot, "get_pending_callout_outcome_updates", return_value=[]),
-            patch.object(run_discord_bot, "get_pending_callout_peak_updates", return_value=[]),
             patch.object(run_discord_bot, "get_pending_callout_thesis_message_updates", return_value=[]),
             patch.object(
                 run_discord_bot.asyncio,
@@ -148,6 +147,39 @@ class DiscordDnsRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mark_error.call_args.args[0], 17)
         self.assertIn("before delivery", mark_error.call_args.args[1])
         self.assertTrue(mark_error.call_args.args[2])
+
+    async def test_inaccessible_callout_channel_is_logged_and_retried_slowly(self):
+        response = Mock(status=403, reason="Forbidden")
+        forbidden = discord.Forbidden(
+            response, {"message": "Missing Access", "code": 50001}
+        )
+        bot = run_discord_bot.HunterBot(
+            command_prefix="!", intents=discord.Intents.none()
+        )
+        bot.wait_until_ready = AsyncMock()
+        bot.is_closed = Mock(return_value=False)
+        bot.get_channel = Mock(return_value=None)
+        bot.fetch_channel = AsyncMock(side_effect=forbidden)
+        with (
+            patch.object(run_discord_bot, "get_queued_callouts", return_value=[]),
+            patch.object(
+                run_discord_bot.asyncio,
+                "sleep",
+                new=AsyncMock(side_effect=asyncio.CancelledError),
+            ) as sleep,
+            self.assertLogs("hunter.discord", level="ERROR") as captured,
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                await bot._callout_dispatch_loop()
+
+        self.assertIn("queued callouts are preserved", captured.output[0])
+        self.assertIn("View Channel permission", captured.output[0])
+        bot.fetch_channel.assert_awaited_once_with(
+            run_discord_bot.CALLOUT_CHANNEL_ID
+        )
+        sleep.assert_awaited_once_with(
+            run_discord_bot.CALLOUT_CHANNEL_ACCESS_RETRY_SECONDS
+        )
 
     def test_gateway_dns_failure_returns_supervisor_retry_exit_code(self):
         with tempfile.TemporaryDirectory() as temp_dir:

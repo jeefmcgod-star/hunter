@@ -65,6 +65,7 @@ except ValueError:
     CALLOUT_SCAN_SECONDS = 1.0
     logger.warning("Invalid HUNTER_CALLOUT_SCAN_SECONDS; using 1 second.")
 CALLOUT_DISPATCH_SECONDS = 2
+CALLOUT_CHANNEL_ACCESS_RETRY_SECONDS = 60
 SYSTEM_DNS_TIMEOUT_SECONDS = 1.5
 DOH_PROVIDERS = (
     {
@@ -728,6 +729,8 @@ class HunterBot(commands.Bot):
         self.callout_scan_task = None
         self.thesis_task = None
         self.callout_channel = None
+        self._callout_channel_retry_at = 0.0
+        self._callout_channel_access_error_logged = False
         self._dns_resolver = None
 
     async def login(self, token):
@@ -809,11 +812,18 @@ class HunterBot(commands.Bot):
             try:
                 pending = await asyncio.to_thread(get_queued_callouts)
                 if self.callout_channel is None:
+                    loop = asyncio.get_running_loop()
+                    retry_in = self._callout_channel_retry_at - loop.time()
+                    if retry_in > 0:
+                        await asyncio.sleep(retry_in)
+                        continue
                     self.callout_channel = self.get_channel(CALLOUT_CHANNEL_ID)
                     if self.callout_channel is None:
                         self.callout_channel = await self.fetch_channel(
                             CALLOUT_CHANNEL_ID
                         )
+                    self._callout_channel_retry_at = 0.0
+                    self._callout_channel_access_error_logged = False
                     logger.info(
                         "Discord callout channel ready channel_id=%s type=%s.",
                         CALLOUT_CHANNEL_ID,
@@ -1044,6 +1054,24 @@ class HunterBot(commands.Bot):
                         )
             except asyncio.CancelledError:
                 raise
+            except discord.Forbidden as error:
+                loop = asyncio.get_running_loop()
+                self._callout_channel_retry_at = (
+                    loop.time() + CALLOUT_CHANNEL_ACCESS_RETRY_SECONDS
+                )
+                if not self._callout_channel_access_error_logged:
+                    logger.error(
+                        "Cannot access configured Discord callout channel "
+                        "channel_id=%s; queued callouts are preserved. Verify "
+                        "the channel ID, bot server membership, and View "
+                        "Channel permission. Retrying in %s seconds: %s",
+                        CALLOUT_CHANNEL_ID,
+                        CALLOUT_CHANNEL_ACCESS_RETRY_SECONDS,
+                        error,
+                    )
+                    self._callout_channel_access_error_logged = True
+                await asyncio.sleep(CALLOUT_CHANNEL_ACCESS_RETRY_SECONDS)
+                continue
             except Exception:
                 logger.exception("Automatic callout dispatch failed.")
             await asyncio.sleep(CALLOUT_DISPATCH_SECONDS)
