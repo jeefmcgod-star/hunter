@@ -868,6 +868,133 @@ class PumpPortalMigrationTests(unittest.TestCase):
                             self.worker._run()
             self.assertEqual(len(calls), 2)
 
+    def test_reconnect_backoff_is_capped_to_reduce_feed_blind_time(self):
+        class FakeSocket:
+            def __init__(self, attempt, stop_event):
+                self.attempt = attempt
+                self.stop_event = stop_event
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def send(self, _message):
+                return None
+
+            def recv(self, timeout):
+                if self.attempt == 5:
+                    self.stop_event.set()
+                raise RuntimeError("offline")
+
+        class FakeSocketContext:
+            def __init__(self, socket):
+                self.socket = socket
+
+            def __enter__(self):
+                return self.socket
+
+            def __exit__(self, *_args):
+                return False
+
+        with tempfile.TemporaryDirectory() as directory:
+            self.worker.db_path = Path(directory) / "hunter.db"
+            self.worker.spool_path = Path(directory) / "spool"
+            attempts = []
+            waits = []
+
+            def fake_connect(*_args, **_kwargs):
+                attempts.append(1)
+                return FakeSocketContext(
+                    FakeSocket(len(attempts), self.worker.stop_event)
+                )
+
+            with patch(
+                "app.pumpportal.websocket_connect", side_effect=fake_connect
+            ), patch(
+                "app.pumpportal.random.uniform",
+                side_effect=lambda _low, high: high,
+            ), patch.object(
+                self.worker.stop_event,
+                "wait",
+                side_effect=lambda seconds: waits.append(seconds) or False,
+            ), patch.object(self.worker, "_log_error"):
+                self.worker._run()
+
+            self.assertEqual(len(attempts), 5)
+            self.assertEqual(waits, [2.5, 5.0, 10.0, 10.0])
+
+    def test_recovered_subscription_logs_that_gap_events_were_not_backfilled(self):
+        class FakeSocket:
+            def __init__(self, attempt, stop_event):
+                self.attempt = attempt
+                self.stop_event = stop_event
+                self.messages = iter((
+                    json.dumps({
+                        "message": "Successfully subscribed to migration events."
+                    }),
+                    json.dumps({
+                        "message": "Successfully subscribed to new token events."
+                    }),
+                ))
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def send(self, _message):
+                return None
+
+            def recv(self, timeout):
+                if self.attempt == 1:
+                    raise RuntimeError("offline")
+                try:
+                    return next(self.messages)
+                except StopIteration:
+                    self.stop_event.set()
+                    raise TimeoutError
+
+        class FakeSocketContext:
+            def __init__(self, socket):
+                self.socket = socket
+
+            def __enter__(self):
+                return self.socket
+
+            def __exit__(self, *_args):
+                return False
+
+        with tempfile.TemporaryDirectory() as directory:
+            self.worker.db_path = Path(directory) / "hunter.db"
+            self.worker.spool_path = Path(directory) / "spool"
+            attempts = []
+
+            def fake_connect(*_args, **_kwargs):
+                attempts.append(1)
+                return FakeSocketContext(
+                    FakeSocket(len(attempts), self.worker.stop_event)
+                )
+
+            with patch(
+                "app.pumpportal.websocket_connect", side_effect=fake_connect
+            ), patch(
+                "app.pumpportal.random.uniform", return_value=0
+            ), patch.object(
+                self.worker.stop_event, "wait", return_value=False
+            ), patch.object(self.worker, "_log_error"):
+                with self.assertLogs("app.pumpportal", level="WARNING") as logs:
+                    self.worker._run()
+
+            self.assertEqual(len(attempts), 2)
+            self.assertTrue(any(
+                "migrations during the disconnect were not backfilled"
+                in message
+                for message in logs.output
+            ))
+
     def test_missing_subscription_ack_forces_reconnect(self):
         calls = []
 

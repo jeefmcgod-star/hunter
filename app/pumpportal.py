@@ -32,6 +32,7 @@ EVENT_SPOOL_PATH = ROOT / "data" / "pumpportal_migration_spool"
 WEBSOCKET_BASE_URL = "wss://pumpportal.fun/api/data"
 MAX_EVENT_BYTES = 2 * 1024 * 1024
 SUBSCRIPTION_ACK_TIMEOUT_SECONDS = 15
+MAX_RECONNECT_BACKOFF_SECONDS = 10.0
 
 LOGGER = logging.getLogger(__name__)
 
@@ -208,6 +209,12 @@ def _parse_utc(value):
     return parsed.astimezone(timezone.utc)
 
 
+def _jittered_backoff(delay, maximum):
+    base_delay = min(delay, maximum)
+    jitter_limit = min(base_delay * 0.25, maximum - base_delay)
+    return base_delay + random.uniform(0, jitter_limit)
+
+
 def _event_timestamp(message):
     for key in ("timestamp", "blockTime", "block_time"):
         value = message.get(key)
@@ -246,6 +253,7 @@ class PumpPortalMigrationWorker:
         # DNS failures are often transient. Keep checking at short intervals
         # instead of letting the generic reconnect backoff grow to 60 seconds.
         self._dns_backoff_seconds = 2.0
+        self._disconnected_at = None
         self._start_lock = threading.Lock()
         self.spool_path = EVENT_SPOOL_PATH
         self._persistence_queue = queue.Queue()
@@ -1186,14 +1194,16 @@ class PumpPortalMigrationWorker:
             self._run()
             if self.stop_event.is_set():
                 break
-            retry_after = delay + random.uniform(0, delay * 0.25)
+            retry_after = _jittered_backoff(
+                delay, MAX_RECONNECT_BACKOFF_SECONDS
+            )
             LOGGER.error(
                 "PumpPortal stream worker exited unexpectedly; "
                 "restarting in %.1fs.",
                 retry_after,
             )
             self.stop_event.wait(retry_after)
-            delay = min(delay * 2, 60.0)
+            delay = min(delay * 2, MAX_RECONNECT_BACKOFF_SECONDS)
 
     def _run(self):
         self._recover_interrupted_spool_writes()
@@ -1293,6 +1303,19 @@ class PumpPortalMigrationWorker:
                                     self._backoff_seconds = 2.0
                                     self._dns_backoff_seconds = 2.0
                                     connected_recorded = True
+                                    if self._disconnected_at is not None:
+                                        gap_seconds = max(
+                                            0.0,
+                                            time.monotonic()
+                                            - self._disconnected_at,
+                                        )
+                                        LOGGER.warning(
+                                            "PumpPortal subscriptions recovered "
+                                            "after %.1fs; migrations during the "
+                                            "disconnect were not backfilled.",
+                                            gap_seconds,
+                                        )
+                                        self._disconnected_at = None
                                     print("PumpPortal subscriptions accepted.", flush=True)
                                 continue
                             if category == "migration":
@@ -1333,20 +1356,32 @@ class PumpPortalMigrationWorker:
                 except Exception as error:
                     if self.stop_event.is_set():
                         break
+                    if self._disconnected_at is None:
+                        self._disconnected_at = time.monotonic()
                     self._queue_connection_event("disconnected", error)
                     if isinstance(error, socket.gaierror):
                         delay = min(self._dns_backoff_seconds, 4.0)
-                        retry_after = delay + random.uniform(0, delay * 0.25)
+                        retry_after = _jittered_backoff(delay, 4.0)
                         self._dns_backoff_seconds = min(delay * 2, 4.0)
                     else:
-                        delay = min(self._backoff_seconds, 60.0)
-                        retry_after = delay + random.uniform(0, delay * 0.25)
-                        self._backoff_seconds = min(delay * 2, 60.0)
-                    self._log_error(
+                        delay = min(
+                            self._backoff_seconds,
+                            MAX_RECONNECT_BACKOFF_SECONDS,
+                        )
+                        retry_after = _jittered_backoff(
+                            delay, MAX_RECONNECT_BACKOFF_SECONDS
+                        )
+                        self._backoff_seconds = min(
+                            delay * 2, MAX_RECONNECT_BACKOFF_SECONDS
+                        )
+                    message = (
                         f"PumpPortal event stream disconnected "
                         f"({type(error).__name__}): {self._redact(error)}; "
-                        f"retrying in {retry_after:.1f}s"
+                        f"retrying in {retry_after:.1f}s. "
+                        "Events during this gap are not backfilled."
                     )
+                    LOGGER.error(message)
+                    self._log_error(message)
                     self.stop_event.wait(retry_after)
         except Exception as error:
             self._log_error(
