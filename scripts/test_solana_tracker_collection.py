@@ -129,6 +129,53 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         self.assertEqual(CALLOUT_WATCH_INTERVAL_SECONDS, 60 * 60)
         self.assertEqual(MAX_CALLOUT_WATCH_TOKEN_INFO_ATTEMPTS_PER_MINT, 0)
 
+    def test_unsupported_pre_migration_cluster_evidence_is_not_required(self):
+        with (
+            patch(
+                "app.callouts._rug_risk_gate",
+                return_value={"status": "PASS"},
+            ),
+            patch(
+                "app.callouts._premigration_single_cluster_gate",
+                return_value={
+                    "status": "UNSUPPORTED",
+                    "reason": "rugcheck_cluster_share_schema_not_verified",
+                },
+            ),
+        ):
+            gate = callouts._premigration_rug_gate(
+                None, {"mint": "mint-1", "ts": "2026-01-01T00:00:00+00:00"}
+            )
+
+        self.assertEqual(gate["status"], "PASS")
+        self.assertEqual(
+            gate["single_cluster_concentration_gate"]["status"],
+            "NOT_REQUIRED",
+        )
+        self.assertEqual(
+            gate["single_cluster_concentration_gate"]["evidence_status"],
+            "UNSUPPORTED",
+        )
+        self.assertEqual(
+            gate["single_cluster_concentration_gate"]["evidence_reason"],
+            "rugcheck_cluster_share_schema_not_verified",
+        )
+
+    def test_pre_migration_hard_rugcheck_fail_is_not_relaxed(self):
+        with patch(
+            "app.callouts._rug_risk_gate",
+            return_value={
+                "status": "FAIL",
+                "reasons": ["rugcheck_reports_danger_level_risks"],
+            },
+        ) as risk_gate:
+            gate = callouts._premigration_rug_gate(
+                None, {"mint": "mint-1", "ts": "2026-01-01T00:00:00+00:00"}
+            )
+
+        self.assertEqual(gate["status"], "FAIL")
+        risk_gate.assert_called_once()
+
     def test_migration_market_data_uses_one_request_per_endpoint(self):
         self.assertEqual(MAX_MIGRATION_POOL_STATS_FAILURES, 1)
 
@@ -238,19 +285,23 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
             ),
         )
 
-    def _insert_premigration_job(self, connection, event_id="create-signature"):
-        received_at = self.now.isoformat()
+    def _insert_premigration_job(
+        self, connection, event_id="create-signature", *,
+        mint=None, received_at=None,
+    ):
+        mint = mint or self.mint
+        received_at = (received_at or self.now).isoformat()
         connection.execute(
             """INSERT INTO pumpportal_token_creation_event_inbox
             (event_id,mint,received_at,event_json,processing_status)
             VALUES (?,?,?,?, 'candidate_saved')""",
             (
                 event_id,
-                self.mint,
+                mint,
                 received_at,
                 json.dumps({
                     "txType": "create",
-                    "mint": self.mint,
+                    "mint": mint,
                     "signature": event_id,
                 }),
             ),
@@ -262,7 +313,7 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
             VALUES (?,?,?,'complete',2.5,?,?,?)""",
             (
                 f"pre:{event_id}",
-                self.mint,
+                mint,
                 received_at,
                 received_at,
                 received_at,
@@ -273,7 +324,7 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
             """INSERT INTO pumpportal_curve_tracking
             (mint,created_at,updated_at)
             VALUES (?,?,?)""",
-            (self.mint, received_at, received_at),
+            (mint, received_at, received_at),
         )
 
     def test_premigration_token_info_rejects_below_market_or_liquidity_floor(self):
@@ -385,7 +436,7 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
             ["token_info", "pool_stats"],
         )
 
-    def test_premigration_search_discards_candidates_without_required_evidence(self):
+    def test_premigration_search_defers_until_required_evidence_is_ready(self):
         connection = connect(self.db_path)
         self._insert_premigration_job(connection)
         connection.execute(
@@ -397,42 +448,53 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         connection.commit()
         connection.close()
 
-        requested = self.worker._request_premigration_search(
-            [{
-                "event_id": "pre:create-signature",
-                "mint": self.mint,
-                "search_pending": True,
-            }],
-            self.now,
-        )
+        with (
+            patch(
+                "app.callouts._premigration_rug_gate",
+                return_value={"status": "PASS"},
+            ),
+            patch(
+                "app.callouts._premigration_token_age_gate",
+                return_value={
+                    "status": "UNSUPPORTED",
+                    "reason": "verified_exact_mint_creation_time_missing",
+                },
+            ),
+        ):
+            requested = self.worker._request_premigration_search(
+                [{
+                    "event_id": "pre:create-signature",
+                    "mint": self.mint,
+                    "search_pending": True,
+                }],
+                self.now,
+            )
 
         connection = connect(self.db_path)
         try:
             row = connection.execute(
                 """SELECT search_status,search_next_attempt_at,
-                          fee_status,dex_status,holder_status,
-                          holder_next_attempt_at
+                          search_last_error,fee_status,dex_status,holder_status
                 FROM migration_enrichment_jobs
                 WHERE event_id='pre:create-signature'"""
             ).fetchone()
         finally:
             connection.close()
         self.assertEqual(requested, 0)
-        self.assertEqual(
-            row,
-            (
-                "rejected", None, "skipped_eligibility",
-                "skipped_eligibility", "skipped_eligibility", None,
-            ),
+        self.assertEqual(row[0], "pending")
+        self.assertGreater(
+            datetime.fromisoformat(row[1]),
+            self.now,
         )
+        self.assertIn("verified_exact_mint_creation_time_missing", row[2])
+        self.assertEqual(tuple(row[3:]), ("pending", "pending", "pending"))
         self.assertEqual(self.api.calls, [])
 
-    def test_premigration_cluster_schema_gap_is_terminal(self):
+    def test_premigration_search_retries_after_creation_time_is_verified(self):
         connection = connect(self.db_path)
         self._insert_premigration_job(connection)
         connection.execute(
-            """UPDATE migration_enrichment_jobs
-            SET search_status='pending',holder_status='complete'
+            """UPDATE migration_enrichment_jobs SET search_status='pending'
             WHERE event_id='pre:create-signature'"""
         )
         connection.commit()
@@ -441,17 +503,51 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         with (
             patch(
                 "app.callouts._premigration_rug_gate",
-                return_value={
-                    "status": "UNSUPPORTED",
-                    "reason": "rugcheck_cluster_share_schema_not_verified",
-                },
+                return_value={"status": "PASS"},
+            ),
+            patch(
+                "app.callouts._premigration_token_age_gate",
+                side_effect=[
+                    {
+                        "status": "UNSUPPORTED",
+                        "reason": "verified_exact_mint_creation_time_missing",
+                    },
+                    {"status": "PASS"},
+                ],
+            ),
+        ):
+            requested = self.worker._request_premigration_search(
+                [{
+                    "event_id": "pre:create-signature",
+                    "mint": self.mint,
+                    "search_pending": True,
+                }],
+                self.now,
+            )
+
+        connection = connect(self.db_path)
+        try:
+            connection.execute(
+                """UPDATE migration_enrichment_jobs
+                SET search_next_attempt_at=?
+                WHERE event_id='pre:create-signature'""",
+                (self.now.isoformat(),),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        with (
+            patch(
+                "app.callouts._premigration_rug_gate",
+                return_value={"status": "PASS"},
             ),
             patch(
                 "app.callouts._premigration_token_age_gate",
                 return_value={"status": "PASS"},
             ),
         ):
-            requested = self.worker._request_premigration_search(
+            retry_requested = self.worker._request_premigration_search(
                 [{
                     "event_id": "pre:create-signature",
                     "mint": self.mint,
@@ -471,14 +567,104 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         finally:
             connection.close()
         self.assertEqual(requested, 0)
+        self.assertEqual(retry_requested, 1)
         self.assertEqual(
             row,
             (
-                "rejected", None, "skipped_eligibility",
-                "skipped_eligibility", "complete",
+                "complete", None, "pending", "pending", "pending",
             ),
         )
-        self.assertEqual(self.api.calls, [])
+        self.assertEqual(self.api.calls[0][0], "search")
+
+    def test_restores_recent_jobs_rejected_before_creation_time_was_verified(self):
+        connection = connect(self.db_path)
+        eligible_mint = self.mint
+        stale_mint = "mint-stale"
+        migrated_mint = "mint-migrated"
+        self._insert_premigration_job(
+            connection, "eligible-create", mint=eligible_mint
+        )
+        self._insert_premigration_job(
+            connection,
+            "stale-create",
+            mint=stale_mint,
+            received_at=self.now - timedelta(minutes=61),
+        )
+        self._insert_premigration_job(
+            connection, "migrated-create", mint=migrated_mint
+        )
+        connection.execute(
+            "UPDATE pumpportal_curve_tracking SET migration_seen=1 WHERE mint=?",
+            (migrated_mint,),
+        )
+        for mint, block_time in (
+            (eligible_mint, self.now - timedelta(minutes=5)),
+            (stale_mint, self.now - timedelta(minutes=61)),
+            (migrated_mint, self.now - timedelta(minutes=5)),
+        ):
+            connection.execute(
+                """INSERT INTO mint_creation_observations
+                (mint,signature,observed_at,block_time,verification_status,
+                 evidence_json)
+                VALUES (?,?,?,?,'verified','{}')""",
+                (
+                    mint, f"verified-{mint}", self.now.isoformat(),
+                    block_time.isoformat(),
+                ),
+            )
+        connection.execute(
+            """UPDATE migration_enrichment_jobs
+            SET search_status='rejected',search_attempt_count=0,
+                search_first_request_at=NULL,
+                search_last_error=
+                    'premigration_rugcheck_unsupported:'
+                    || 'verified_exact_mint_creation_time_missing',
+                fee_status='skipped_eligibility',
+                dex_status='skipped_eligibility',
+                holder_status='skipped_eligibility'
+            WHERE event_id IN ('pre:eligible-create',
+                               'pre:stale-create',
+                               'pre:migrated-create')"""
+        )
+        connection.commit()
+        connection.close()
+
+        restored = self.worker._restore_verified_premigration_jobs(self.now)
+
+        connection = connect(self.db_path)
+        try:
+            statuses = connection.execute(
+                """SELECT event_id,search_status,fee_status,dex_status,
+                          holder_status
+                FROM migration_enrichment_jobs
+                WHERE event_id IN ('pre:eligible-create',
+                                   'pre:stale-create',
+                                   'pre:migrated-create')
+                ORDER BY event_id"""
+            ).fetchall()
+        finally:
+            connection.close()
+
+        self.assertEqual(restored, 1)
+        self.assertEqual(
+            [tuple(row) for row in statuses],
+            [
+                (
+                    "pre:eligible-create", "pending", "pending", "pending",
+                    "pending",
+                ),
+                (
+                    "pre:migrated-create", "rejected",
+                    "skipped_eligibility", "skipped_eligibility",
+                    "skipped_eligibility",
+                ),
+                (
+                    "pre:stale-create", "rejected",
+                    "skipped_eligibility", "skipped_eligibility",
+                    "skipped_eligibility",
+                ),
+            ],
+        )
 
     def test_premigration_search_discards_failed_candidates_and_keeps_scanning(self):
         connection = connect(self.db_path)
@@ -521,8 +707,8 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
                 "app.callouts._premigration_rug_gate",
                 side_effect=[
                     {
-                        "status": "UNSUPPORTED",
-                        "reason": "rugcheck_single_cluster_share_missing",
+                        "status": "FAIL",
+                        "reasons": ["rugcheck_reports_danger_level_risks"],
                     },
                     {"status": "PASS"},
                 ],

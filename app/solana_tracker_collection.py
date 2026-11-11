@@ -50,6 +50,7 @@ DISCOVERY_FAILURE_RETRY_MAX_SECONDS = 5 * 60
 TOKEN_INFO_CHECK_INTERVAL_SECONDS = 1
 RUGCHECK_RECHECK_SECONDS = 5
 PREMIGRATION_MIN_FEES_PAID_SOL = 2.5
+PREMIGRATION_EVIDENCE_RETRY_SECONDS = 5
 RUGCHECK_REFRESH_REASONS = frozenset({
     "no_exact_mint_rugcheck_observation_as_of_decision",
     "rugcheck_observation_invalid_or_stale",
@@ -821,6 +822,122 @@ class SolanaTrackerCollectionWorker:
         finally:
             connection.close()
 
+    def _defer_premigration_job(self, event_id, reason, now):
+        connection = self._connect_db()
+        try:
+            retry_at = (
+                now + timedelta(seconds=PREMIGRATION_EVIDENCE_RETRY_SECONDS)
+            ).isoformat()
+            reason = str(reason)[:500]
+
+            def persist_deferred_status():
+                return connection.execute(
+                    """UPDATE migration_enrichment_jobs
+                    SET search_next_attempt_at=?,search_last_error=?,
+                        updated_at=?
+                    WHERE event_id=? AND search_status='pending'""",
+                    (retry_at, reason, now.isoformat(), event_id),
+                ).rowcount
+
+            changed, _ = run_write_transaction(
+                connection,
+                "defer_premigration_job",
+                persist_deferred_status,
+                component="solana_tracker_collection",
+            )
+            return changed
+        finally:
+            connection.close()
+
+    def _restore_verified_premigration_jobs(self, now):
+        connection = self._connect_db()
+        try:
+            cutoff = (now - timedelta(minutes=60)).isoformat()
+            now_value = now.isoformat()
+
+            def restore():
+                return connection.execute(
+                    """UPDATE migration_enrichment_jobs
+                    SET search_status='pending',search_next_attempt_at=?,
+                        search_fee_total=NULL,search_data_received_at=NULL,
+                        search_last_error=NULL,
+                        fee_status=CASE WHEN fee_status='skipped_eligibility'
+                            THEN 'pending' ELSE fee_status END,
+                        fee_next_attempt_at=CASE
+                            WHEN fee_status='skipped_eligibility' THEN ?
+                            ELSE fee_next_attempt_at END,
+                        fee_last_error=CASE
+                            WHEN fee_status='skipped_eligibility' THEN NULL
+                            ELSE fee_last_error END,
+                        dex_status=CASE WHEN dex_status='skipped_eligibility'
+                            THEN 'pending' ELSE dex_status END,
+                        dex_next_attempt_at=CASE
+                            WHEN dex_status='skipped_eligibility' THEN ?
+                            ELSE dex_next_attempt_at END,
+                        dex_last_error=CASE
+                            WHEN dex_status='skipped_eligibility' THEN NULL
+                            ELSE dex_last_error END,
+                        holder_status=CASE
+                            WHEN holder_status='skipped_eligibility'
+                            THEN 'pending' ELSE holder_status END,
+                        holder_next_attempt_at=CASE
+                            WHEN holder_status='skipped_eligibility' THEN ?
+                            ELSE holder_next_attempt_at END,
+                        holder_last_error=CASE
+                            WHEN holder_status='skipped_eligibility' THEN NULL
+                            ELSE holder_last_error END,
+                        updated_at=?
+                    WHERE event_id LIKE 'pre:%'
+                      AND search_status='rejected'
+                      AND search_attempt_count=0
+                      AND search_first_request_at IS NULL
+                      AND search_last_error LIKE
+                          'premigration_rugcheck_unsupported:%'
+                      AND EXISTS (
+                          SELECT 1 FROM pumpportal_token_creation_event_inbox
+                              creation
+                          WHERE creation.event_id=
+                                    substr(migration_enrichment_jobs.event_id,5)
+                            AND creation.mint=migration_enrichment_jobs.mint
+                            AND creation.processing_status='candidate_saved'
+                            AND datetime(creation.received_at)>datetime(?)
+                            AND datetime(creation.received_at)<=datetime(?)
+                      )
+                      AND EXISTS (
+                          SELECT 1 FROM mint_creation_observations verified
+                          WHERE verified.mint=migration_enrichment_jobs.mint
+                            AND verified.verification_status='verified'
+                            AND verified.block_time IS NOT NULL
+                            AND datetime(verified.block_time)>=datetime(?)
+                            AND datetime(verified.block_time)<=datetime(?)
+                            AND datetime(verified.observed_at)<=datetime(?)
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM pumpportal_curve_tracking curve
+                          WHERE curve.mint=migration_enrichment_jobs.mint
+                            AND curve.migration_seen=1
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM pumpportal_migration_event_inbox event
+                          WHERE event.mint=migration_enrichment_jobs.mint
+                            AND event.processing_status NOT LIKE 'rejected%'
+                      )""",
+                    (
+                        now_value, now_value, now_value, now_value, now_value,
+                        cutoff, now_value, cutoff, now_value, now_value,
+                    ),
+                ).rowcount
+
+            restored, _ = run_write_transaction(
+                connection,
+                "restore_verified_premigration_jobs",
+                restore,
+                component="solana_tracker_collection",
+            )
+            return restored
+        finally:
+            connection.close()
+
     def _expire_premigration_jobs(self, now):
         cutoff = (now - timedelta(minutes=60)).isoformat()
         connection = self._connect_db()
@@ -1141,29 +1258,56 @@ class SolanaTrackerCollectionWorker:
                 token = candidate
                 break
 
-            reason = (
-                age_gate.get("reason")
-                if age_gate.get("status") != "PASS"
-                else ",".join(gate.get("reasons") or [])
-                if gate.get("status") == "FAIL"
-                else gate.get("reason")
-                or (
-                    gate.get("single_cluster_concentration_gate", {})
-                    .get("reason")
+            if (
+                gate.get("status") == "FAIL"
+                or age_gate.get("status") == "FAIL"
+            ):
+                if gate.get("status") == "FAIL":
+                    detail = ",".join(gate.get("reasons") or [])
+                    detail = detail or gate.get("reason")
+                    prefix = "premigration_rugcheck_fail"
+                else:
+                    detail = age_gate.get("reason")
+                    prefix = "premigration_token_age_fail"
+                reason = f"{prefix}:{detail or 'eligibility_failed'}"
+                self._terminalize_premigration_job(
+                    candidate["event_id"], reason, now
                 )
-                or "premigration_evidence_not_ready"
-            )
-            reason = (
-                f"premigration_rugcheck_{gate.get('status', 'UNKNOWN').lower()}:"
-                f"{reason}"
-            )
+                LOGGER.info(
+                    "Pre-migration candidate rejected before Solana Tracker "
+                    "search mint=%s event_id=%s reason=%s",
+                    candidate["mint"], candidate["event_id"], reason,
+                )
+                continue
+
+            if (
+                gate.get("status") == "UNSUPPORTED"
+                or age_gate.get("status") == "UNSUPPORTED"
+            ):
+                reason = (
+                    "premigration_evidence_pending:"
+                    f"rugcheck={gate.get('reason') or gate.get('status')};"
+                    f"age={age_gate.get('reason') or age_gate.get('status')}"
+                )
+                self._defer_premigration_job(
+                    candidate["event_id"], reason, now
+                )
+                LOGGER.info(
+                    "Pre-migration candidate deferred until required "
+                    "evidence is available mint=%s event_id=%s reason=%s",
+                    candidate["mint"], candidate["event_id"], reason,
+                )
+                continue
+
+            reason = "premigration_gate_returned_invalid_status"
             self._terminalize_premigration_job(
                 candidate["event_id"], reason, now
             )
-            LOGGER.info(
-                "Pre-migration candidate discarded before Solana Tracker "
-                "search mint=%s event_id=%s reason=%s",
-                candidate["mint"], candidate["event_id"], reason,
+            LOGGER.error(
+                "Pre-migration candidate rejected after invalid gate status "
+                "mint=%s event_id=%s rugcheck_status=%s age_status=%s",
+                candidate["mint"], candidate["event_id"],
+                gate.get("status"), age_gate.get("status"),
             )
 
         if token is None:
@@ -2504,6 +2648,13 @@ class SolanaTrackerCollectionWorker:
             LOGGER.info(
                 "Closed stale or migrated pre-migration jobs count=%s",
                 terminalized,
+            )
+        restored = self._restore_verified_premigration_jobs(now)
+        if restored:
+            LOGGER.info(
+                "Reopened pre-migration jobs after late verified "
+                "creation-time evidence count=%s",
+                restored,
             )
         # PumpPortal is Hunter's configured discovery source. Do not spend a
         # second Solana Tracker request scanning its independent latest-token

@@ -1921,9 +1921,23 @@ def _premigration_rug_gate(connection, snapshot):
     if risk.get("status") != "PASS":
         return risk
     cluster = _premigration_single_cluster_gate(connection, snapshot)
+    if cluster.get("status") == "UNSUPPORTED":
+        cluster = {
+            **cluster,
+            "status": "NOT_REQUIRED",
+            "evidence_status": "UNSUPPORTED",
+            "evidence_reason": cluster.get("reason"),
+            "policy": "pre_migration_cluster_evidence_optional",
+            "reason": "pre_migration_cluster_evidence_requirement_relaxed",
+        }
     result = dict(risk)
     result["single_cluster_concentration_gate"] = cluster
-    result["status"] = cluster["status"]
+    result["status"] = (
+        "FAIL" if cluster.get("status") == "FAIL"
+        else "PASS"
+        if cluster.get("status") in {"PASS", "NOT_REQUIRED"}
+        else "UNSUPPORTED"
+    )
     result["reason"] = cluster.get("reason")
     return result
 
@@ -2218,6 +2232,9 @@ def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
                 },
             )
         )
+    allowed_pre_migration_cluster_statuses = (
+        {"PASS", "NOT_REQUIRED"} if premigration else {"PASS"}
+    )
     eligible = (
         evaluation.status is OverallStatus.ELIGIBLE
         and checks["hard_market_cap_minimum"]["status"] == "PASS"
@@ -2226,12 +2243,14 @@ def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
         and checks["minimum_total_fees_paid"]["status"] == "PASS"
         and checks["frozen_rule"]["status"] == "PASS"
         and checks["rug_risk_gate"]["status"] == "PASS"
-        and checks["holder_concentration_gate"]["status"] == "PASS"
+        and checks["holder_concentration_gate"]["status"]
+        in allowed_pre_migration_cluster_statuses
         and (
             not premigration
             or checks["token_age"]["status"] == "PASS"
             and checks["hard_liquidity_minimum"]["status"] == "PASS"
-            and checks["single_cluster_concentration_gate"]["status"] == "PASS"
+            and checks["single_cluster_concentration_gate"]["status"]
+            in allowed_pre_migration_cluster_statuses
         )
     )
     _persist_eligibility_decision(connection, snapshot, stage, checks)
