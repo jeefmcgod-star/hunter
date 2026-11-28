@@ -903,6 +903,7 @@ class SolanaTrackerCollectionWorker:
                 connection, now
             )
             self._reactivate_market_index_waiting_migrations(connection, now)
+            self._reconcile_exhausted_rugcheck_migrations(connection, now)
             self._reconcile_exhausted_market_index_migrations(connection, now)
         event_rows = connection.execute(
             """SELECT j.event_id,j.mint,j.pool,j.search_status,
@@ -1295,10 +1296,62 @@ class SolanaTrackerCollectionWorker:
 
     @staticmethod
     def _reactivate_market_index_waiting_migrations(connection, now):
-        """Reopen only RugCheck-blocked jobs awaiting their first pool lookup."""
+        """Reopen RugCheck-blocked jobs after a valid later report arrives."""
         now_text = now.isoformat()
 
         def reactivate():
+            cursor = connection.execute(
+                """UPDATE migration_enrichment_jobs
+                SET search_status='pending',search_next_attempt_at=?,
+                    search_last_error=NULL,
+                    fee_status=CASE WHEN fee_status='skipped_rugcheck_unavailable'
+                        THEN 'pending' ELSE fee_status END,
+                    fee_next_attempt_at=CASE
+                        WHEN fee_status='skipped_rugcheck_unavailable'
+                        THEN NULL ELSE fee_next_attempt_at END,
+                    fee_last_error=CASE
+                        WHEN fee_status='skipped_rugcheck_unavailable'
+                        THEN NULL ELSE fee_last_error END,
+                    dex_status=CASE WHEN dex_status='skipped_rugcheck_unavailable'
+                        THEN 'pending' ELSE dex_status END,
+                    dex_next_attempt_at=CASE
+                        WHEN dex_status='skipped_rugcheck_unavailable'
+                        THEN NULL ELSE dex_next_attempt_at END,
+                    dex_last_error=CASE
+                        WHEN dex_status='skipped_rugcheck_unavailable'
+                        THEN NULL ELSE dex_last_error END,
+                    updated_at=?
+                WHERE search_status='failed'
+                  AND search_last_error=
+                    'RugCheck report unavailable or incomplete; no retry scheduled.'
+                  AND holder_status='complete'
+                  AND EXISTS (
+                      SELECT 1 FROM security_observations security
+                      WHERE security.mint=migration_enrichment_jobs.mint
+                        AND security.http_status=200
+                        AND security.report_parse_status='valid'
+                        AND security.report_semantic_status IN ('valid','partial')
+                        AND security.report_freshness_status NOT IN ('invalid','future')
+                        AND security.total_holders IS NOT NULL
+                        AND security.top_holders_json IS NOT NULL
+                  )""",
+                (now_text, now_text),
+            )
+            recovered = cursor.rowcount
+            if recovered:
+                connection.execute(
+                    """UPDATE pumpportal_migration_event_inbox
+                    SET processing_status=CASE WHEN matched_snapshot_id IS NULL
+                            THEN 'pending' ELSE 'associated' END,
+                        processed_at=NULL,processing_error='waiting_for_market_snapshot',
+                        next_discovery_at=?,last_discovery_error=NULL
+                    WHERE event_id IN (
+                        SELECT event_id FROM migration_enrichment_jobs
+                        WHERE search_status='pending' AND updated_at=?
+                    )""",
+                    (now_text, now_text),
+                )
+            # Keep already-recovered jobs from old versions consistent too.
             cursor = connection.execute(
                 """UPDATE pumpportal_migration_event_inbox
                 SET processing_status='pending',processed_at=NULL,
@@ -1311,12 +1364,14 @@ class SolanaTrackerCollectionWorker:
                       WHERE search_status='failed'
                         AND fee_status='skipped_rugcheck_unavailable'
                         AND dex_status='skipped_rugcheck_unavailable'
+                        AND holder_status='complete'
                         AND search_last_error=
                           'RugCheck report unavailable or incomplete; no retry scheduled.'
+                        AND search_status='pending'
                   )""",
                 (now_text,),
             )
-            return cursor.rowcount
+            return recovered + cursor.rowcount
 
         count, _ = run_write_transaction(
             connection,
@@ -1328,6 +1383,53 @@ class SolanaTrackerCollectionWorker:
             LOGGER.info(
                 "Reactivated migration jobs waiting on a market pool after "
                 "RugCheck refresh count=%s", count,
+            )
+        return count
+
+    @staticmethod
+    def _reconcile_exhausted_rugcheck_migrations(connection, now):
+        """Close inbox rows whose bounded RugCheck retry budget was exhausted.
+
+        The RugCheck worker marks the enrichment job failed and records the
+        latest provider error. Keep that diagnosis visible, but do not leave
+        the event in the collector's active pending queue.
+        """
+        now_text = now.isoformat()
+
+        def reconcile():
+            return connection.execute(
+                """UPDATE pumpportal_migration_event_inbox
+                SET processing_status='failed_rugcheck_unavailable',
+                    processed_at=COALESCE(processed_at,?),
+                    processing_error=COALESCE(
+                        (SELECT j.search_last_error
+                         FROM migration_enrichment_jobs j
+                         WHERE j.event_id=pumpportal_migration_event_inbox.event_id),
+                        'RugCheck report unavailable or incomplete; no retry scheduled.'
+                    ),
+                    next_discovery_at=NULL,last_discovery_error=NULL
+                WHERE processing_status IN ('pending','associated')
+                  AND event_id IN (
+                      SELECT event_id FROM migration_enrichment_jobs
+                      WHERE search_status='failed'
+                        AND holder_status='failed'
+                        AND fee_status='skipped_rugcheck_unavailable'
+                        AND dex_status='skipped_rugcheck_unavailable'
+                        AND search_last_error IS NOT NULL
+                  )""",
+                (now_text,),
+            ).rowcount
+
+        count, _ = run_write_transaction(
+            connection,
+            "reconcile_exhausted_rugcheck_migrations",
+            reconcile,
+            component="solana_tracker_collection",
+        )
+        if count:
+            LOGGER.info(
+                "Closed migration inbox rows after RugCheck retries were "
+                "exhausted count=%s", count,
             )
         return count
 

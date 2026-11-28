@@ -1100,6 +1100,95 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         self.assertEqual(job, ("pending", "pending", "pending"))
         self.assertEqual(event_status, "pending")
 
+    def test_exhausted_rugcheck_jobs_are_closed_from_active_inbox(self):
+        connection = connect(self.db_path)
+        self._insert_migration_job(connection, "event-rugcheck-exhausted")
+        connection.execute(
+            """UPDATE migration_enrichment_jobs
+            SET holder_status='failed',search_status='failed',
+                search_last_error='RugCheck report unavailable or incomplete; '
+                    || 'no retry scheduled.',
+                fee_status='skipped_rugcheck_unavailable',
+                dex_status='skipped_rugcheck_unavailable'
+            WHERE event_id='event-rugcheck-exhausted'"""
+        )
+        connection.execute(
+            """UPDATE pumpportal_migration_event_inbox
+            SET processing_status='pending',
+                processing_error='waiting_for_market_snapshot'
+            WHERE event_id='event-rugcheck-exhausted'"""
+        )
+        connection.commit()
+
+        count = self.worker._reconcile_exhausted_rugcheck_migrations(
+            connection, self.now
+        )
+
+        state = connection.execute(
+            """SELECT p.processing_status,p.processing_error,
+                      p.next_discovery_at,j.search_status,j.holder_status
+            FROM pumpportal_migration_event_inbox p
+            JOIN migration_enrichment_jobs j USING(event_id)
+            WHERE p.event_id='event-rugcheck-exhausted'"""
+        ).fetchone()
+        connection.close()
+        self.assertEqual(count, 1)
+        self.assertEqual(state[0], "failed_rugcheck_unavailable")
+        self.assertEqual(
+            state[1],
+            "RugCheck report unavailable or incomplete; no retry scheduled.",
+        )
+        self.assertIsNone(state[2])
+        self.assertEqual(state[3:], ("failed", "failed"))
+
+    def test_later_valid_rugcheck_reopens_search_after_prior_exhaustion(self):
+        connection = connect(self.db_path)
+        self._insert_migration_job(connection, "event-rugcheck-recovered")
+        connection.execute(
+            """UPDATE migration_enrichment_jobs
+            SET holder_status='complete',search_status='failed',
+                search_last_error='RugCheck report unavailable or incomplete; '
+                    || 'no retry scheduled.',
+                fee_status='skipped_rugcheck_unavailable',
+                dex_status='skipped_rugcheck_unavailable'
+            WHERE event_id='event-rugcheck-recovered'"""
+        )
+        connection.execute(
+            """UPDATE pumpportal_migration_event_inbox
+            SET processing_status='failed_rugcheck_unavailable',
+                processing_error='RugCheck report unavailable or incomplete; '
+                    || 'no retry scheduled.'
+            WHERE event_id='event-rugcheck-recovered'"""
+        )
+        connection.execute(
+            """INSERT INTO security_observations
+            (snapshot_id,mint,observed_at,http_status,report_parse_status,
+             report_semantic_status,report_freshness_status,total_holders,
+             top_holders_json)
+            VALUES (?,?,?,200,'valid','valid','missing',250,'[]')""",
+            (self.snapshot_id, self.mint, self.now.isoformat()),
+        )
+        connection.commit()
+
+        count = self.worker._reactivate_market_index_waiting_migrations(
+            connection, self.now
+        )
+
+        job = connection.execute(
+            """SELECT search_status,search_last_error,fee_status,dex_status
+            FROM migration_enrichment_jobs
+            WHERE event_id='event-rugcheck-recovered'"""
+        ).fetchone()
+        event = connection.execute(
+            """SELECT processing_status,processing_error
+            FROM pumpportal_migration_event_inbox
+            WHERE event_id='event-rugcheck-recovered'"""
+        ).fetchone()
+        connection.close()
+        self.assertEqual(count, 1)
+        self.assertEqual(job, ("pending", None, "pending", "pending"))
+        self.assertEqual(event, ("pending", "waiting_for_market_snapshot"))
+
     def test_incomplete_holder_coverage_failure_is_reactivated_once(self):
         connection = connect(self.db_path)
         self._insert_migration_job(connection, "event-holder-coverage")
