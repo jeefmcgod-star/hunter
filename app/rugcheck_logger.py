@@ -19,6 +19,8 @@ from app.rugcheck_evidence import (
     validate_report_identity,
 )
 from app.token_creation import is_solana_public_key
+from app.rule_schedule import apply_volume_schedule
+from app.frozen_rule_fields import validate_frozen_rule_fields
 from app.db import (
     DB_PATH,
     SQLITE_BUSY_TIMEOUT_MS,
@@ -47,9 +49,19 @@ RUGCHECK_DNS_RETRY_BASE_SECONDS = 0.5
 RUGCHECK_DNS_RETRY_MAX_SECONDS = 2.0
 RUGCHECK_DNS_BACKOFF_BASE_SECONDS = 30.0
 RUGCHECK_DNS_BACKOFF_MAX_SECONDS = 300.0
-CHECK_INTERVAL_SECONDS = 2
+# The shared request pacer below still enforces the provider's three-second
+# minimum. Poll the durable queue more frequently so a newly received
+# migration can start as soon as that pacer allows it.
+CHECK_INTERVAL_SECONDS = 1
 REQUEST_INTERVAL_SECONDS = 3
 MAX_MINTS_PER_PASS = 6
+MAX_MIGRATIONS_PER_PASS = 1
+MIGRATION_HTTP_400_MAX_ATTEMPTS = 3
+MIGRATION_HTTP_400_RETRY_BASE_SECONDS = 60
+MIGRATION_HTTP_400_RETRY_MAX_SECONDS = 300
+MIGRATION_REPORT_MAX_ATTEMPTS = 3
+MIGRATION_REPORT_RETRY_BASE_SECONDS = 15
+MIGRATION_REPORT_RETRY_MAX_SECONDS = 120
 RECENT_SNAPSHOT_WINDOW = timedelta(minutes=3)
 HEADERS = {"Accept": "application/json"}
 _SCHEMA_READY_PATHS = set()
@@ -185,8 +197,11 @@ def _sanitize_error_text(value):
     return _URL_CREDENTIALS.sub(r"\1[REDACTED]@", text)[:3000]
 
 
-def _error_observation(category, *, status=None, exception=None, content_type=None):
-    """Return bounded diagnostic metadata without retaining remote response bodies."""
+def _error_observation(
+    category, *, status=None, exception=None, content_type=None,
+    provider_error=None,
+):
+    """Return bounded diagnostic metadata for a provider error."""
     details = {}
     if isinstance(status, int) and not isinstance(status, bool):
         details["http_status"] = status
@@ -200,6 +215,10 @@ def _error_observation(category, *, status=None, exception=None, content_type=No
         media_type = content_type.split(";", 1)[0].strip().lower()
         if re.fullmatch(r"[a-z0-9.+-]{1,64}/[a-z0-9.+-]{1,64}", media_type):
             details["content_type"] = media_type
+    if isinstance(provider_error, str) and provider_error.strip():
+        details["provider_error"] = _sanitize_error_text(
+            provider_error.strip()
+        )[:300]
     return {"category": category[:40], "details": details}
 
 
@@ -208,6 +227,23 @@ def _response_content_type(response):
     if not isinstance(headers, dict) and not hasattr(headers, "get"):
         return None
     return headers.get("content-type") or headers.get("Content-Type")
+
+
+def _response_error_message(response):
+    """Extract the documented error string, with a bounded text fallback."""
+    try:
+        payload = response.json()
+    except (ValueError, TypeError):
+        payload = None
+    if isinstance(payload, dict):
+        message = payload.get("error")
+        if isinstance(message, str):
+            return message[:1000]
+    try:
+        body = response.text
+    except Exception:
+        return None
+    return body[:1000] if isinstance(body, str) and body.strip() else None
 
 
 def _persistable_error(error_info):
@@ -222,7 +258,7 @@ def _persistable_error(error_info):
     allowed = {
         "http_status", "reason_phrase", "exception_type", "content_type",
         "semantic_status", "validation_reason", "hostname", "attempt",
-        "retry_after_seconds", "dns_errno",
+        "retry_after_seconds", "dns_errno", "provider_error",
     }
     safe = {}
     for key, value in details.items():
@@ -230,6 +266,9 @@ def _persistable_error(error_info):
             continue
         if key == "http_status":
             if isinstance(value, int) and not isinstance(value, bool):
+                safe[key] = value
+        elif key == "provider_error":
+            if isinstance(value, str) and len(value) <= 300:
                 safe[key] = value
         elif key in {"reason_phrase", "exception_type", "content_type",
                      "semantic_status", "validation_reason", "hostname"}:
@@ -427,21 +466,31 @@ def load_security_observation_interval():
     return float(interval)
 
 
-def load_rule():
+def load_rule(now=None):
     with RULE_PATH.open(encoding="utf-8") as rule_file:
         rule = json.load(rule_file)
     if rule.get("group") != "pool" or not isinstance(rule.get("conditions"), list):
         raise ValueError("frozen_rule_b.json must describe a pool rule.")
+    validate_frozen_rule_fields(rule)
     for condition in rule["conditions"]:
-        if condition.get("field") not in {"liquidity_usd", "buy_ratio_h24"}:
-            raise ValueError(
-                f"Unsupported frozen-rule field: {condition.get('field')!r}"
-            )
         if condition.get("op") not in {">=", "<=", "=="}:
             raise ValueError(
                 f"Unsupported frozen-rule operator: {condition.get('op')!r}"
             )
-    return rule
+    return apply_volume_schedule(rule, now=now)
+
+
+_VOLUME_RULE_FIELDS = frozenset({
+    "volume_h24_usd", "volume_to_market_cap_h24",
+})
+
+
+def _rugcheck_candidate_conditions(conditions):
+    """RugCheck report selection must not apply the ST-owned volume gate."""
+    return [
+        condition for condition in conditions
+        if condition.get("field") not in _VOLUME_RULE_FIELDS
+    ]
 
 
 def select_candidates(
@@ -449,6 +498,9 @@ def select_candidates(
     conditions,
     minimum_interval_minutes=10,
 ):
+    # Volume eligibility is evaluated by the callout gate from Solana
+    # Tracker market evidence. It must never determine whether RugCheck is run.
+    conditions = _rugcheck_candidate_conditions(conditions)
     lifecycle_table = connection.execute(
         """SELECT 1 FROM sqlite_master
         WHERE type='table' AND name='token_lifecycle_observations'"""
@@ -461,7 +513,9 @@ def select_candidates(
     ).isoformat()
     rows = connection.execute(
         """WITH recent_pool_snapshots AS (
-            SELECT id, mint, ts, liquidity_usd, market_cap_usd, buys_h24, sells_h24,
+            SELECT id, mint, ts, liquidity_usd, market_cap_usd, buys_h24,
+                   sells_h24, price_change_m5_pct,
+                   price_change_h1_pct,
                    ROW_NUMBER() OVER (
                        PARTITION BY mint ORDER BY ts DESC, id DESC
                    ) AS recency
@@ -469,7 +523,7 @@ def select_candidates(
             WHERE ts >= ?
               AND found = 1
               AND market_source = 'solana_tracker'
-              AND market_cap_usd BETWEEN 20000 AND 100000
+              AND market_cap_usd <= 100000
               AND pairing_status = 'verified_exact_mint'
               AND target_token_mint = mint
               AND liquidity_usd IS NOT NULL
@@ -485,7 +539,7 @@ def select_candidates(
                     AND lifecycle.source='pumpportal'
                     AND lifecycle.migration_signature IS NOT NULL
                     AND json_type(lifecycle.evidence_json,
-                         '$.pumpportal_migration_event')='true'
+                        '$.pumpportal_migration_event')='true'
                     AND json_extract(lifecycle.evidence_json,
                          '$.event.txType')='migrate'
                     AND json_extract(lifecycle.evidence_json,
@@ -504,7 +558,8 @@ def select_candidates(
               )
         )
         SELECT s.id, s.mint, s.ts, s.liquidity_usd, s.market_cap_usd,
-               s.buys_h24, s.sells_h24
+               s.buys_h24, s.sells_h24, s.price_change_m5_pct,
+               s.price_change_h1_pct
         FROM recent_pool_snapshots AS s
         WHERE s.recency = 1
           AND NOT EXISTS (
@@ -521,7 +576,10 @@ def select_candidates(
     ).fetchall()
 
     candidates = []
-    for snapshot_id, mint, ts, liquidity_usd, mcap, buys_h24, sells_h24 in rows:
+    for (
+        snapshot_id, mint, ts, liquidity_usd, mcap, buys_h24, sells_h24,
+        price_change_m5_pct, price_change_h1_pct,
+    ) in rows:
         txns_h24 = (
             buys_h24 + sells_h24
             if buys_h24 is not None and sells_h24 is not None
@@ -537,6 +595,12 @@ def select_candidates(
         values = {
             "liquidity_usd": liquidity_usd,
             "buy_ratio_h24": ratio,
+            "price_change_m5_pct": finite_number_or_none(
+                price_change_m5_pct
+            ),
+            "price_change_h1_pct": finite_number_or_none(
+                price_change_h1_pct
+            ),
         }
         qualifies = True
         for condition in conditions:
@@ -573,6 +637,10 @@ def select_migration_candidates(connection, now=None, limit=MAX_MINTS_PER_PASS):
     """Prioritize RugCheck on received migrations, independent of pool rules."""
     now = now or utc_now()
     now_text = now.isoformat()
+    # Keep a valid migration report reusable for the same two-minute window
+    # enforced by the callout RugCheck gate. This prevents the old 60-second
+    # refresh loop from issuing duplicate reports while enrichment is pending.
+    stale_before = (now - timedelta(minutes=2)).isoformat()
     rows = connection.execute(
         """SELECT j.event_id,j.mint,j.event_received_at,
                   j.holder_attempt_count,
@@ -593,13 +661,52 @@ def select_migration_candidates(connection, now=None, limit=MAX_MINTS_PER_PASS):
                      AND s.found=1 ORDER BY datetime(s.ts) DESC,s.id DESC LIMIT 1)
                      AS sells_h24
            FROM migration_enrichment_jobs j
-           WHERE j.holder_status='pending'
+           WHERE j.holder_status IN ('pending','complete')
              AND j.event_id NOT LIKE 'pre:%'
+             -- Do not let migrations without their initial snapshot consume
+             -- the bounded batch. They cannot be checked yet and otherwise
+             -- can hold up every migration behind them.
+             AND EXISTS (
+                 SELECT 1 FROM snapshots available_snapshot
+                 WHERE available_snapshot.mint=j.mint
+             )
              AND (j.holder_next_attempt_at IS NULL
                   OR datetime(j.holder_next_attempt_at)<=datetime(?))
-           ORDER BY datetime(j.event_received_at),j.event_id
+             AND (
+                 j.holder_status='pending'
+                 OR NOT EXISTS (
+                     SELECT 1
+                     FROM security_observations security
+                     WHERE security.mint=j.mint
+                       AND datetime(security.observed_at)>datetime(?)
+                       AND security.report_parse_status='valid'
+                       AND security.report_semantic_status IN ('valid','partial')
+                 )
+             )
+           -- Give migrations without a RugCheck attempt the next provider
+           -- slot, newest first. The worker reselects after each request so
+           -- fresh events do not wait behind a batch of older queue entries.
+           ORDER BY
+             CASE
+               WHEN j.holder_status='pending'
+                    AND j.search_status='complete'
+                    AND (j.fee_status='pending' OR j.dex_status='pending')
+                 THEN 0
+               WHEN j.holder_status='pending'
+                    AND j.holder_attempt_count=0
+                 THEN 1
+               WHEN j.holder_status='pending' THEN 2
+               ELSE 3
+             END,
+             CASE WHEN j.holder_status='pending'
+                            AND j.holder_attempt_count=0
+                  THEN datetime(j.event_received_at) END DESC,
+             CASE WHEN j.holder_status='pending'
+                            AND j.holder_attempt_count>0
+                  THEN datetime(j.holder_next_attempt_at) END,
+             datetime(j.event_received_at),j.event_id
            LIMIT ?""",
-        (now_text, max(1, int(limit))),
+        (now_text, stale_before, max(1, int(limit))),
     ).fetchall()
     candidates = []
     for row in rows:
@@ -996,7 +1103,11 @@ def pool_holders_data(report):
             continue
         address = holder.get("address")
         owner = holder.get("owner")
-        is_pool = address in pool_account_addresses or owner in market_addresses
+        is_pool = (
+            address in pool_account_addresses
+            or owner in pool_account_addresses
+            or owner in market_addresses
+        )
         normalized_holders.append(
             {
                 "pct": number_or_none(holder.get("pct")),
@@ -1317,7 +1428,14 @@ def fetch_report(client, mint, last_request_at):
             )
         if not response.is_success:
             error_info = _error_observation(
-                "http_error", status=status, content_type=content_type
+                "http_error", status=status, content_type=content_type,
+                provider_error=_response_error_message(response),
+            )
+            LOGGER.warning(
+                "RugCheck report HTTP error mint=%s status=%s provider_error=%s",
+                mint,
+                status,
+                error_info["details"].get("provider_error", "unreported"),
             )
             return (
                 status, None, False, rate_limits, last_request_at, None,
@@ -1380,6 +1498,50 @@ def fetch_report(client, mint, last_request_at):
         429, None, False, rate_limits, last_request_at, None,
         "not_attempted", error_info,
     )
+
+
+def _migration_holder_retry(
+    status, succeeded, attempt_count, *, report_parse_status=None,
+    error_info=None,
+):
+    """Retry transient or incomplete migration reports with a bounded backoff."""
+    if succeeded:
+        return False, None
+    error_info = error_info if isinstance(error_info, dict) else {}
+    category = error_info.get("category")
+    retryable = (
+        status == 400
+        or status == 429
+        or status is None
+        or isinstance(status, int) and status >= 500
+        or category in {"timeout", "connection_error", "transport_error",
+                        "request_exception", "dns_resolution_failed",
+                        "dns_unavailable", "rate_limited"}
+        or report_parse_status in {"invalid_json", "not_received"}
+        # RugCheck can return a valid report before holder indexing completes.
+        or status == 200 and report_parse_status == "valid"
+        and category not in {"identity_invalid", "invalid_payload",
+                             "normalization_error"}
+    )
+    max_attempts = (
+        MIGRATION_HTTP_400_MAX_ATTEMPTS if status == 400
+        else MIGRATION_REPORT_MAX_ATTEMPTS
+    )
+    if retryable and attempt_count < max_attempts:
+        base = (
+            MIGRATION_HTTP_400_RETRY_BASE_SECONDS if status == 400
+            else MIGRATION_REPORT_RETRY_BASE_SECONDS
+        )
+        maximum = (
+            MIGRATION_HTTP_400_RETRY_MAX_SECONDS if status == 400
+            else MIGRATION_REPORT_RETRY_MAX_SECONDS
+        )
+        return False, stage_retry_at(
+            attempt_count,
+            base_seconds=base,
+            maximum_seconds=maximum,
+        )
+    return True, None
 
 
 def make_check_row(
@@ -1594,6 +1756,35 @@ def persist_rugcheck_observation(connection, check_row):
                     checked_at, migration_event_id,
                 ),
             )
+            if (
+                not holder_data_available
+                and check_row.get("migration_holder_attempts_exhausted")
+            ):
+                failure_reason = (
+                    "RugCheck report unavailable or incomplete; no retry scheduled."
+                )
+                connection.execute(
+                    """UPDATE migration_enrichment_jobs
+                    SET search_status='failed',search_next_attempt_at=NULL,
+                        search_last_error=?,
+                        fee_status=CASE WHEN fee_status='pending'
+                            THEN 'skipped_rugcheck_unavailable' ELSE fee_status END,
+                        fee_next_attempt_at=NULL,
+                        dex_status=CASE WHEN dex_status='pending'
+                            THEN 'skipped_rugcheck_unavailable' ELSE dex_status END,
+                        dex_next_attempt_at=NULL,updated_at=?
+                    WHERE event_id=? AND search_status='pending'""",
+                    (failure_reason, checked_at, migration_event_id),
+                )
+                connection.execute(
+                    """UPDATE pumpportal_migration_event_inbox
+                    SET processing_status='failed_rugcheck_unavailable',
+                        processed_at=?,processing_error=?,
+                        next_discovery_at=NULL,last_discovery_error=NULL
+                    WHERE event_id=?
+                      AND processing_status IN ('pending','associated')""",
+                    (checked_at, failure_reason, migration_event_id),
+                )
             if report_valid:
                 enqueue_latest_callout_recheck(
                     connection,
@@ -1601,6 +1792,36 @@ def persist_rugcheck_observation(connection, check_row):
                     checked_at,
                     reason="rugcheck_holder_evidence",
                 )
+                if (
+                    holder_data_available
+                    and check_row.get("http_status") == 200
+                    and check_row.get("report_parse_status") == "valid"
+                ):
+                    # Wake the waiting migration search after its first
+                    # RugCheck request succeeds. This is a queue wake-up, not
+                    # another RugCheck request.
+                    cursor = connection.execute(
+                        """UPDATE migration_enrichment_jobs
+                        SET search_next_attempt_at=?,search_last_error=NULL,
+                            updated_at=?
+                        WHERE event_id=? AND mint=?
+                          AND search_status='pending'
+                          AND holder_status='complete'
+                          AND search_last_error LIKE
+                            'RugCheck must pass before Solana Tracker search:%'
+                          AND (search_next_attempt_at IS NULL OR
+                               datetime(search_next_attempt_at)>datetime(?))""",
+                        (
+                            checked_at, checked_at, migration_event_id,
+                            check_row["mint"], checked_at,
+                        ),
+                    )
+                    if cursor.rowcount:
+                        LOGGER.info(
+                            "Fresh RugCheck evidence made migration search due "
+                            "immediately mint=%s event_id=%s",
+                            check_row["mint"], migration_event_id,
+                        )
 
     return run_write_transaction(
         connection,
@@ -1631,12 +1852,13 @@ def run_forever():
                 failed = 0
                 rate_limits = 0
                 try:
-                    if conditions is None:
-                        conditions = load_rule()["conditions"]
+                    # Refresh each pass so the volume threshold changes at
+                    # the configured IST window boundaries without restart.
+                    conditions = load_rule()["conditions"]
                     if connection is None:
                         connection = open_database()
                     migration_candidates = select_migration_candidates(
-                        connection, utc_now(), MAX_MINTS_PER_PASS
+                        connection, utc_now(), MAX_MIGRATIONS_PER_PASS
                     )
                     migration_mints = {
                         candidate["mint"] for candidate in migration_candidates
@@ -1646,17 +1868,21 @@ def run_forever():
                         row[0] for row in connection.execute(
                             """SELECT DISTINCT mint
                             FROM migration_enrichment_jobs
-                            WHERE holder_status='pending'
-                              AND event_id NOT LIKE 'pre:%'"""
+                            WHERE event_id NOT LIKE 'pre:%'"""
                         )
                     }
                     ordinary_candidates = select_candidates(
                         connection, conditions, minimum_interval_minutes
                     )
-                    candidates = migration_candidates + [
+                    # Keep migration stages event-driven under load: while a
+                    # migration is due, spend this pass on it alone, then
+                    # reselect immediately so a newly received migration can
+                    # jump ahead of older queued work. Ordinary refreshes run
+                    # as soon as the migration queue is clear.
+                    candidates = migration_candidates or [
                         candidate for candidate in ordinary_candidates
                         if candidate["mint"] not in migration_mints
-                    ][:max(0, MAX_MINTS_PER_PASS-len(migration_candidates))]
+                    ][:MAX_MINTS_PER_PASS]
                     for candidate in candidates:
                         request_started_at = utc_now().isoformat()
                         migration_event_id = candidate.get(
@@ -1668,12 +1894,26 @@ def run_forever():
                                 request_started_at,
                                 event_id=migration_event_id,
                             )
-                            if int(candidate.get("holder_attempt_count") or 0) == 0:
-                                LOGGER.info(
-                                    "Migration holder request started provider=rugcheck "
-                                    "mint=%s event_id=%s",
-                                    candidate["mint"], migration_event_id,
+                            try:
+                                event_received = datetime.fromisoformat(
+                                    candidate["event_received_at"].replace(
+                                        "Z", "+00:00"
+                                    )
                                 )
+                                queue_wait_seconds = max(
+                                    0.0,
+                                    (utc_now() - event_received).total_seconds(),
+                                )
+                            except (AttributeError, TypeError, ValueError):
+                                queue_wait_seconds = None
+                            LOGGER.info(
+                                "Migration holder request started provider=rugcheck "
+                                "mint=%s event_id=%s attempt=%s queue_wait_seconds=%s",
+                                candidate["mint"], migration_event_id,
+                                int(candidate.get("holder_attempt_count") or 0) + 1,
+                                (f"{queue_wait_seconds:.3f}"
+                                 if queue_wait_seconds is not None else "unknown"),
+                            )
                         (
                             status,
                             values,
@@ -1711,17 +1951,30 @@ def run_forever():
                                 and check_row.get("report_freshness_status")
                                 not in {"invalid", "future"}
                             )
-                            attempt = int(
+                            attempt_count = int(
                                 candidate.get("holder_attempt_count") or 0
                             ) + 1
-                            check_row["migration_holder_next_attempt_at"] = (
-                                None if check_row["migration_holder_success"]
-                                else stage_retry_at(
-                                    attempt,
-                                    base_seconds=(120 if status == 429 else 15),
-                                    maximum_seconds=(300 if status == 429 else 60),
-                                )
+                            (
+                                check_row["migration_holder_attempts_exhausted"],
+                                check_row["migration_holder_next_attempt_at"],
+                            ) = _migration_holder_retry(
+                                status,
+                                bool(check_row["migration_holder_success"]),
+                                attempt_count,
+                                report_parse_status=report_parse_status,
+                                error_info=error_info,
                             )
+                            if check_row["migration_holder_next_attempt_at"]:
+                                LOGGER.warning(
+                                    "RugCheck migration report returned HTTP 400; "
+                                    "retry scheduled mint=%s event_id=%s "
+                                    "attempt=%s/%s retry_at=%s",
+                                    candidate["mint"],
+                                    migration_event_id,
+                                    attempt_count,
+                                    MIGRATION_HTTP_400_MAX_ATTEMPTS,
+                                    check_row["migration_holder_next_attempt_at"],
+                                )
                         persist_rugcheck_observation(connection, check_row)
                         checked += 1
 

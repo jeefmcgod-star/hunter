@@ -6,6 +6,7 @@
     "flat_window_max_gap_minutes": 5.0,
     "flat_range_threshold_pct": 0.1,
     "window_max_gap_minutes": {
+      "m1": 0.25,
       "m5": 2.5,
       "h1": 10.0,
       "h6": 30.0,
@@ -15,16 +16,7 @@
   "callout_timing": {
     "enabled": true,
     "max_market_data_age_seconds": 180,
-    "downtrend_m5_pct": -12.0,
-    "downtrend_h1_pct": -15.0,
-    "downtrend_h6_pct": -25.0,
-    "sharp_decline_m5_pct": -8.0,
-    "sharp_decline_h1_pct": -25.0,
-    "sharp_decline_h6_pct": -40.0,
-    "weak_rebound_m5_max_pct": 5.0,
-    "recovery_m5_min_pct": 0.0,
-    "recovery_h1_min_pct": 0.0,
-    "recovery_liquidity_change_h1_min_pct": -10.0,
+    "minimum_pool_age_seconds": 0,
     "near_eligibility_market_cap_ratio": 0.75,
     "volatile_m5_price_change_pct": 10.0,
     "accelerated_observation_interval_seconds": 15,
@@ -34,8 +26,8 @@
     "timing_hold_observation_interval_seconds": 15,
     "maximum_per_pass": 1500,
     "below_market_cap_dormancy": {
-      "enabled": true,
-      "market_cap_usd": 20000,
+      "enabled": false,
+      "market_cap_usd": 0,
       "freshness_seconds": 180
     },
     "snapshot_retention": {

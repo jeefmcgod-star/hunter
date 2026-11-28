@@ -50,7 +50,7 @@ def record_stage_request(connection, mint, stage, requested_at=None, *, event_id
             f"""UPDATE migration_enrichment_jobs
             SET {attempts}={attempts}+1,{status}='pending',
                 {first_request}=COALESCE({first_request},?),updated_at=?
-            WHERE event_id=?""",
+            WHERE event_id=? AND search_status<>'rejected'""",
             (timestamp, timestamp, event_id),
         )
         return cursor.rowcount
@@ -85,7 +85,7 @@ def record_stage_result(
             SET {status}=?,
                 {available}=COALESCE({available},?),
                 {next_attempt}=?,{last_error}=?,updated_at=?
-            WHERE event_id=?""",
+            WHERE event_id=? AND search_status<>'rejected'""",
             (
                 stage_status, available_value, next_value, error_value,
                 timestamp, event_id,
@@ -106,43 +106,3 @@ def stage_retry_at(attempt, *, base_seconds=15, maximum_seconds=300):
     return (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
 
 
-def record_eligibility_evaluation(connection, mint, evaluated_at=None):
-    timestamp = evaluated_at or utc_now()
-
-    def persist():
-        return connection.execute(
-            """UPDATE migration_enrichment_jobs
-            SET eligibility_evaluated_at=?,
-                eligibility_evaluation_count=eligibility_evaluation_count+1,
-                updated_at=?
-            WHERE event_id=(SELECT event_id FROM migration_enrichment_jobs
-                WHERE mint=? ORDER BY datetime(event_received_at) DESC,event_id DESC
-                LIMIT 1)""",
-            (timestamp, timestamp, mint),
-        ).rowcount
-
-    changed, _ = run_write_transaction(
-        connection, "record_migration_eligibility_evaluation", persist,
-        component="migration_enrichment",
-    )
-    return bool(changed)
-
-
-def record_callout_delivery(connection, mint, delivered_at=None):
-    timestamp = delivered_at or utc_now()
-
-    def persist():
-        return connection.execute(
-            """UPDATE migration_enrichment_jobs
-            SET callout_delivered_at=?,updated_at=?
-            WHERE event_id=(SELECT event_id FROM migration_enrichment_jobs
-                WHERE mint=? ORDER BY datetime(event_received_at) DESC,event_id DESC
-                LIMIT 1)""",
-            (timestamp, timestamp, mint),
-        ).rowcount
-
-    changed, _ = run_write_transaction(
-        connection, "record_migration_callout_delivery", persist,
-        component="migration_enrichment",
-    )
-    return bool(changed)

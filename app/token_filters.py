@@ -10,7 +10,7 @@ from enum import Enum
 import math
 from typing import Any
 
-MIN_TOTAL_FEES_PAID_SOL = 3.0
+MIN_TOTAL_FEES_PAID_SOL = 1.3
 
 
 class CriterionStatus(str, Enum):
@@ -116,47 +116,17 @@ def _common_settings(*, social_required: bool, tab: str) -> dict[str, Any]:
     }
 
 
-_ALMOST_BONDED = _common_settings(social_required=True, tab="finalStretch")
-_ALMOST_BONDED["protocols"] = {
-    "enabled": [
-        "pump", "mayhem", "launchLab", "virtualCurve", "launchACoin", "bonk",
-        "bonkers", "boop", "surge", "moonshot", "moonshotApp", "heaven",
-        "daosFun", "candle", "sugar", "jupiterStudio", "bags", "soar",
-        "printr", "liquidAf", "riseRich", "stonkfun", "pve",
-    ],
-    "disabled": [
-        "raydium", "pumpAmm", "meteoraAmm", "meteoraAmmV2", "liquidAfAmm",
-        "orca", "wavebreak",
-    ],
-}
-_ALMOST_BONDED["bounds"]["marketCap"]["min"] = 20_000
-_ALMOST_BONDED["bounds"]["marketCap"]["max"] = 100_000
-_ALMOST_BONDED["bounds"]["holders"]["min"] = 100
-_ALMOST_BONDED["bounds"]["fees"]["min"] = 4
-_ALMOST_BONDED["bounds"]["transactions"]["min"] = 100
-
 _POST_BOND = _common_settings(social_required=False, tab="migrated")
 _POST_BOND["atLeastOneSocial"] = True
-_POST_BOND["bounds"]["marketCap"]["min"] = 20_000
-_POST_BOND["bounds"]["marketCap"]["max"] = 100_000
-_POST_BOND["bounds"]["fees"]["min"] = 1
+_POST_BOND["bounds"]["marketCap"]["min"] = None
+_POST_BOND["bounds"]["marketCap"]["max"] = None
+_POST_BOND["bounds"]["fees"]["min"] = MIN_TOTAL_FEES_PAID_SOL
 _POST_BOND["required_disabled_authorities"] = (
     "mint_authority",
     "freeze_authority",
 )
 
-_PRE_MIGRATION = _common_settings(social_required=True, tab="finalStretch")
-_PRE_MIGRATION["bounds"]["marketCap"]["min"] = 8_000
-_PRE_MIGRATION["bounds"]["fees"]["min"] = 1
-_PRE_MIGRATION["bounds"]["liquidity"]["min"] = 9_000
-_PRE_MIGRATION["required_disabled_authorities"] = (
-    "mint_authority",
-    "freeze_authority",
-)
-
 _PROFILES = {
-    "almost_bonded": _ALMOST_BONDED,
-    "pre_migration": _PRE_MIGRATION,
     "post_bond": _POST_BOND,
 }
 

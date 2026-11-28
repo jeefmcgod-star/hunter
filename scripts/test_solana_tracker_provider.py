@@ -36,16 +36,17 @@ class SolanaTrackerProviderTests(unittest.TestCase):
         kwargs.setdefault("request_interval_seconds", 0)
         return SolanaTrackerClient(**kwargs)
 
-    def test_configured_key_rotation_uses_slots_nine_through_sixteen(self):
+    def test_configured_key_rotation_uses_slots_one_to_three_and_nine_to_sixteen(self):
         environment = {
-            "SOLANA_TRACKER_API_KEY_1": "disabled-1",
-            "SOLANA_TRACKER_API_KEY_2": "disabled-2",
-            "SOLANA_TRACKER_API_KEY_3": "disabled-3",
-            "SOLANA_TRACKER_API_KEY_4": "disabled-4",
-            "SOLANA_TRACKER_API_KEY_5": "disabled-5",
-            "SOLANA_TRACKER_API_KEY_6": "disabled-6",
-            "SOLANA_TRACKER_API_KEY_7": "key-7",
-            "SOLANA_TRACKER_API_KEY_8": "key-8",
+            "SOLANA_TRACKER_API_KEY": "key-base",
+            "SOLANA_TRACKER_API_KEY_1": "key-1",
+            "SOLANA_TRACKER_API_KEY_2": "key-2",
+            "SOLANA_TRACKER_API_KEY_3": "key-3",
+            "SOLANA_TRACKER_API_KEY_4": "",
+            "SOLANA_TRACKER_API_KEY_5": "",
+            "SOLANA_TRACKER_API_KEY_6": "",
+            "SOLANA_TRACKER_API_KEY_7": "",
+            "SOLANA_TRACKER_API_KEY_8": "",
             "SOLANA_TRACKER_API_KEY_9": "key-9",
             "SOLANA_TRACKER_API_KEY_10": "key-10",
             "SOLANA_TRACKER_API_KEY_11": "key-11",
@@ -60,7 +61,7 @@ class SolanaTrackerProviderTests(unittest.TestCase):
         ):
             self.assertEqual(
                 configured_solana_tracker_api_keys(),
-                tuple(f"key-{slot}" for slot in range(9, 17)),
+                tuple(["key-base"] + [f"key-{slot}" for slot in range(1, 4)] + [f"key-{slot}" for slot in range(9, 17)]),
             )
 
     def test_usage_database_cannot_be_the_hunter_database(self):
@@ -80,7 +81,7 @@ class SolanaTrackerProviderTests(unittest.TestCase):
             return httpx.Response(200, json=[])
 
         client = self.make_client(
-            api_keys=tuple(f"key-{slot}" for slot in range(9, 17)),
+            api_keys=tuple([f"key-{slot}" for slot in range(1, 4)] + [f"key-{slot}" for slot in range(9, 17)]),
             client=httpx.Client(transport=httpx.MockTransport(handler)),
         )
         for page in range(1, 10):
@@ -88,7 +89,8 @@ class SolanaTrackerProviderTests(unittest.TestCase):
 
         self.assertEqual(
             seen_keys,
-            [f"key-{slot}" for slot in range(9, 17)] + ["key-9"],
+            [f"key-{slot}" for slot in range(1, 4)]
+            + [f"key-{slot}" for slot in range(9, 15)]
         )
         client.close()
 
@@ -116,6 +118,46 @@ class SolanaTrackerProviderTests(unittest.TestCase):
         self.assertEqual(requests[0].url.path, "/search")
         self.assertEqual(requests[0].url.params["query"], "mint-1")
         self.assertEqual(requests[0].url.params["maxFeesTotal"], "2.7")
+        client.close()
+
+    def test_pool_chart_extracts_candles_from_oclhv_response(self):
+        candles = [{"time": 1795198500, "close": 0.00004}]
+        client = self.make_client(
+            api_keys=("key-a",),
+            client=httpx.Client(
+                transport=httpx.MockTransport(
+                    lambda _request: httpx.Response(
+                        200, json={"oclhv": candles}
+                    )
+                )
+            ),
+        )
+
+        result = client.get_pool_chart(
+            "token", "pool", time_from=1795198000, time_to=1795198600,
+        )
+
+        self.assertEqual(result, candles)
+        client.close()
+
+    def test_pool_chart_rejects_response_without_oclhv_candle_list(self):
+        client = self.make_client(
+            api_keys=("key-a",),
+            client=httpx.Client(
+                transport=httpx.MockTransport(
+                    lambda _request: httpx.Response(
+                        200, json={"data": []}
+                    )
+                )
+            ),
+        )
+
+        with self.assertRaisesRegex(
+            SolanaTrackerError, "lacked an oclhv candle list"
+        ):
+            client.get_pool_chart(
+                "token", "pool", time_from=1795198000, time_to=1795198600,
+            )
         client.close()
 
 

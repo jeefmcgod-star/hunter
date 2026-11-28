@@ -32,6 +32,20 @@ def _post_html(post_id, text, published_at, author="example"):
     )
 
 
+def _viewed_post_html(post_id, views, *, label=None):
+    label = label or f"{views:,} views"
+    return (
+        '<html><head>'
+        '<meta property="og:description" content="A post">'
+        f'<link rel="canonical" href="https://x.com/example/status/{post_id}">'
+        '</head><body>'
+        f'<a href="/example/status/{post_id}/analytics" aria-label="{label}">'
+        f'{label}</a>'
+        '<time datetime="2026-11-15T12:00:00Z"></time>'
+        '</body></html>'
+    )
+
+
 class XSocialScraperTests(unittest.TestCase):
     def test_direct_post_extracts_text_author_and_timestamp(self):
         url = "https://twitter.com/example/status/1234567890123456789"
@@ -120,6 +134,48 @@ class XSocialScraperTests(unittest.TestCase):
         )
         self.assertEqual(result["x_profile"]["status"], "available")
         self.assertEqual(result["post_failure_reason"], "no_post_links_found")
+
+    def test_profile_only_extracts_follower_count_without_fetching_posts(self):
+        profile = "https://x.com/example"
+        client = Mock()
+        client.get.return_value = _response(
+            profile,
+            '<a href="/example/verified_followers">'
+            '<span>1.2K</span> <span>Followers</span></a>',
+        )
+
+        result = scrape_x_evidence(profile, client=client, include_posts=False)
+
+        self.assertEqual(result["status"], "available")
+        self.assertEqual(result["x_profile"]["followers_count"], 1200)
+        self.assertEqual(result["x_profile"]["followers_count_status"], "available")
+        self.assertEqual(result["posts"], [])
+        client.get.assert_called_once()
+
+    def test_profile_follower_parser_does_not_confuse_following_count(self):
+        profile = "https://x.com/example"
+        client = Mock()
+        client.get.return_value = _response(
+            profile,
+            '<a href="/example/following">900 Following</a>'
+            '<a href="/example/verified_followers">17 Followers</a>',
+        )
+
+        result = scrape_x_evidence(profile, client=client, include_posts=False)
+
+        self.assertEqual(result["x_profile"]["followers_count"], 17)
+
+    def test_post_extracts_explicit_view_count(self):
+        url = "https://x.com/example/status/123"
+        client = Mock()
+        client.get.return_value = _response(
+            url, _viewed_post_html("123", 1_234)
+        )
+
+        result = scrape_x_evidence(url, client=client)
+
+        self.assertEqual(result["posts"][0]["views_count"], 1234)
+        self.assertEqual(result["posts"][0]["views_count_status"], "available")
 
     def test_missing_malformed_and_inaccessible_content_is_unavailable(self):
         cases = (

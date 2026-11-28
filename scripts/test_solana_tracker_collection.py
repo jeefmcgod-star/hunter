@@ -13,13 +13,14 @@ from app.db import (
     initialize_callout_schema,
     initialize_pumpportal_schema,
 )
+from app.pumpportal import PumpPortalMigrationWorker
 from app.providers.solana_tracker import SolanaTrackerError
 from app.solana_tracker_collection import (
     CALLOUT_WATCH_INTERVAL_SECONDS,
     MAX_CALLOUT_WATCH_TOKEN_INFO_ATTEMPTS_PER_MINT,
-    MAX_MIGRATION_POOL_STATS_FAILURES,
-    RUGCHECK_RECHECK_SECONDS,
     SolanaTrackerCollectionWorker,
+    _apply_authoritative_h24_stats,
+    _solana_tracker_pool,
     _search_fee_result,
     _token_authority_evidence,
     _token_profile_metadata,
@@ -94,90 +95,69 @@ class FakeSolanaTrackerClient:
             raise self.token_info_error
         return self.token_info_payload
 
-    def search_tokens(self, query, *, max_fees_total=None, limit=100):
-        self.calls.append(("search", query, max_fees_total, limit))
-        return self.search_payload
-
     def get_pool_stats(self, mint, pool_id):
         self.calls.append(("pool_stats", mint, pool_id))
         if self.pool_stats_error is not None:
             raise self.pool_stats_error
         return self.pool_stats_payload
 
-
-
-
+    def search_tokens(self, query, *, max_fees_total=None, limit=100):
+        self.calls.append(("search", query, max_fees_total, limit))
+        return self.search_payload
 
 class SolanaTrackerCollectionTests(unittest.TestCase):
-    def test_premigration_search_fee_floor_is_inclusive_at_2_5_sol(self):
-        mint = "TrackedMint"
-        passed, total, _ = _search_fee_result(
-            {"data": [{"mint": mint, "fees": {"total": 2.5}}]},
-            mint,
-            minimum_fees_sol=2.5,
-        )
-        rejected, rejected_total, _ = _search_fee_result(
-            {"data": [{"mint": mint, "fees": {"total": 2.499}}]},
-            mint,
-            minimum_fees_sol=2.5,
-        )
-
-        self.assertEqual((passed, total), ("passed", 2.5))
-        self.assertEqual((rejected, rejected_total), ("rejected", 2.499))
 
     def test_callout_watch_does_not_spend_solana_tracker_requests(self):
         self.assertEqual(CALLOUT_WATCH_INTERVAL_SECONDS, 60 * 60)
         self.assertEqual(MAX_CALLOUT_WATCH_TOKEN_INFO_ATTEMPTS_PER_MINT, 0)
 
-    def test_unsupported_pre_migration_cluster_evidence_is_not_required(self):
-        with (
-            patch(
-                "app.callouts._rug_risk_gate",
-                return_value={"status": "PASS"},
-            ),
-            patch(
-                "app.callouts._premigration_single_cluster_gate",
-                return_value={
-                    "status": "UNSUPPORTED",
-                    "reason": "rugcheck_cluster_share_schema_not_verified",
+
+
+    def test_exact_pool_h24_stats_override_token_info_aggregates(self):
+        market_pair = {
+            "volume": {"h24": 169289.16},
+            "txns": {"h24": {"buys": 2045, "sells": 1846}},
+            "_provider_stats": {"24h": {"volume": {"total": 169289.16}}},
+        }
+        stats = {
+            "24h": {
+                "volume": {"total": 7618.763498461161},
+                "buys": 77,
+                "sells": 78,
+            }
+        }
+
+        normalized = _apply_authoritative_h24_stats(market_pair, stats)
+
+        self.assertEqual(
+            normalized["volume"]["h24"], 7618.763498461161
+        )
+        self.assertEqual(
+            normalized["txns"]["h24"],
+            {"buys": 77, "sells": 78, "total": 155},
+        )
+        self.assertEqual(normalized["_provider_stats"], stats)
+
+    def test_migration_pool_falls_back_to_unique_positive_liquidity_pool(self):
+        payload = {
+            "token": {"mint": "mint-1"},
+            "pools": [
+                {
+                    "poolId": "11111111111111111111111111111111",
+                    "tokenAddress": "mint-1",
+                    "market": "meteora-dlmm",
+                    "liquidity": {"usd": 1928.0},
                 },
-            ),
-        ):
-            gate = callouts._premigration_rug_gate(
-                None, {"mint": "mint-1", "ts": "2026-01-01T00:00:00+00:00"}
-            )
-
-        self.assertEqual(gate["status"], "PASS")
-        self.assertEqual(
-            gate["single_cluster_concentration_gate"]["status"],
-            "NOT_REQUIRED",
-        )
-        self.assertEqual(
-            gate["single_cluster_concentration_gate"]["evidence_status"],
-            "UNSUPPORTED",
-        )
-        self.assertEqual(
-            gate["single_cluster_concentration_gate"]["evidence_reason"],
-            "rugcheck_cluster_share_schema_not_verified",
-        )
-
-    def test_pre_migration_hard_rugcheck_fail_is_not_relaxed(self):
-        with patch(
-            "app.callouts._rug_risk_gate",
-            return_value={
-                "status": "FAIL",
-                "reasons": ["rugcheck_reports_danger_level_risks"],
-            },
-        ) as risk_gate:
-            gate = callouts._premigration_rug_gate(
-                None, {"mint": "mint-1", "ts": "2026-01-01T00:00:00+00:00"}
-            )
-
-        self.assertEqual(gate["status"], "FAIL")
-        risk_gate.assert_called_once()
-
-    def test_migration_market_data_uses_one_request_per_endpoint(self):
-        self.assertEqual(MAX_MIGRATION_POOL_STATS_FAILURES, 1)
+                {
+                    "poolId": "So11111111111111111111111111111111111111112",
+                    "tokenAddress": "mint-1",
+                    "market": "pumpfun",
+                    "liquidity": {"usd": 0},
+                },
+            ],
+        }
+        pool = _solana_tracker_pool(payload, "mint-1", "pump-amm")
+        self.assertEqual(pool["poolId"], "11111111111111111111111111111111")
 
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -255,7 +235,7 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
 
     def _insert_migration_job(
         self, connection, event_id, *, mint=None, received_at=None,
-        pool="pump-amm",
+        pool="pump-amm", holder_status="complete",
     ):
         mint = mint or self.mint
         received_at = received_at or self.now
@@ -277,570 +257,23 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         )
         connection.execute(
             """INSERT INTO migration_enrichment_jobs
-            (event_id,mint,pool,event_received_at,created_at,updated_at)
-            VALUES (?,?,?,?,?,?)""",
+            (event_id,mint,pool,event_received_at,holder_status,
+             created_at,updated_at)
+            VALUES (?,?,?,?,?,?,?)""",
             (
-                event_id, mint, pool, received_at.isoformat(),
+                event_id, mint, pool, received_at.isoformat(), holder_status,
                 received_at.isoformat(), received_at.isoformat(),
             ),
         )
 
-    def _insert_premigration_job(
-        self, connection, event_id="create-signature", *,
-        mint=None, received_at=None,
-    ):
-        mint = mint or self.mint
-        received_at = (received_at or self.now).isoformat()
-        connection.execute(
-            """INSERT INTO pumpportal_token_creation_event_inbox
-            (event_id,mint,received_at,event_json,processing_status)
-            VALUES (?,?,?,?, 'candidate_saved')""",
-            (
-                event_id,
-                mint,
-                received_at,
-                json.dumps({
-                    "txType": "create",
-                    "mint": mint,
-                    "signature": event_id,
-                }),
-            ),
-        )
-        connection.execute(
-            """INSERT INTO migration_enrichment_jobs
-            (event_id,mint,event_received_at,search_status,search_fee_total,
-             search_data_received_at,created_at,updated_at)
-            VALUES (?,?,?,'complete',2.5,?,?,?)""",
-            (
-                f"pre:{event_id}",
-                mint,
-                received_at,
-                received_at,
-                received_at,
-                received_at,
-            ),
-        )
-        connection.execute(
-            """INSERT INTO pumpportal_curve_tracking
-            (mint,created_at,updated_at)
-            VALUES (?,?,?)""",
-            (mint, received_at, received_at),
-        )
 
-    def test_premigration_token_info_rejects_below_market_or_liquidity_floor(self):
-        pair = {
-            "pairAddress": "pre-pool",
-            "baseToken": {"address": self.mint},
-            "marketCap": 7_999,
-            "priceUsd": 0.01,
-            "liquidity": {"usd": 9_000},
-        }
-        connection = connect(self.db_path)
-        self._insert_premigration_job(connection)
-        connection.commit()
-        connection.close()
 
-        with (
-            patch(
-                "app.callouts._premigration_rug_gate",
-                return_value={"status": "PASS"},
-            ),
-            patch(
-                "app.callouts._premigration_token_age_gate",
-                return_value={"status": "PASS"},
-            ),
-            patch(
-                "app.solana_tracker_collection._solana_tracker_market_pair",
-                return_value=pair,
-            ),
-            patch(
-                "app.collector.write_snapshot",
-                return_value=(999, "pre-pool", True),
-            ),
-            patch(
-                "app.solana_tracker_collection.enqueue_latest_callout_recheck"
-            ),
-        ):
-            failures, requested = self.worker._request_premigration_token_info(
-                [{
-                    "event_id": "pre:create-signature",
-                    "creation_event_id": "create-signature",
-                    "mint": self.mint,
-                    "premigration_pending": True,
-                }],
-                self.now,
-            )
 
-        connection = connect(self.db_path)
-        try:
-            statuses = connection.execute(
-                """SELECT fee_status,dex_status
-                FROM migration_enrichment_jobs
-                WHERE event_id='pre:create-signature'"""
-            ).fetchone()
-        finally:
-            connection.close()
-        self.assertEqual((failures, requested), (1, 0))
-        self.assertEqual(statuses, ("rejected", "rejected"))
-        self.assertFalse(any(
-            call[0] == "pool_stats" for call in self.api.calls
-        ))
 
-    def test_premigration_token_info_accepts_market_and_liquidity_floors(self):
-        pair = {
-            "pairAddress": "pre-pool",
-            "baseToken": {"address": self.mint},
-            "marketCap": 8_000,
-            "priceUsd": 0.01,
-            "liquidity": {"usd": 9_000},
-        }
-        connection = connect(self.db_path)
-        self._insert_premigration_job(connection)
-        connection.commit()
-        connection.close()
 
-        with (
-            patch(
-                "app.callouts._premigration_rug_gate",
-                return_value={"status": "PASS"},
-            ),
-            patch(
-                "app.callouts._premigration_token_age_gate",
-                return_value={"status": "PASS"},
-            ),
-            patch(
-                "app.solana_tracker_collection._solana_tracker_market_pair",
-                return_value=pair,
-            ),
-            patch(
-                "app.collector.write_snapshot",
-                return_value=(999, "pre-pool", True),
-            ),
-            patch(
-                "app.solana_tracker_collection.enqueue_latest_callout_recheck"
-            ),
-        ):
-            failures, requested = self.worker._request_premigration_token_info(
-                [{
-                    "event_id": "pre:create-signature",
-                    "creation_event_id": "create-signature",
-                    "mint": self.mint,
-                    "premigration_pending": True,
-                }],
-                self.now,
-            )
 
-        self.assertEqual((failures, requested), (0, 1))
-        self.assertEqual(
-            [call[0] for call in self.api.calls],
-            ["token_info", "pool_stats"],
-        )
 
-    def test_premigration_search_defers_until_required_evidence_is_ready(self):
-        connection = connect(self.db_path)
-        self._insert_premigration_job(connection)
-        connection.execute(
-            """UPDATE migration_enrichment_jobs
-            SET search_status='pending',search_fee_total=NULL,
-                search_data_received_at=NULL
-            WHERE event_id='pre:create-signature'"""
-        )
-        connection.commit()
-        connection.close()
 
-        with (
-            patch(
-                "app.callouts._premigration_rug_gate",
-                return_value={"status": "PASS"},
-            ),
-            patch(
-                "app.callouts._premigration_token_age_gate",
-                return_value={
-                    "status": "UNSUPPORTED",
-                    "reason": "verified_exact_mint_creation_time_missing",
-                },
-            ),
-        ):
-            requested = self.worker._request_premigration_search(
-                [{
-                    "event_id": "pre:create-signature",
-                    "mint": self.mint,
-                    "search_pending": True,
-                }],
-                self.now,
-            )
-
-        connection = connect(self.db_path)
-        try:
-            row = connection.execute(
-                """SELECT search_status,search_next_attempt_at,
-                          search_last_error,fee_status,dex_status,holder_status
-                FROM migration_enrichment_jobs
-                WHERE event_id='pre:create-signature'"""
-            ).fetchone()
-        finally:
-            connection.close()
-        self.assertEqual(requested, 0)
-        self.assertEqual(row[0], "pending")
-        self.assertGreater(
-            datetime.fromisoformat(row[1]),
-            self.now,
-        )
-        self.assertIn("verified_exact_mint_creation_time_missing", row[2])
-        self.assertEqual(tuple(row[3:]), ("pending", "pending", "pending"))
-        self.assertEqual(self.api.calls, [])
-
-    def test_premigration_search_retries_after_creation_time_is_verified(self):
-        connection = connect(self.db_path)
-        self._insert_premigration_job(connection)
-        connection.execute(
-            """UPDATE migration_enrichment_jobs SET search_status='pending'
-            WHERE event_id='pre:create-signature'"""
-        )
-        connection.commit()
-        connection.close()
-
-        with (
-            patch(
-                "app.callouts._premigration_rug_gate",
-                return_value={"status": "PASS"},
-            ),
-            patch(
-                "app.callouts._premigration_token_age_gate",
-                side_effect=[
-                    {
-                        "status": "UNSUPPORTED",
-                        "reason": "verified_exact_mint_creation_time_missing",
-                    },
-                    {"status": "PASS"},
-                ],
-            ),
-        ):
-            requested = self.worker._request_premigration_search(
-                [{
-                    "event_id": "pre:create-signature",
-                    "mint": self.mint,
-                    "search_pending": True,
-                }],
-                self.now,
-            )
-
-        connection = connect(self.db_path)
-        try:
-            connection.execute(
-                """UPDATE migration_enrichment_jobs
-                SET search_next_attempt_at=?
-                WHERE event_id='pre:create-signature'""",
-                (self.now.isoformat(),),
-            )
-            connection.commit()
-        finally:
-            connection.close()
-
-        with (
-            patch(
-                "app.callouts._premigration_rug_gate",
-                return_value={"status": "PASS"},
-            ),
-            patch(
-                "app.callouts._premigration_token_age_gate",
-                return_value={"status": "PASS"},
-            ),
-        ):
-            retry_requested = self.worker._request_premigration_search(
-                [{
-                    "event_id": "pre:create-signature",
-                    "mint": self.mint,
-                    "search_pending": True,
-                }],
-                self.now,
-            )
-
-        connection = connect(self.db_path)
-        try:
-            row = connection.execute(
-                """SELECT search_status,search_next_attempt_at,
-                          fee_status,dex_status,holder_status
-                FROM migration_enrichment_jobs
-                WHERE event_id='pre:create-signature'"""
-            ).fetchone()
-        finally:
-            connection.close()
-        self.assertEqual(requested, 0)
-        self.assertEqual(retry_requested, 1)
-        self.assertEqual(
-            row,
-            (
-                "complete", None, "pending", "pending", "pending",
-            ),
-        )
-        self.assertEqual(self.api.calls[0][0], "search")
-
-    def test_restores_recent_jobs_rejected_before_creation_time_was_verified(self):
-        connection = connect(self.db_path)
-        eligible_mint = self.mint
-        stale_mint = "mint-stale"
-        migrated_mint = "mint-migrated"
-        self._insert_premigration_job(
-            connection, "eligible-create", mint=eligible_mint
-        )
-        self._insert_premigration_job(
-            connection,
-            "stale-create",
-            mint=stale_mint,
-            received_at=self.now - timedelta(minutes=61),
-        )
-        self._insert_premigration_job(
-            connection, "migrated-create", mint=migrated_mint
-        )
-        connection.execute(
-            "UPDATE pumpportal_curve_tracking SET migration_seen=1 WHERE mint=?",
-            (migrated_mint,),
-        )
-        for mint, block_time in (
-            (eligible_mint, self.now - timedelta(minutes=5)),
-            (stale_mint, self.now - timedelta(minutes=61)),
-            (migrated_mint, self.now - timedelta(minutes=5)),
-        ):
-            connection.execute(
-                """INSERT INTO mint_creation_observations
-                (mint,signature,observed_at,block_time,verification_status,
-                 evidence_json)
-                VALUES (?,?,?,?,'verified','{}')""",
-                (
-                    mint, f"verified-{mint}", self.now.isoformat(),
-                    block_time.isoformat(),
-                ),
-            )
-        connection.execute(
-            """UPDATE migration_enrichment_jobs
-            SET search_status='rejected',search_attempt_count=0,
-                search_first_request_at=NULL,
-                search_last_error=
-                    'premigration_rugcheck_unsupported:'
-                    || 'verified_exact_mint_creation_time_missing',
-                fee_status='skipped_eligibility',
-                dex_status='skipped_eligibility',
-                holder_status='skipped_eligibility'
-            WHERE event_id IN ('pre:eligible-create',
-                               'pre:stale-create',
-                               'pre:migrated-create')"""
-        )
-        connection.commit()
-        connection.close()
-
-        restored = self.worker._restore_verified_premigration_jobs(self.now)
-
-        connection = connect(self.db_path)
-        try:
-            statuses = connection.execute(
-                """SELECT event_id,search_status,fee_status,dex_status,
-                          holder_status
-                FROM migration_enrichment_jobs
-                WHERE event_id IN ('pre:eligible-create',
-                                   'pre:stale-create',
-                                   'pre:migrated-create')
-                ORDER BY event_id"""
-            ).fetchall()
-        finally:
-            connection.close()
-
-        self.assertEqual(restored, 1)
-        self.assertEqual(
-            [tuple(row) for row in statuses],
-            [
-                (
-                    "pre:eligible-create", "pending", "pending", "pending",
-                    "pending",
-                ),
-                (
-                    "pre:migrated-create", "rejected",
-                    "skipped_eligibility", "skipped_eligibility",
-                    "skipped_eligibility",
-                ),
-                (
-                    "pre:stale-create", "rejected",
-                    "skipped_eligibility", "skipped_eligibility",
-                    "skipped_eligibility",
-                ),
-            ],
-        )
-
-    def test_premigration_search_discards_failed_candidates_and_keeps_scanning(self):
-        connection = connect(self.db_path)
-        self._insert_premigration_job(connection)
-        second_event_id = "create-signature-2"
-        received_at = self.now.isoformat()
-        connection.execute(
-            """INSERT INTO pumpportal_token_creation_event_inbox
-            (event_id,mint,received_at,event_json,processing_status)
-            VALUES (?,?,?,?,'candidate_saved')""",
-            (
-                second_event_id, self.mint, received_at,
-                json.dumps({
-                    "txType": "create",
-                    "mint": self.mint,
-                    "signature": second_event_id,
-                }),
-            ),
-        )
-        connection.execute(
-            """INSERT INTO migration_enrichment_jobs
-            (event_id,mint,event_received_at,search_status,created_at,updated_at)
-            VALUES (?,?,?,'pending',?,?)""",
-            (
-                f"pre:{second_event_id}", self.mint, received_at,
-                received_at, received_at,
-            ),
-        )
-        connection.execute(
-            """UPDATE migration_enrichment_jobs
-            SET search_status='pending',search_fee_total=NULL,
-                search_data_received_at=NULL
-            WHERE event_id='pre:create-signature'"""
-        )
-        connection.commit()
-        connection.close()
-
-        with (
-            patch(
-                "app.callouts._premigration_rug_gate",
-                side_effect=[
-                    {
-                        "status": "FAIL",
-                        "reasons": ["rugcheck_reports_danger_level_risks"],
-                    },
-                    {"status": "PASS"},
-                ],
-            ),
-            patch(
-                "app.callouts._premigration_token_age_gate",
-                return_value={"status": "PASS"},
-            ),
-        ):
-            requested = self.worker._request_premigration_search(
-                [
-                    {
-                        "event_id": "pre:create-signature",
-                        "mint": self.mint,
-                        "search_pending": True,
-                    },
-                    {
-                        "event_id": f"pre:{second_event_id}",
-                        "mint": self.mint,
-                        "search_pending": True,
-                    },
-                ],
-                self.now,
-            )
-
-        connection = connect(self.db_path)
-        try:
-            statuses = connection.execute(
-                """SELECT event_id,search_status
-                FROM migration_enrichment_jobs
-                WHERE event_id IN ('pre:create-signature',
-                                   'pre:create-signature-2')
-                ORDER BY event_id"""
-            ).fetchall()
-        finally:
-            connection.close()
-        self.assertEqual(requested, 1)
-        self.assertEqual(
-            [tuple(row) for row in statuses],
-            [
-                ("pre:create-signature", "rejected"),
-                ("pre:create-signature-2", "complete"),
-            ],
-        )
-        self.assertEqual(
-            [call[0] for call in self.api.calls],
-            ["search"],
-        )
-
-    def test_premigration_jobs_are_terminal_after_migration(self):
-        connection = connect(self.db_path)
-        self._insert_premigration_job(connection)
-        connection.execute(
-            """UPDATE pumpportal_curve_tracking SET migration_seen=1
-            WHERE mint=?""",
-            (self.mint,),
-        )
-        connection.commit()
-        connection.close()
-
-        count = self.worker._expire_premigration_jobs(self.now)
-
-        connection = connect(self.db_path)
-        try:
-            row = connection.execute(
-                """SELECT search_status,fee_status,dex_status,holder_status,
-                          search_next_attempt_at,fee_next_attempt_at,
-                          dex_next_attempt_at,holder_next_attempt_at
-                FROM migration_enrichment_jobs
-                WHERE event_id='pre:create-signature'"""
-            ).fetchone()
-        finally:
-            connection.close()
-        self.assertEqual(count, 1)
-        self.assertEqual(
-            row,
-            (
-                "complete", "skipped_eligibility", "skipped_eligibility",
-                "skipped_eligibility", None, None, None, None,
-            ),
-        )
-
-    def test_premigration_retries_do_not_starve_newer_creation_events(self):
-        connection = connect(self.db_path)
-        self._insert_premigration_job(connection)
-        second_received_at = (self.now - timedelta(seconds=5)).isoformat()
-        connection.execute(
-            """INSERT INTO pumpportal_token_creation_event_inbox
-            (event_id,mint,received_at,event_json,processing_status)
-            VALUES ('create-signature-2',?,?,?,'candidate_saved')""",
-            (
-                self.mint,
-                second_received_at,
-                json.dumps({
-                    "txType": "create",
-                    "mint": self.mint,
-                    "signature": "create-signature-2",
-                }),
-            ),
-        )
-        connection.execute(
-            """INSERT INTO migration_enrichment_jobs
-            (event_id,mint,event_received_at,search_status,created_at,updated_at)
-            VALUES ('pre:create-signature-2',?,?,'pending',?,?)""",
-            (
-                self.mint,
-                second_received_at,
-                second_received_at,
-                second_received_at,
-            ),
-        )
-        connection.execute(
-            """UPDATE migration_enrichment_jobs
-            SET search_status='pending',search_next_attempt_at=?,
-                updated_at=?
-            WHERE event_id='pre:create-signature'""",
-            (
-                (self.now + timedelta(seconds=5)).isoformat(),
-                self.now.isoformat(),
-            ),
-        )
-        connection.commit()
-
-        due = self.worker._eligible_premigration_tokens(
-            connection, self.now + timedelta(seconds=5)
-        )
-
-        connection.close()
-        self.assertEqual(
-            [token["event_id"] for token in due],
-            ["pre:create-signature-2"],
-        )
 
     def test_collects_only_token_info_for_eligible_migrated_tokens(self):
         connection = connect(self.db_path)
@@ -853,10 +286,6 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
             result,
             {
                 "eligible_tokens": 1,
-                "premigration_eligible_tokens": 0,
-                "premigration_search_requests": 0,
-                "premigration_token_info_requests": 0,
-                "premigration_token_info_failures": 0,
                 "discovery_requests": 0,
                 "discovery_status": "disabled",
                 "discovery_records": 0,
@@ -917,6 +346,135 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
             datetime.fromisoformat(scheduled[1]).year, 9999
         )
 
+    def test_existing_noncanonical_migration_job_is_never_selected(self):
+        connection = connect(self.db_path)
+        canonical_id = "event-canonical"
+        duplicate_id = "event-coalesced"
+        self._insert_migration_job(connection, canonical_id)
+        connection.execute(
+            """UPDATE pumpportal_migration_event_inbox
+            SET processing_status='rejected_eligibility'
+            WHERE event_id=?""",
+            (canonical_id,),
+        )
+        duplicate_event = {
+            "txType": "migrate",
+            "mint": self.mint,
+            "signature": "coalesced-signature",
+            "pool": "pump-amm",
+        }
+        duplicate_received_at = (self.now + timedelta(seconds=1)).isoformat()
+        connection.execute(
+            """INSERT INTO pumpportal_migration_event_inbox
+            (event_id,signature,mint,pool,received_at,event_json,
+             processing_status,processing_error)
+            VALUES (?,?,?,?,?,?,'pending',?)""",
+            (
+                duplicate_id, duplicate_event["signature"], self.mint,
+                duplicate_event["pool"], duplicate_received_at,
+                json.dumps(duplicate_event),
+                f"duplicate_of:{canonical_id}",
+            ),
+        )
+        connection.execute(
+            """INSERT INTO migration_enrichment_jobs
+            (event_id,mint,pool,event_received_at,created_at,updated_at,
+             holder_status)
+            VALUES (?,?,?,?,?,?,'complete')""",
+            (
+                duplicate_id, self.mint, duplicate_event["pool"],
+                duplicate_received_at, duplicate_received_at,
+                duplicate_received_at,
+            ),
+        )
+        connection.commit()
+
+        self.worker._eligible_tokens(connection, self.now)
+        status = connection.execute(
+            """SELECT processing_status FROM pumpportal_migration_event_inbox
+            WHERE event_id=?""",
+            (duplicate_id,),
+        ).fetchone()[0]
+        self.assertEqual(status, "pending")
+        self.assertEqual(
+            connection.execute(
+                """SELECT COUNT(*) FROM migration_enrichment_jobs
+                WHERE event_id=?""",
+                (duplicate_id,),
+            ).fetchone()[0],
+            1,
+        )
+        eligible = self.worker._eligible_tokens(connection, self.now)
+        connection.close()
+        self.assertEqual(eligible, [])
+
+    def test_duplicate_migration_signatures_make_one_provider_request_sequence(self):
+        mint = "So11111111111111111111111111111111111111112"
+        connection = connect(self.db_path)
+        initialize_pumpportal_schema(connection)
+        connection.execute(
+            """INSERT INTO candidates
+            (mint,first_seen_at,last_pool_seen_at) VALUES (?,?,?)""",
+            (mint, self.now.isoformat(), self.now.isoformat()),
+        )
+        connection.execute(
+            """INSERT INTO snapshots
+            (mint,ts,market_source_ts,found,pair_address,market_cap_usd,
+             has_social,pairing_status,target_token_mint)
+            VALUES (?,?,?,1,'pump-amm',25000,1,'verified_exact_mint',?)""",
+            (mint, self.now.isoformat(), self.now.isoformat(), mint),
+        )
+        connection.commit()
+
+        writer = PumpPortalMigrationWorker(
+            db_path=self.db_path, api_key="test-key"
+        )
+        received_at = self.now.isoformat()
+        self.assertTrue(writer._persist_event(
+            connection,
+            {
+                "txType": "migrate",
+                "mint": mint,
+                "signature": "pumpportal-signature",
+                "pool": "pump-amm",
+            },
+            received_at=received_at,
+            source="pumpportal",
+        ))
+        self.assertTrue(writer._persist_event(
+            connection,
+            {
+                "txType": "migrate",
+                "mint": mint,
+                "signature": "rpc-signature",
+                "pool": "pump-amm",
+            },
+            received_at=(self.now + timedelta(seconds=2)).isoformat(),
+            source="solana_tracker_rpc",
+        ))
+        connection.execute(
+            """UPDATE migration_enrichment_jobs SET holder_status='complete'
+            WHERE mint=?""",
+            (mint,),
+        )
+        connection.commit()
+        connection.close()
+
+        self.api.search_payload = {
+            "status": "success",
+            "data": [{"mint": mint, "fees": {"total": 3.0}}],
+        }
+        self.api.token_info_payload["token"]["mint"] = mint
+        self.api.token_info_payload["pools"][0]["tokenAddress"] = mint
+        result = self.worker.collect_once(now=self.now)
+
+        self.assertEqual(result["search_requests"], 1)
+        self.assertEqual(result["token_info_requests"], 1)
+        self.assertEqual(
+            [call[0] for call in self.api.calls],
+            ["search", "token_info"],
+        )
+
     def test_exact_pumpswap_recovery_is_eligible_for_fee_observation(self):
         connection = connect(self.db_path)
         evidence = {
@@ -944,6 +502,7 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
             "DELETE FROM pumpportal_migration_event_inbox WHERE mint=?",
             (self.mint,),
         )
+        connection.commit()
         eligible = self.worker._eligible_tokens(connection, self.now)
         connection.close()
         self.assertEqual(eligible, [])
@@ -1177,7 +736,7 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         self.assertEqual(result["token_info_requests"], 0)
         self.assertEqual(self.api.calls, [])
 
-    def test_failed_migration_request_remains_queued_for_retry(self):
+    def test_failed_migration_request_is_recorded_without_repeating_token_info(self):
         connection = connect(self.db_path)
         self._insert_migration_job(connection, "event-retry")
         connection.commit()
@@ -1188,9 +747,9 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         later = self.worker.collect_once(now=self.now + timedelta(days=2))
 
         self.assertEqual(first["token_info_failures"], 1)
-        self.assertEqual(later["token_info_requests"], 1)
+        self.assertEqual(later["token_info_requests"], 0)
         self.assertEqual(
-            [call[0] for call in self.api.calls].count("token_info"), 2
+            [call[0] for call in self.api.calls].count("token_info"), 1
         )
         connection = sqlite3.connect(self.db_path)
         statuses = connection.execute(
@@ -1198,9 +757,9 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
             ORDER BY id"""
         ).fetchall()
         connection.close()
-        self.assertEqual(statuses, [("failed",), ("success",)])
+        self.assertEqual(statuses, [("failed",)])
 
-    def test_market_stats_failure_keeps_fee_result_and_retries(self):
+    def test_incomplete_h24_stats_fall_back_without_retrying_token_info(self):
         self.api.token_info_payload["pools"] = [{
             "poolId": "11111111111111111111111111111111",
             "tokenAddress": self.mint,
@@ -1209,9 +768,8 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
             "price": {"usd": 0.01},
             "marketCap": {"usd": 25_000},
             "tokenSupply": 1000000,
-            "liquidity": {"usd": 10000},
+            "liquidity": {"usd": 20000},
         }]
-        self.api.pool_stats_error = SolanaTrackerError("temporary stats failure")
         connection = connect(self.db_path)
         self._insert_migration_job(connection, "event-1")
         connection.commit()
@@ -1232,17 +790,24 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
 
         self.assertEqual(result["token_info_failures"], 0)
         self.assertEqual(observation, ("success", "failed"))
-        self.assertEqual(job[:3], ("complete", "pending", 1))
-        self.assertIsNotNone(job[3])
-        self.assertIn("temporary stats failure", job[4])
+        self.assertEqual(job[:3], ("complete", "failed", 1))
+        self.assertIsNone(job[3])
+        self.assertIn("pool-stats response lacked required 24h buy/sell counts", job[4])
 
         self.assertEqual(
-            [call[0] for call in self.api.calls].count("pool_stats"), 1
+            [call[0] for call in self.api.calls].count("token_info"), 1
+        )
+        self.assertIn(
+            ("pool_stats", self.mint, "11111111111111111111111111111111"),
+            self.api.calls,
         )
 
     def test_migration_stats_are_skipped_when_token_info_fee_gate_fails(self):
         pool_id = "11111111111111111111111111111111"
-        self.api.token_info_payload["risk"]["fees"]["total"] = 0.1
+        self.api.search_payload = {
+            "status": "success",
+            "data": [{"mint": self.mint, "fees": {"total": 0.1}}],
+        }
         self.api.token_info_payload["pools"] = [{
             "poolId": pool_id,
             "tokenAddress": self.mint,
@@ -1253,9 +818,6 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
             "marketCap": {"usd": 10_000},
             "liquidity": {"usd": 10_000},
         }]
-        self.api.pool_stats_payload = {
-            "24h": {"buys": 60, "sells": 40, "volume": {"total": 500}},
-        }
         connection = connect(self.db_path)
         self._insert_migration_job(connection, "event-fee-fail")
         connection.commit()
@@ -1264,7 +826,7 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         result = self.worker.collect_once(now=self.now)
 
         self.assertEqual(result["token_info_failures"], 0)
-        self.assertNotIn(("pool_stats", self.mint, pool_id), self.api.calls)
+        self.assertEqual(result["token_info_requests"], 0)
         connection = sqlite3.connect(self.db_path)
         observation = connection.execute(
             """SELECT market_stats_status FROM
@@ -1280,13 +842,15 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
             (self.mint,),
         ).fetchone()
         connection.close()
-        self.assertEqual(observation, ("skipped_preeligibility",))
-        self.assertEqual(job, ("skipped_ineligible",))
+        self.assertIsNone(observation)
+        self.assertEqual(job, ("skipped_fee_minimum",))
         self.assertEqual(snapshot, (None, None, None))
 
-    def test_migration_waits_for_rugcheck_pass_before_tracker_request(self):
+    def test_migration_waits_for_initial_rugcheck_without_retry_scheduling(self):
         connection = connect(self.db_path)
-        self._insert_migration_job(connection, "event-rugcheck-pending")
+        self._insert_migration_job(
+            connection, "event-rugcheck-pending", holder_status="pending"
+        )
         connection.commit()
         connection.close()
 
@@ -1307,18 +871,44 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         ).fetchone()
         connection.close()
         self.assertEqual(job[0], "pending")
-        self.assertIsNotNone(job[1])
-        retry_at = datetime.fromisoformat(job[1])
-        self.assertLessEqual(
-            retry_at,
-            self.now + timedelta(seconds=RUGCHECK_RECHECK_SECONDS + 1),
-        )
-        self.assertGreaterEqual(
-            retry_at,
-            self.now + timedelta(seconds=RUGCHECK_RECHECK_SECONDS - 1),
-        )
+        self.assertIsNone(job[1])
         self.assertEqual(job[2], "pending")
-        self.assertIsNotNone(job[3])
+        self.assertIsNone(job[3])
+
+    def test_migration_search_resumes_when_initial_rugcheck_finishes(self):
+        connection = connect(self.db_path)
+        self._insert_migration_job(
+            connection, "event-rugcheck-refresh", holder_status="pending"
+        )
+        connection.commit()
+        connection.close()
+
+        with patch(
+            "app.callouts._rug_risk_gate",
+            return_value={"status": "UNSUPPORTED", "reason": "not_observed"},
+        ):
+            first_result = self.worker.collect_once(now=self.now)
+
+        self.assertEqual(first_result["search_requests"], 0)
+        connection = sqlite3.connect(self.db_path)
+        connection.execute(
+            """UPDATE migration_enrichment_jobs SET holder_status='complete'
+            WHERE event_id='event-rugcheck-refresh'"""
+        )
+        connection.commit()
+        connection.close()
+        with patch(
+            "app.callouts._rug_risk_gate",
+            return_value={"status": "PASS"},
+        ):
+            retry_result = self.worker.collect_once(
+                now=self.now + timedelta(seconds=3)
+            )
+
+        self.assertEqual(retry_result["search_requests"], 1)
+        self.assertEqual(
+            [call[0] for call in self.api.calls].count("search"), 1
+        )
 
     def test_rugcheck_rejection_closes_search_and_migration_event(self):
         connection = connect(self.db_path)
@@ -1357,6 +947,26 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         self.assertEqual(event[0], "rejected_rugcheck")
         self.assertIn("danger_risk_present", event[1])
 
+    def test_migration_rugcheck_context_uses_only_associated_snapshot_pool(self):
+        connection = connect(self.db_path)
+        connection.row_factory = sqlite3.Row
+        self._insert_migration_job(connection, "event-matched-pool")
+        connection.execute(
+            """UPDATE pumpportal_migration_event_inbox
+            SET matched_snapshot_id=? WHERE event_id=?""",
+            (self.snapshot_id, "event-matched-pool"),
+        )
+
+        snapshot = self.worker._migration_rug_snapshot(
+            connection,
+            {"event_id": "event-matched-pool", "mint": self.mint},
+            self.now,
+        )
+
+        self.assertEqual(snapshot["pair_address"], "pool-1")
+        self.assertEqual(snapshot["mint"], self.mint)
+        connection.close()
+
     def test_rugcheck_defer_does_not_starve_later_migration(self):
         connection = connect(self.db_path)
         self._insert_migration_job(
@@ -1384,6 +994,157 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
             self.worker.collect_once(now=self.now + timedelta(seconds=3))
 
         self.assertEqual(gated_mints, ["mint-older", "mint-newer"])
+
+    def test_unattempted_migration_search_precedes_repeated_rugcheck_retries(self):
+        connection = connect(self.db_path)
+        for event_id, mint, seconds_ago, attempts in (
+            ("event-stale-1", "mint-stale-1", 180, 225),
+            ("event-stale-2", "mint-stale-2", 120, 160),
+        ):
+            received_at = self.now - timedelta(seconds=seconds_ago)
+            self._insert_migration_job(
+                connection, event_id, mint=mint, received_at=received_at
+            )
+            connection.execute(
+                """UPDATE migration_enrichment_jobs
+                SET search_last_error='holder_concentration_coverage_incomplete',
+                    search_next_attempt_at=?,holder_attempt_count=?
+                WHERE event_id=?""",
+                (self.now.isoformat(), attempts, event_id),
+            )
+        self._insert_migration_job(
+            connection,
+            "event-new",
+            mint="mint-new",
+            received_at=self.now - timedelta(seconds=60),
+        )
+        connection.commit()
+        connection.close()
+
+        gated_mints = []
+
+        def rugcheck_gate(_connection, snapshot):
+            gated_mints.append(snapshot["mint"])
+            return {"status": "PASS"}
+
+        with patch("app.callouts._rug_risk_gate", side_effect=rugcheck_gate):
+            result = self.worker.collect_once(now=self.now)
+
+        self.assertEqual(result["search_requests"], 1)
+        self.assertEqual(gated_mints, ["mint-new"])
+        self.assertEqual(self.api.calls[0][0:2], ("search", "mint-new"))
+
+    def test_creator_history_rugcheck_rejection_is_reactivated_only(self):
+        connection = connect(self.db_path)
+        self._insert_migration_job(connection, "event-creator-history")
+        connection.execute(
+            """UPDATE migration_enrichment_jobs
+            SET search_status='rejected',
+                search_last_error='RugCheck rejected migration: '
+                    || 'rugcheck_reports_danger_level_risks',
+                fee_status='skipped_rugcheck_rejected',
+                dex_status='skipped_rugcheck_rejected'
+            WHERE event_id='event-creator-history'"""
+        )
+        connection.execute(
+            """UPDATE pumpportal_migration_event_inbox
+            SET processing_status='rejected_rugcheck',
+                processing_error='RugCheck rejected migration: '
+                    || 'rugcheck_reports_danger_level_risks'
+            WHERE event_id='event-creator-history'"""
+        )
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS token_checks (
+                id INTEGER PRIMARY KEY,
+                mint TEXT,
+                snapshot_id INTEGER,
+                checked_at TEXT,
+                danger_risk_count INTEGER,
+                creator TEXT,
+                risks_json TEXT
+            )"""
+        )
+        connection.execute(
+            """INSERT INTO token_checks
+            (mint,snapshot_id,checked_at,danger_risk_count,creator,risks_json)
+            VALUES (?,?,?,?,?,?)""",
+            (
+                self.mint,
+                self.snapshot_id,
+                self.now.isoformat(),
+                1,
+                "RZt69VG7ECgdL2EMGYuQpzSiB1QYGzchz6qv1Yemzq8",
+                json.dumps([{
+                    "name": "Creator history of rugged tokens",
+                    "level": "danger",
+                }]),
+            ),
+        )
+        connection.commit()
+
+        self.worker._reactivate_creator_history_rugcheck_rejections(
+            connection, self.now
+        )
+
+        job = connection.execute(
+            """SELECT search_status,fee_status,dex_status
+            FROM migration_enrichment_jobs
+            WHERE event_id='event-creator-history'"""
+        ).fetchone()
+        event_status = connection.execute(
+            """SELECT processing_status
+            FROM pumpportal_migration_event_inbox
+            WHERE event_id='event-creator-history'"""
+        ).fetchone()[0]
+        connection.close()
+        self.assertEqual(job, ("pending", "pending", "pending"))
+        self.assertEqual(event_status, "pending")
+
+    def test_incomplete_holder_coverage_failure_is_reactivated_once(self):
+        connection = connect(self.db_path)
+        self._insert_migration_job(connection, "event-holder-coverage")
+        connection.execute(
+            """UPDATE migration_enrichment_jobs
+            SET search_status='failed',
+                search_last_error='RugCheck did not pass; no retry scheduled: '
+                    || 'holder_concentration_coverage_incomplete',
+                fee_status='skipped_rugcheck_unavailable',
+                dex_status='skipped_rugcheck_unavailable'
+            WHERE event_id='event-holder-coverage'"""
+        )
+        connection.execute(
+            """UPDATE pumpportal_migration_event_inbox
+            SET processing_status='failed_rugcheck_unavailable',
+                processing_error='RugCheck did not pass; no retry scheduled: '
+                    || 'holder_concentration_coverage_incomplete'
+            WHERE event_id='event-holder-coverage'"""
+        )
+        connection.commit()
+        connection.close()
+
+        result = self.worker.collect_once(now=self.now)
+
+        self.assertEqual(result["search_requests"], 1)
+        self.assertEqual(self.api.calls[0][0:2], ("search", self.mint))
+        connection = connect(self.db_path)
+        connection.row_factory = sqlite3.Row
+        job = connection.execute(
+            """SELECT search_status,search_last_error,fee_status,dex_status
+            FROM migration_enrichment_jobs
+            WHERE event_id='event-holder-coverage'"""
+        ).fetchone()
+        event = connection.execute(
+            """SELECT processing_status,processing_error
+            FROM pumpportal_migration_event_inbox
+            WHERE event_id='event-holder-coverage'"""
+        ).fetchone()
+        connection.close()
+        self.assertEqual(job["search_status"], "complete")
+        self.assertIsNone(job["search_last_error"])
+        self.assertEqual(job["fee_status"], "complete")
+        self.assertEqual(job["dex_status"], "pending")
+        self.assertEqual(event["processing_status"], "pending")
+        self.assertIsNone(event["processing_error"])
 
     def test_existing_rugcheck_rejections_close_unresolved_search_stage(self):
         connection = connect(self.db_path)
@@ -1449,7 +1210,7 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         connection.close()
         self.api.search_payload = {
             "status": "success",
-            "data": [{"mint": self.mint, "fees": {"total": 2.69}}],
+            "data": [{"mint": self.mint, "fees": {"total": 1.29}}],
         }
 
         result = self.worker.collect_once(now=self.now)
@@ -1466,10 +1227,10 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         connection.close()
         self.assertEqual(
             status,
-            ("rejected", 2.69, "skipped_fee_minimum", "skipped_fee_minimum"),
+            ("rejected", 1.29, "skipped_fee_minimum", "skipped_fee_minimum"),
         )
 
-    def test_missing_search_fee_evidence_remains_queued_for_retry(self):
+    def test_missing_search_fee_evidence_is_terminal_without_second_request(self):
         connection = connect(self.db_path)
         self._insert_migration_job(connection, "event-search-retry")
         connection.commit()
@@ -1480,11 +1241,11 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         later = self.worker.collect_once(now=self.now + timedelta(days=2))
 
         self.assertEqual(first["search_requests"], 1)
-        self.assertEqual(later["search_requests"], 1)
+        self.assertEqual(later["search_requests"], 0)
         self.assertEqual(first["token_info_requests"], 0)
         self.assertEqual(later["token_info_requests"], 0)
         self.assertEqual(
-            [call[0] for call in self.api.calls].count("search"), 2
+            [call[0] for call in self.api.calls].count("search"), 1
         )
         connection = sqlite3.connect(self.db_path)
         job = connection.execute(
@@ -1492,8 +1253,8 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
             FROM migration_enrichment_jobs WHERE event_id='event-search-retry'"""
         ).fetchone()
         connection.close()
-        self.assertEqual(job[0:2], ("pending", 2))
-        self.assertIsNotNone(job[2])
+        self.assertEqual(job[0:2], ("failed", 1))
+        self.assertIsNone(job[2])
 
     def test_due_migration_events_are_processed_oldest_first(self):
         connection = connect(self.db_path)
@@ -1522,7 +1283,7 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         self._insert_migration_job(connection, "event-fees-boundary")
         connection.execute(
             """UPDATE migration_enrichment_jobs
-            SET search_status='complete',search_fee_total=3.0,
+            SET search_status='complete',search_fee_total=1.3,
                 search_data_received_at=? WHERE event_id='event-fees-boundary'""",
             (self.now.isoformat(),),
         )
@@ -1533,7 +1294,7 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         }
         passing = callouts._migration_search_fee_gate(connection, snapshot)
         connection.execute(
-            """UPDATE migration_enrichment_jobs SET search_fee_total=2.99
+            """UPDATE migration_enrichment_jobs SET search_fee_total=1.29
             WHERE event_id='event-fees-boundary'"""
         )
         failing = callouts._migration_search_fee_gate(connection, snapshot)
@@ -1553,9 +1314,6 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
             "marketCap": {"usd": 10_000},
             "liquidity": {"usd": 10_000},
         }]
-        self.api.pool_stats_payload = {
-            "24h": {"buys": 60, "sells": 40},
-        }
         connection = connect(self.db_path)
         self._insert_migration_job(connection, "legacy-event")
         connection.execute(
@@ -1589,7 +1347,6 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         result = self.worker.collect_once(now=self.now)
 
         self.assertEqual(result["token_info_requests"], 0)
-        self.assertNotIn(("pool_stats", self.mint, pool_id), self.api.calls)
         connection = sqlite3.connect(self.db_path)
         job = connection.execute(
             "SELECT dex_status,dex_attempt_count,dex_last_error "
@@ -1609,9 +1366,8 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
             "price": {"usd": 0.01},
             "marketCap": {"usd": 25_000},
             "tokenSupply": 1_000_000,
-            "liquidity": {"usd": 10_000},
+            "liquidity": {"usd": 20_000},
         }]
-        self.api.pool_stats_payload = {"1h": {"buys": 10, "sells": 2}}
         connection = connect(self.db_path)
         self._insert_migration_job(connection, "event-missing-h24")
         connection.commit()
@@ -1630,9 +1386,9 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         ).fetchone()
         connection.close()
         self.assertEqual(observation[0], "failed")
-        self.assertIn("required 24h buy/sell counts", observation[1])
-        self.assertEqual(job[0], "pending")
-        self.assertIsNotNone(job[1])
+        self.assertIn("pool-stats response lacked required 24h buy/sell counts", observation[1])
+        self.assertEqual(job[0], "failed")
+        self.assertIsNone(job[1])
 
     def test_invalid_fee_payload_counts_as_failure_and_retries(self):
         connection = connect(self.db_path)
@@ -1793,7 +1549,7 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         self.assertEqual(retry["status"], "disabled")
         self.assertEqual(self.api.calls, [])
 
-    def test_token_info_429_remains_queued_for_retry(self):
+    def test_token_info_429_is_recorded_as_failure_without_special_retry(self):
         connection = connect(self.db_path)
         self._insert_migration_job(connection, "event-429")
         connection.commit()
@@ -1809,10 +1565,10 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         retry = self.worker.collect_once(now=self.now + timedelta(days=1))
 
         self.assertEqual(first["token_info_failures"], 1)
-        self.assertEqual(retry["token_info_requests"], 1)
+        self.assertEqual(retry["token_info_requests"], 0)
         self.assertEqual(
             [call[0] for call in self.api.calls].count("token_info"),
-            2,
+            1,
         )
 
 

@@ -8,7 +8,7 @@ import os
 import struct
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
@@ -16,7 +16,6 @@ import httpx
 from dotenv import load_dotenv
 
 from app.db import DB_PATH, connect, run_write_transaction
-from app.callout_rechecks import enqueue_latest_callout_recheck
 
 from app.token_creation import (
     TOKEN_2022_PROGRAM_ID,
@@ -33,9 +32,6 @@ AUTHORITY_MAX_AGE_SECONDS = 15 * 60
 AUTHORITY_REFRESH_FAILURE_SECONDS = 60
 AUTHORITY_REFRESH_BATCH_SIZE = 50
 AUTHORITY_REFRESH_INTERVAL_SECONDS = 60
-MINT_CREATION_LOOKUP_BATCH_SIZE = 25
-MINT_CREATION_MAX_ATTEMPTS = 3
-MINT_CREATION_RETRY_BASE_SECONDS = 15
 DEFAULT_RPC_REQUEST_INTERVAL_SECONDS = 0.5
 MIN_RPC_REQUEST_INTERVAL_SECONDS = 1.0 / 3.0
 DEFAULT_RPC_429_COOLDOWN_SECONDS = 30.0
@@ -850,7 +846,7 @@ class MintAuthorityWorker:
                        ) AS recency
                 FROM snapshots s
                 WHERE s.found=1
-                  AND s.market_cap_usd BETWEEN 20000 AND 100000
+                  AND s.market_cap_usd <= 100000
                   AND s.market_source='solana_tracker'
                   AND s.pairing_status='verified_exact_mint'
                   AND s.target_token_mint=s.mint
@@ -865,7 +861,7 @@ class MintAuthorityWorker:
                         AND lifecycle.migration_signature IS NOT NULL
                         AND json_valid(lifecycle.evidence_json)
                         AND json_type(lifecycle.evidence_json,
-                             '$.pumpportal_migration_event')='true'
+                            '$.pumpportal_migration_event')='true'
                         AND json_extract(lifecycle.evidence_json,
                              '$.event.txType')='migrate'
                         AND json_extract(lifecycle.evidence_json,
@@ -1068,380 +1064,14 @@ class MintAuthorityWorker:
                 break
         return {"attempted": attempted, "verified": verified, "failed": failed}
 
-    def _pending_mint_creation_events(self, now):
-        connection = connect(self.db_path)
-        try:
-            return connection.execute(
-                """SELECT e.event_id,e.mint,e.event_json,
-                          COALESCE(o.attempt_count,0) AS attempt_count
-                FROM pumpportal_token_creation_event_inbox e
-                LEFT JOIN mint_creation_observations o
-                  ON o.mint=e.mint AND o.signature=e.event_id
-                WHERE e.processing_status='candidate_saved'
-                  AND (o.id IS NULL OR (
-                      o.verification_status='retryable'
-                      AND o.attempt_count < ?
-                      AND datetime(o.next_attempt_at)<=datetime(?)
-                  ))
-                  AND NOT EXISTS (
-                      SELECT 1 FROM mint_creation_observations verified
-                      WHERE verified.mint=e.mint
-                        AND verified.verification_status='verified'
-                  )
-                  AND e.event_id=(
-                      SELECT earliest.event_id
-                      FROM pumpportal_token_creation_event_inbox earliest
-                      WHERE earliest.mint=e.mint
-                        AND earliest.processing_status='candidate_saved'
-                      ORDER BY datetime(earliest.received_at),earliest.event_id
-                      LIMIT 1
-                  )
-                  AND (
-                      EXISTS (
-                          SELECT 1
-                          FROM token_lifecycle_observations lifecycle
-                          JOIN snapshots s ON s.id=lifecycle.snapshot_id
-                          WHERE lifecycle.mint=e.mint
-                            AND lifecycle.status='MIGRATED_CONFIRMED'
-                            AND s.found=1
-                            AND s.market_cap_usd BETWEEN 20000 AND 100000
-                            AND s.id=(
-                                SELECT latest.id FROM snapshots latest
-                                WHERE latest.mint=e.mint AND latest.found=1
-                                ORDER BY datetime(latest.ts) DESC,latest.id DESC
-                                LIMIT 1
-                            )
-                      )
-                      OR EXISTS (
-                          SELECT 1
-                          FROM token_lifecycle_observations lifecycle
-                          WHERE lifecycle.mint=e.mint
-                            AND lifecycle.launchpad='pump.fun'
-                            AND lifecycle.source='pumpportal'
-                            AND lifecycle.status='PRE_MIGRATION_CONFIRMED'
-                            AND json_valid(lifecycle.evidence_json)
-                            AND json_type(lifecycle.evidence_json,
-                                 '$.pumpportal_token_creation_event')='true'
-                            AND json_extract(lifecycle.evidence_json,
-                                 '$.event.mint')=e.mint
-                            AND json_extract(lifecycle.evidence_json,
-                                 '$.event.signature')=e.event_id
-                      )
-                  )
-                ORDER BY datetime(e.received_at) DESC,e.event_id
-                LIMIT ?""",
-                (
-                    MINT_CREATION_MAX_ATTEMPTS,
-                    now,
-                    MINT_CREATION_LOOKUP_BATCH_SIZE,
-                ),
-            ).fetchall()
-        finally:
-            connection.close()
-
-    @staticmethod
-    def _verified_creation_time(mint, signature, result):
-        if not isinstance(result, dict):
-            return None, "transaction_result_malformed"
-        transaction = result.get("transaction")
-        if not isinstance(transaction, dict):
-            return None, "transaction_body_missing"
-        signatures = transaction.get("signatures")
-        if not isinstance(signatures, list) or signature not in signatures:
-            return None, "transaction_signature_mismatch"
-        meta = result.get("meta")
-        if not isinstance(meta, dict) or meta.get("err") is not None:
-            return None, "transaction_not_successful"
-        message = transaction.get("message")
-        account_keys = (
-            message.get("accountKeys") if isinstance(message, dict) else None
-        )
-        if not isinstance(account_keys, list):
-            return None, "transaction_account_keys_missing"
-        normalized_keys = {
-            key if isinstance(key, str)
-            else key.get("pubkey") if isinstance(key, dict)
-            else None
-            for key in account_keys
-        }
-        if mint not in normalized_keys:
-            return None, "mint_not_in_creation_transaction"
-        instructions = message.get("instructions")
-        inner_groups = (
-            meta.get("innerInstructions")
-            if isinstance(meta.get("innerInstructions"), list) else []
-        )
-        instructions = list(instructions) if isinstance(instructions, list) else []
-        for group in inner_groups:
-            if isinstance(group, dict) and isinstance(
-                group.get("instructions"), list
-            ):
-                instructions.extend(group["instructions"])
-        initialized_mint = any(
-            isinstance(instruction, dict)
-            and (
-                instruction.get("program") in {"spl-token", "spl-token-2022"}
-                or instruction.get("programId") in TOKEN_PROGRAMS
-            )
-            and isinstance(instruction.get("parsed"), dict)
-            and instruction["parsed"].get("type")
-            in {"initializeMint", "initializeMint2"}
-            and isinstance(instruction["parsed"].get("info"), dict)
-            and instruction["parsed"]["info"].get("mint") == mint
-            for instruction in instructions
-        )
-        if not initialized_mint:
-            return None, "mint_initialization_instruction_missing"
-        block_time = result.get("blockTime")
-        if (
-            isinstance(block_time, bool)
-            or not isinstance(block_time, int)
-            or block_time <= 0
-        ):
-            return None, "finalized_block_time_missing_or_invalid"
-        try:
-            created_at = datetime.fromtimestamp(
-                block_time, timezone.utc
-            ).isoformat()
-        except (OverflowError, OSError, ValueError):
-            return None, "finalized_block_time_out_of_range"
-        if datetime.fromisoformat(created_at) > datetime.now(timezone.utc):
-            return None, "finalized_block_time_in_future"
-        return created_at, None
-
-    def _persist_mint_creation_observation(
-        self, mint, signature, observed_at, block_time, status,
-        attempt_count, next_attempt_at, error, evidence,
-    ):
-        connection = connect(self.db_path)
-        try:
-            def persist_observation():
-                connection.execute(
-                    """INSERT INTO mint_creation_observations
-                    (mint,signature,observed_at,block_time,
-                     verification_status,attempt_count,next_attempt_at,
-                     evidence_json,error)
-                    VALUES (?,?,?,?,?,?,?,?,?)
-                    ON CONFLICT(mint,signature) DO UPDATE SET
-                        observed_at=excluded.observed_at,
-                        block_time=excluded.block_time,
-                        verification_status=excluded.verification_status,
-                        attempt_count=excluded.attempt_count,
-                        next_attempt_at=excluded.next_attempt_at,
-                        evidence_json=excluded.evidence_json,
-                        error=excluded.error""",
-                    (
-                        mint, signature, observed_at, block_time, status,
-                        attempt_count, next_attempt_at,
-                        json.dumps(
-                            evidence, ensure_ascii=True, separators=(",", ":")
-                        ),
-                        error,
-                    ),
-                )
-                if status == "verified" and block_time is not None:
-                    enqueue_latest_callout_recheck(
-                        connection,
-                        mint,
-                        observed_at,
-                        reason="verified_mint_creation_time",
-                    )
-
-            run_write_transaction(
-                connection,
-                "mint_creation.persist_observation",
-                persist_observation,
-                component="mint_authority",
-            )
-        finally:
-            connection.close()
-
-    def collect_mint_creation_once(self):
-        """Resolve bounded, callout-relevant PumpPortal create events."""
-        if self._cooldown_until > time.monotonic():
-            return {"attempted": 0, "verified": 0, "failed": 0}
-        now = datetime.now(timezone.utc).isoformat()
-        rows = self._pending_mint_creation_events(now)
-        attempted = verified = failed = 0
-        for row in rows:
-            if self.stop_event.is_set():
-                break
-            event_id, mint, event_json, previous_attempts = row
-            attempt_count = previous_attempts + 1
-            try:
-                event = json.loads(event_json)
-            except (TypeError, json.JSONDecodeError):
-                event = None
-            signature = (
-                event.get("signature") if isinstance(event, dict) else None
-            )
-            if (
-                not isinstance(event, dict)
-                or event.get("txType") != "create"
-                or event.get("mint") != mint
-                or not isinstance(signature, str)
-                or not signature.strip()
-                or signature != event_id
-            ):
-                self._persist_mint_creation_observation(
-                    mint, event_id, now, None, "rejected",
-                    attempt_count, None, "invalid_pumpportal_creation_event",
-                    {"source": "pumpportal_create_event"},
-                )
-                failed += 1
-                continue
-
-            wait_seconds = max(
-                0.0,
-                self._next_request_at - time.monotonic(),
-                self._cooldown_until - time.monotonic(),
-            )
-            if wait_seconds and self.stop_event.wait(wait_seconds):
-                break
-            if self.stop_event.is_set():
-                break
-            self._next_request_at = (
-                time.monotonic() + self.request_interval_seconds
-            )
-            attempted += 1
-            observed_at = datetime.now(timezone.utc).isoformat()
-            status = "retryable"
-            block_time = None
-            error = None
-            retry_after = None
-            evidence = {
-                "source": "pumpportal_create_event+solana_rpc_getTransaction",
-                "commitment": "finalized",
-                "signature_match": False,
-                "mint_in_account_keys": False,
-                "transaction_success": False,
-            }
-            rate_limited = False
-            try:
-                response = self._client.post(
-                    self.rpc_url,
-                    json={
-                        "jsonrpc": "2.0",
-                        "id": signature,
-                        "method": "getTransaction",
-                        "params": [
-                            signature,
-                            {
-                                "commitment": "finalized",
-                                "encoding": "jsonParsed",
-                                "maxSupportedTransactionVersion": 0,
-                            },
-                        ],
-                    },
-                )
-                if response.status_code == 429:
-                    rate_limited = True
-                    headers = getattr(response, "headers", {})
-                    retry_after = _retry_after_seconds(
-                        headers.get("retry-after")
-                        if hasattr(headers, "get") else None
-                    )
-                    self._rate_limit_streak += 1
-                    retry_after = retry_after or min(
-                        MAX_RPC_429_COOLDOWN_SECONDS,
-                        self.rate_limit_cooldown_seconds
-                        * 2 ** min(self._rate_limit_streak - 1, 10),
-                    )
-                    self._cooldown_until = max(
-                        self._cooldown_until,
-                        time.monotonic() + retry_after,
-                    )
-                if response.status_code < 200 or response.status_code >= 300:
-                    status = (
-                        "retryable" if response.status_code >= 500
-                        or response.status_code == 429 else "rejected"
-                    )
-                    error = f"rpc_http_status_{response.status_code}"
-                else:
-                    payload = response.json()
-                    if not isinstance(payload, dict) or payload.get("id") != signature:
-                        status = "rejected"
-                        error = "rpc_response_id_mismatch"
-                    elif payload.get("result") is None:
-                        error = "rpc_transaction_not_available"
-                    elif payload.get("error") is not None:
-                        error = "rpc_transaction_error"
-                    else:
-                        block_time, verification_error = (
-                            self._verified_creation_time(
-                                mint, signature, payload["result"]
-                            )
-                        )
-                        if verification_error is None:
-                            status = "verified"
-                            evidence.update(
-                                signature_match=True,
-                                mint_in_account_keys=True,
-                                mint_initialization_instruction=True,
-                                transaction_success=True,
-                            )
-                        else:
-                            status = "rejected"
-                            error = verification_error
-                    self._rate_limit_streak = 0
-            except Exception as exc:
-                error = f"rpc_request_failed_{type(exc).__name__}"
-
-            if status == "retryable":
-                if attempt_count >= MINT_CREATION_MAX_ATTEMPTS:
-                    status = "rejected"
-                    error = f"retry_limit_reached:{error or 'unknown_rpc_failure'}"
-                    next_attempt_at = None
-                else:
-                    delay = retry_after or min(
-                        300,
-                        MINT_CREATION_RETRY_BASE_SECONDS
-                        * 2 ** (attempt_count - 1),
-                    )
-                    next_attempt_at = (
-                        datetime.now(timezone.utc)
-                        + timedelta(seconds=delay)
-                    ).isoformat()
-            else:
-                next_attempt_at = None
-            self._persist_mint_creation_observation(
-                mint, signature, observed_at, block_time, status,
-                attempt_count, next_attempt_at, error, evidence,
-            )
-            if status == "verified":
-                verified += 1
-            else:
-                failed += 1
-                LOGGER.warning(
-                    "token creation time lookup unresolved mint=%s "
-                    "status=%s reason=%s",
-                    mint, status, error,
-                )
-            if rate_limited:
-                break
-        return {
-            "attempted": attempted,
-            "verified": verified,
-            "failed": failed,
-        }
-
     def _run(self):
         while not self.stop_event.is_set():
             try:
                 result = self.collect_once()
-                creation_result = self.collect_mint_creation_once()
                 if result["attempted"]:
                     LOGGER.info(
                         "mint authority refresh complete attempted=%s verified=%s failed=%s",
                         result["attempted"], result["verified"], result["failed"],
-                    )
-                if creation_result["attempted"]:
-                    LOGGER.info(
-                        "mint creation time refresh complete attempted=%s "
-                        "verified=%s failed=%s",
-                        creation_result["attempted"],
-                        creation_result["verified"],
-                        creation_result["failed"],
                     )
             except Exception:
                 LOGGER.exception("mint authority refresh pass failed")

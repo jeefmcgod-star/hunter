@@ -62,6 +62,16 @@ class RugCheckLockEvidenceTests(unittest.TestCase):
         self.connection.close()
         self.tempdir.cleanup()
 
+    def test_frozen_rule_requires_0_05x_h24_volume_to_market_cap(self):
+        rule = rugcheck_logger.load_rule()
+        fields = {condition["field"] for condition in rule["conditions"]}
+        self.assertIn("volume_to_market_cap_h24", fields)
+        volume = next(
+            condition for condition in rule["conditions"]
+            if condition["field"] == "volume_to_market_cap_h24"
+        )
+        self.assertEqual((volume["op"], volume["value"]), (">=", 0.05))
+
     def _report(self):
         return {
             "mint": self.mint,
@@ -323,7 +333,8 @@ class RugCheckLockEvidenceTests(unittest.TestCase):
             CREATE TABLE snapshots (
                 id INTEGER PRIMARY KEY, mint TEXT, ts TEXT, liquidity_usd REAL,
                 market_cap_usd REAL, buys_h24 INTEGER, sells_h24 INTEGER,
-                found INTEGER, pair_address TEXT, market_source TEXT,
+                volume_h24_usd REAL, found INTEGER, pair_address TEXT,
+                market_source TEXT,
                 market_source_ts TEXT,
                 pairing_status TEXT, target_token_mint TEXT
             );
@@ -340,12 +351,13 @@ class RugCheckLockEvidenceTests(unittest.TestCase):
         self.connection.execute(
             """INSERT INTO snapshots
             (id,mint,ts,liquidity_usd,market_cap_usd,buys_h24,sells_h24,
-             found,pair_address,market_source,market_source_ts,pairing_status,
-             target_token_mint)
-            VALUES (1,?,?,?,?,?,?,1,?,'solana_tracker',?,
+             volume_h24_usd,found,pair_address,market_source,
+             market_source_ts,pairing_status,target_token_mint)
+            VALUES (1,?,?,?,?,?,?,?,1,?,'solana_tracker',?,
                     'verified_exact_mint',?)""",
             (
-                self.mint, self.now, 10.0, 30_000.0, 1, 1,
+                self.mint, self.now, 12_000.0, 30_000.0, 1, 1,
+                600.0,
                 self.pool, self.now, self.mint,
             ),
         )
@@ -363,9 +375,23 @@ class RugCheckLockEvidenceTests(unittest.TestCase):
             VALUES (1,?,'pump.fun','MIGRATED_CONFIRMED',?,'pumpportal',?,?,?)""",
             (self.mint, self.now, signature, self.pool, json.dumps(evidence)),
         )
-        candidates = rugcheck_logger.select_candidates(self.connection, [])
+        candidates = rugcheck_logger.select_candidates(
+            self.connection, rugcheck_logger.load_rule()["conditions"]
+        )
         self.assertEqual(len(candidates), 1)
         self.assertEqual(candidates[0]["known_pool_addresses"], [self.pool])
+        self.connection.execute(
+            "UPDATE snapshots SET volume_h24_usd=599 WHERE id=1"
+        )
+        self.assertEqual(
+            rugcheck_logger.select_candidates(
+                self.connection, rugcheck_logger.load_rule()["conditions"]
+            ),
+            [],
+        )
+        self.connection.execute(
+            "UPDATE snapshots SET volume_h24_usd=600 WHERE id=1"
+        )
         evidence = rugcheck_logger.lp_lock_evidence(
             self._report(), self.mint, self.now, self.now,
             candidates[0]["known_pool_addresses"], True,
@@ -379,7 +405,9 @@ class RugCheckLockEvidenceTests(unittest.TestCase):
             (self.mint, self.now, 1, "{}"),
         )
         self.assertEqual(
-            rugcheck_logger.select_candidates(self.connection, []),
+            rugcheck_logger.select_candidates(
+                self.connection, rugcheck_logger.load_rule()["conditions"]
+            ),
             [],
         )
 

@@ -1,6 +1,8 @@
 httpx
+aiohttp>=3.7.4,<4
 websockets>=12,<18
 python-dotenv
+tzdata
 discord.py>=2.3,<3
 groq>=0.13,<2
 beautifulsoup4>=4.12,<5

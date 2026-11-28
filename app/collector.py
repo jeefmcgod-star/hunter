@@ -20,10 +20,12 @@ from app.db import (
     SQLITE_RUNTIME_BUSY_TIMEOUT_MS,
     SQLITE_SLOW_WRITE_SECONDS,
     connect,
-    is_sqlite_lock_error,
     run_write_transaction,
 )
-from app.pumpportal import PumpPortalMigrationWorker, parse_migration_event
+from app.pumpportal import (
+    PumpPortalMigrationWorker,
+    parse_migration_event,
+)
 from app.migration_enrichment import (
     record_stage_request,
     record_stage_result,
@@ -35,6 +37,7 @@ from app.pairing import build_pairing_context
 from app.token_creation import is_solana_public_key
 from app.providers.solana_tracker import configured_solana_tracker_api_keys
 from app.solana_tracker_collection import SolanaTrackerCollectionWorker
+from app.solana_tracker_rpc_migrations import SolanaTrackerRpcMigrationWorker
 from app.sources import (
     DEX_BATCH_URL,
     dexscreener_lookup,
@@ -558,21 +561,15 @@ def _callout_timing_settings():
 
 def _candidate_needs_fast_observation(connection, mint, settings):
     row = connection.execute(
-        """SELECT market_cap_usd,price_change_m5_pct,ts
+        """SELECT price_change_m5_pct,ts
         FROM snapshots WHERE mint=? AND found=1
         ORDER BY ts DESC,id DESC LIMIT 1""",
         (mint,),
     ).fetchone()
     if row is None:
         return False
-    cap = row["market_cap_usd"]
-    cap_ratio = settings.get("near_eligibility_market_cap_ratio", 0.75)
     volatile_move = settings.get("volatile_m5_price_change_pct", 10.0)
     try:
-        near_eligible = (
-            isinstance(cap, (int, float)) and not isinstance(cap, bool)
-            and cap >= 20_000 * float(cap_ratio)
-        )
         volatile = (
             isinstance(row["price_change_m5_pct"], (int, float))
             and not isinstance(row["price_change_m5_pct"], bool)
@@ -580,7 +577,7 @@ def _candidate_needs_fast_observation(connection, mint, settings):
         )
     except (TypeError, ValueError):
         return False
-    return near_eligible or volatile
+    return volatile
 
 
 def _candidate_tracking_stop_reason(connection, mint, now):
@@ -594,29 +591,13 @@ def _candidate_tracking_stop_reason(connection, mint, now):
     if cap_row is not None:
         return "market_cap_reached_100k"
 
-    created_at = None
-    if connection.execute(
-        """SELECT 1 FROM sqlite_master
-        WHERE type='table' AND name='mint_creation_observations'"""
-    ).fetchone() is not None:
-        row = connection.execute(
-            """SELECT block_time FROM mint_creation_observations
-            WHERE mint=? AND verification_status='verified'
-              AND block_time IS NOT NULL
-              AND datetime(block_time)<=datetime(?)
-              AND datetime(observed_at)<=datetime(?)
-            ORDER BY datetime(block_time),id LIMIT 1""",
-            (mint, now.isoformat(), now.isoformat()),
-        ).fetchone()
-        if row is not None:
-            created_at = _valid_utc_timestamp(row[0])
-    if created_at is None:
-        row = connection.execute(
-            "SELECT first_seen_at FROM candidates WHERE mint=?",
-            (mint,),
-        ).fetchone()
-        if row is not None:
-            created_at = _valid_utc_timestamp(row[0])
+    row = connection.execute(
+        "SELECT first_seen_at FROM candidates WHERE mint=?",
+        (mint,),
+    ).fetchone()
+    created_at = (
+        _valid_utc_timestamp(row[0]) if row is not None else None
+    )
     if created_at is not None and now >= created_at + timedelta(hours=1):
         return "observed_age_reached_1h"
     return None
@@ -645,7 +626,7 @@ def _maybe_dormant_low_cap_candidate(connection, mint, now, settings):
     dormancy = settings.get("below_market_cap_dormancy", {})
     if not isinstance(dormancy, dict) or not dormancy.get("enabled", True):
         return False
-    threshold = float(dormancy.get("market_cap_usd", 20_000))
+    threshold = float(dormancy.get("market_cap_usd", 0))
     max_age = max(
         0,
         int(dormancy.get(
@@ -865,51 +846,8 @@ def _mark_watch_success_impl(connection, mint, observation_ts):
 
 
 def _callout_observation_watch_mints(connection, now):
-    """Return active pending callouts grouped by mint for outcome sampling."""
-    table = connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' "
-        "AND name='automatic_callouts'"
-    ).fetchone()
-    if table is None:
-        return {}
-
-    watched = {}
-    rows = connection.execute(
-        """SELECT snapshot_id,mint,callout_ts,outcome_config_json
-        FROM automatic_callouts
-        WHERE outcome_status='pending'
-        ORDER BY datetime(callout_ts),snapshot_id,mint"""
-    )
-    for row in rows:
-        decision = _valid_utc_timestamp(row["callout_ts"])
-        if decision is None or decision > now:
-            continue
-        try:
-            outcome_config = json.loads(row["outcome_config_json"])
-        except (TypeError, json.JSONDecodeError):
-            continue
-        if not isinstance(outcome_config, dict):
-            continue
-        horizon = outcome_config.get("window_minutes")
-        if (
-            isinstance(horizon, bool)
-            or not isinstance(horizon, (int, float))
-            or not math.isfinite(horizon)
-            or horizon <= 0
-            or now >= decision + timedelta(minutes=horizon)
-        ):
-            continue
-        mint = row["mint"]
-        if not isinstance(mint, str) or not mint:
-            continue
-        watched.setdefault(mint, []).append(
-            {
-                "snapshot_id": row["snapshot_id"],
-                "decision_ts": row["callout_ts"],
-                "horizon_minutes": horizon,
-            }
-        )
-    return watched
+    """Post-callout outcome sampling is disabled; never schedule callout watches."""
+    return {}
 
 
 def _ensure_watch_state(connection, mint, decision_ts, now):
@@ -1392,6 +1330,7 @@ def pair_market_values(
         "liquidity_change_h24_pct": None,
         "pool_age_minutes": None,
         "token_age_minutes": None,
+        "price_return_m1_pct": None,
         "price_return_m5_pct": None,
         "price_return_h1_pct": None,
         "price_return_h6_pct": None,
@@ -1513,6 +1452,21 @@ def pair_market_values(
             "provider_response_received_at": pair.get(
                 "_provider_response_received_at"
             ),
+            "price_change_m5_method": pair.get(
+                "_hunter_price_change_source"
+            ),
+            "price_change_windows_observed_at": pair.get(
+                "_hunter_price_change_observed_at"
+            ),
+            "price_change_window_sources": pair.get(
+                "_hunter_price_change_window_sources"
+            ),
+            "price_change_window_error": pair.get(
+                "_hunter_price_change_error"
+            ),
+            "price_change_window_observed_at": pair.get(
+                "_hunter_price_change_observed_at"
+            ),
             "market_stats_status": pair.get("_provider_stats_status"),
             "market_stats_error": pair.get("_provider_stats_error"),
             "fdv_calculation": pair.get("_fdv_method"),
@@ -1527,7 +1481,6 @@ def pair_market_values(
         "price_change_h1_pct",
         "price_change_h4_pct",
         "price_change_h6_pct",
-        "price_change_h24_pct",
         "buys_h1",
         "sells_h1",
         "buys_m5",
@@ -1575,6 +1528,7 @@ def pair_market_values(
                     "liquidity_change_h1_pct",
                     "liquidity_change_h6_pct",
                     "liquidity_change_h24_pct",
+                    "price_return_m1_pct",
                     "price_return_m5_pct",
                     "price_return_h1_pct",
                     "price_return_h6_pct",
@@ -2199,11 +2153,10 @@ def snapshot_pass(
                         scheduled_mints,
                         len(attempted_mints) + len(pending_queue),
                     )
-                # A new-token event can arrive while this pass is draining
-                # ordinary work. Re-read due young candidates between
-                # provider batches and move them ahead without waiting for a
-                # full snapshot pass. The batch size and shared DexScreener
-                # request throttle remain unchanged.
+                # Re-read due young candidates between provider batches and
+                # move them ahead without waiting for a full snapshot pass.
+                # These candidates are tracked for market discovery only;
+                # callouts still require verified Pump.fun migration evidence.
                 if time.monotonic() >= next_candidate_priority_refresh:
                     next_candidate_priority_refresh = time.monotonic() + 3.0
                     tracking_window = max(
@@ -2753,7 +2706,7 @@ class SnapshotWorker:
         self._heartbeat_reported_pass_completed_at = None
 
     def wake_for_new_token(self, mint=None):
-        """Start a priority snapshot pass after a token-create event is saved."""
+        """Wake snapshots when new candidate or migration work is available."""
         self.wake_event.set()
 
     def poll(self):
@@ -3054,15 +3007,16 @@ def write_snapshot(
         migration = connection.execute(
             """SELECT tlo.destination_pool
             FROM token_lifecycle_observations AS tlo
-            WHERE tlo.mint=? AND tlo.source='pumpportal'
+            WHERE tlo.mint=?
+              AND tlo.source='pumpportal'
               AND tlo.launchpad='pump.fun'
               AND tlo.status='MIGRATED_CONFIRMED'
               AND tlo.migration_signature IS NOT NULL
               AND tlo.destination_pool IS NOT NULL
               AND json_valid(tlo.evidence_json)
               AND json_extract(
-                    tlo.evidence_json,'$.pumpportal_migration_event'
-                  )=1
+                  tlo.evidence_json,'$.pumpportal_migration_event'
+              )=1
               AND datetime(tlo.observed_at)<=datetime(?)
             ORDER BY datetime(tlo.observed_at) DESC,tlo.snapshot_id DESC
             LIMIT 1""",
@@ -3330,6 +3284,7 @@ def _run_forever(stop_event):
     snapshot_worker = None
     pumpportal_worker = None
     solana_tracker_worker = None
+    solana_tracker_rpc_worker = None
     mint_authority_worker = None
     try:
         market_features = load_market_feature_config()
@@ -3352,8 +3307,15 @@ def _run_forever(stop_event):
         )
         pumpportal_worker = PumpPortalMigrationWorker(
             stop_event=stop_event,
+            on_migration_persisted=snapshot_worker.wake_for_new_token,
         )
         pumpportal_worker.start()
+        solana_tracker_rpc_worker = SolanaTrackerRpcMigrationWorker(
+            db_path=DB_PATH,
+            stop_event=stop_event,
+            event_writer=pumpportal_worker,
+        )
+        solana_tracker_rpc_worker.start()
         mint_authority_worker = MintAuthorityWorker(
             db_path=DB_PATH, stop_event=stop_event
         )
@@ -3367,19 +3329,29 @@ def _run_forever(stop_event):
         else:
             _safe_print(
                 "Solana Tracker HTTP collection is not configured; "
-                "set SOLANA_TRACKER_API_KEY_9, _10, _11, or _12 to enable it.",
+                "set SOLANA_TRACKER_API_KEY or any numbered SOLANA_TRACKER_API_KEY_N slot to enable it.",
                 flush=True,
             )
-        # Solana Tracker is used only to enrich PumpPortal Pump.fun candidates.
-        # Never start its separate KOL Data Stream from this collector.
+        # Solana Tracker RPC independently detects confirmed Pump.fun migrations.
+        # Its separate KOL Data Stream is not started by this collector.
+        pumpportal_status = (
+            "enabled" if pumpportal_worker.enabled
+            else "disabled (API key missing)"
+        )
+        rpc_migration_status = (
+            "enabled" if solana_tracker_rpc_worker.enabled
+            else "disabled (RPC API key missing)"
+        )
         _safe_print(
             "Solana Tracker KOL wallet streaming is disabled; "
-            "only PumpPortal migration and pre-migration enrichment is enabled.",
+            f"PumpPortal migration intake is {pumpportal_status}; "
+            f"Solana Tracker RPC migration intake is {rpc_migration_status}.",
             flush=True,
         )
     except BaseException:
         stop_event.set()
         for worker in (
+            solana_tracker_rpc_worker,
             solana_tracker_worker,
             mint_authority_worker,
             snapshot_worker,
@@ -3397,6 +3369,23 @@ def _run_forever(stop_event):
     profile_last_call = [None]
     tick = 0
     try:
+        if pumpportal_worker.enabled:
+            _safe_print(
+                "Waiting for PumpPortal migration subscriptions to be accepted.",
+                flush=True,
+            )
+            if not pumpportal_worker.wait_until_connected():
+                return
+        if (
+            solana_tracker_rpc_worker.enabled
+            and not solana_tracker_rpc_worker.wait_until_connected(timeout=15)
+            and not stop_event.is_set()
+        ):
+            _safe_print(
+                "Solana Tracker RPC migration subscription is not connected; "
+                "automatic reconnect is active.",
+                flush=True,
+            )
         _safe_print("Collector ready.", flush=True)
         _safe_print(
             "Market data provider=solana_tracker; "
@@ -3522,6 +3511,7 @@ def _run_forever(stop_event):
         stop_event.set()
         clean_shutdown = True
         for worker in (
+            solana_tracker_rpc_worker,
             solana_tracker_worker,
             mint_authority_worker,
             snapshot_worker,

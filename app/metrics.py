@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 
 WINDOWS_MINUTES = {
+    "m1": 1,
     "m5": 5,
     "h1": 60,
     "h6": 360,

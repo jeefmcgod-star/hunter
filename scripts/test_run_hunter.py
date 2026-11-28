@@ -53,6 +53,33 @@ class RuntimeSchemaBootstrapTests(unittest.TestCase):
         self.assertIn("database is locked", output.getvalue())
         self.assertIn("sqlite_errorcode", output.getvalue())
 
+    def test_console_thesis_worker_displays_mcap_for_pending_result(self):
+        stop_event = threading.Event()
+        stop_event.set()
+        output = StringIO()
+        with (
+            patch.object(
+                run_hunter,
+                "process_next_callout_thesis_job",
+                side_effect=[7, None],
+            ),
+            patch.object(
+                run_hunter,
+                "get_callout_thesis_result",
+                return_value={
+                    "status": "pending",
+                    "callout_mint": "mint-1",
+                    "entry_mcap": 1234.5,
+                },
+            ),
+            redirect_stdout(output),
+        ):
+            run_hunter._console_thesis_worker(stop_event)
+
+        self.assertIn("Mint: mint-1 | Entry Mcap: $1,234.50", output.getvalue())
+        self.assertIn("retry queued", output.getvalue())
+        self.assertNotIn("Post-callout thesis worker error", output.getvalue())
+
     def test_process_lock_excludes_second_process_and_releases_on_close(self):
         with tempfile.TemporaryDirectory() as directory:
             lock_path = runtime_lock_path(directory, "supervisor")
@@ -337,18 +364,17 @@ class RuntimeSchemaBootstrapTests(unittest.TestCase):
         self.assertNotIn("sensitive-key", " ".join(safe))
         self.assertNotIn("second-secret", " ".join(safe))
 
-    def test_scorecard_shows_reward_rate_and_highest_peak_market_cap(self):
-        best_record = {
-            "mint": "highest-peak-mint",
-            "peak_mcap": 37_500,
+    def test_scorecard_reports_24h_outcome_return(self):
+        record = {
+            "mint": "outcome-mint",
+            "entry_mcap": 25_000,
+            "entry_price": 1.0,
         }
         outcome_stats = {
             "wins": 1,
             "resolved": 2,
             "win_rate_pct": 50.0,
-            "average_peak_return_pct": 12.5,
-            "reward_rate_pct": 50.0,
-            "reward_sample_count": 2,
+            "average_24h_outcome_return_pct": 12.5,
             "pending": 1,
         }
         output = StringIO()
@@ -356,15 +382,14 @@ class RuntimeSchemaBootstrapTests(unittest.TestCase):
             patch.object(
                 run_hunter,
                 "callout_digest",
-                return_value=([], (50.0, "market cap", best_record),
-                             outcome_stats, [best_record]),
+                return_value=([], None, outcome_stats, [record]),
             ),
             redirect_stdout(output),
         ):
             run_hunter._print_callout_scorecard()
-        self.assertIn("Average 1h Peak-Mcap Reward Rate: +50.00%", output.getvalue())
-        self.assertIn("Peak Mcap: $37,500.00", output.getvalue())
-        self.assertIn("Mint: `highest-peak-mint`", output.getvalue())
+        self.assertIn("Average 24h Outcome Return: +12.50%", output.getvalue())
+        self.assertIn("Token: `outcome-mint`", output.getvalue())
+        self.assertNotIn("Peak Mcap", output.getvalue())
 
     def test_service_command_starts_only_the_requested_entrypoint(self):
         script = Path("scripts") / "run_collector.py"

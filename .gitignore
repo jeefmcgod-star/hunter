@@ -1,6 +1,7 @@
 .env
 .venv/
 __pycache__/
+*.py[cod]
 data/
 
 # Runtime logs

@@ -79,7 +79,12 @@ class CollectorObservationWatchTests(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def test_kol_wallet_tracker_is_disabled_in_collection_config(self):
-        self.assertFalse(collector.load_kol_wallet_tracker_enabled())
+        config = json.loads(
+            (collector.ROOT / "config" / "collection.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertFalse(config["kol_wallet_tracker"]["enabled"])
 
     @staticmethod
     def _pair():
@@ -1072,6 +1077,7 @@ class CollectorObservationWatchTests(unittest.TestCase):
             done=Mock(return_value=True),
             result=Mock(return_value=result),
         )
+        worker.stop_event.set()
 
         metrics, _ = worker.poll()
         next_metrics, _ = worker.poll()
@@ -1152,6 +1158,11 @@ class CollectorObservationWatchTests(unittest.TestCase):
             collector_entrypoint.signal, "signal", side_effect=capture_handler
         ), patch.object(
             collector, "run_forever", side_effect=stop_collector
+        ), patch.object(
+            collector_entrypoint, "runtime_lock_path",
+            return_value=Path(self.temp_dir.name) / "collector.lock",
+        ), patch.object(
+            collector_entrypoint, "record_runtime_process"
         ):
             collector_entrypoint.main()
 

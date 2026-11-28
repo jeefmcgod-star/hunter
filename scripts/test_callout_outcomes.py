@@ -82,14 +82,16 @@ class CalloutOutcomeTests(unittest.TestCase):
                 search_data_received_at,search_status,fee_status,dex_status,
                 holder_status,eligibility_evaluation_count
             ) VALUES (
-                'event-1','mint-1','2026-11-09T12:00:00+00:00',
-                5,'2026-11-09T12:00:01+00:00','pending',
+                'event-1','E2MJUFBMaTH7j21P2HncB96erJ4dM3FPL2W6i8Dpump',
+                '2026-11-09T12:00:00+00:00',
+                4.258541,'2026-11-09T12:00:01+00:00','pending',
                 'pending','pending','pending',0
             );
             INSERT INTO pumpportal_migration_event_inbox (
                 event_id,mint,signature,processing_status,received_at
             ) VALUES (
-                'event-1','mint-1','signature-1','associated',
+                'event-1','E2MJUFBMaTH7j21P2HncB96erJ4dM3FPL2W6i8Dpump',
+                'signature-1','associated',
                 '2026-11-09T12:00:00+00:00'
             );
         """)
@@ -98,7 +100,7 @@ class CalloutOutcomeTests(unittest.TestCase):
             connection,
             {
                 "id": 1,
-                "mint": "mint-1",
+                "mint": "E2MJUFBMaTH7j21P2HncB96erJ4dM3FPL2W6i8Dpump",
                 "lifecycle_migration_signature": "signature-1",
             },
             "post-migration",
@@ -133,17 +135,20 @@ class CalloutOutcomeTests(unittest.TestCase):
             ).fetchone()[0],
             "INELIGIBLE",
         )
-        self.assertEqual(
-            callouts._migration_search_fee_gate(
-                connection,
-                {
-                    "mint": "mint-1",
-                    "ts": "2026-11-09T12:00:02+00:00",
-                    "lifecycle_migration_signature": "signature-1",
-                },
-            )["reason"],
-            "pumpportal_migration_event_rejected",
+        fee_gate = callouts._migration_search_fee_gate(
+            connection,
+            {
+                "mint": "E2MJUFBMaTH7j21P2HncB96erJ4dM3FPL2W6i8Dpump",
+                "ts": "2026-11-09T12:00:02+00:00",
+                "lifecycle_migration_signature": "signature-1",
+            },
         )
+        self.assertEqual(fee_gate["status"], "PASS")
+        self.assertEqual(
+            fee_gate["reason"], "total_fees_paid_at_or_above_minimum"
+        )
+        self.assertEqual(fee_gate["observed_value_sol"], 4.258541)
+        self.assertEqual(fee_gate["required_minimum_sol"], 1.3)
         connection.close()
 
     def test_persisted_thesis_error_keeps_safe_failover_history(self):

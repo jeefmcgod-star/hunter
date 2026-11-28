@@ -13,7 +13,7 @@ import sys
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlparse
 
 import aiohttp
 import discord
@@ -25,9 +25,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 load_dotenv(ROOT / ".env", override=False)
 
-from app.momentum import resolve_momentum_window
 from app.db import DB_PATH
 from app.runtime_lock import (
+    already_running_exit_code,
     ProcessAlreadyRunningError,
     ProcessLock,
     record_runtime_process,
@@ -37,6 +37,7 @@ from app.callouts import (
     callout_digest,
     get_queued_callouts,
     get_pending_callout_outcome_updates,
+    get_pending_callout_access_mentions,
     get_pending_callout_thesis_message_updates,
     initialize_callouts,
     mark_callout_delivery_error,
@@ -45,11 +46,17 @@ from app.callouts import (
     mark_callout_render_failed,
     mark_callout_sending,
     mark_callout_sent,
+    mark_callout_access_mention_sending,
+    mark_callout_access_mention_result,
     process_next_callout_thesis_job,
     scan_new_snapshots,
 )
-from app.thesis import build_candidate_thesis
-from app.token_analysis import kol_wallet_confidence_band
+from app.thesis import build_candidate_thesis, hide_thesis_provider_names
+from app.callout_price_changes import (
+    get_pending_callout_price_change_message_updates,
+    mark_callout_price_change_message_updated,
+    process_next_callout_price_change_job,
+)
 
 BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 logger = logging.getLogger("hunter.discord")
@@ -64,7 +71,8 @@ try:
 except ValueError:
     CALLOUT_SCAN_SECONDS = 1.0
     logger.warning("Invalid HUNTER_CALLOUT_SCAN_SECONDS; using 1 second.")
-CALLOUT_DISPATCH_SECONDS = 2
+# Keep queued callout delivery responsive after eligibility completes.
+CALLOUT_DISPATCH_SECONDS = 1
 CALLOUT_CHANNEL_ACCESS_RETRY_SECONDS = 60
 SYSTEM_DNS_TIMEOUT_SECONDS = 1.5
 DOH_PROVIDERS = (
@@ -202,19 +210,20 @@ class DiscordFallbackResolver(aiohttp.abc.AbstractResolver):
 def _configure_logging():
     log_directory = ROOT / "logs"
     log_directory.mkdir(parents=True, exist_ok=True)
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
-        handlers=[
-            logging.StreamHandler(),
-            RotatingFileHandler(
-                log_directory / "discord_runtime.log",
-                maxBytes=5 * 1024 * 1024,
-                backupCount=3,
-                encoding="utf-8",
-            ),
-        ],
-    )
+    if not logging.getLogger().handlers:
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s %(levelname)s %(name)s %(message)s",
+            handlers=[
+                logging.StreamHandler(),
+                RotatingFileHandler(
+                    log_directory / "discord_runtime.log",
+                    maxBytes=5 * 1024 * 1024,
+                    backupCount=3,
+                    encoding="utf-8",
+                ),
+            ],
+        )
 
 
 def _display(value, unit=""):
@@ -229,20 +238,8 @@ def _display(value, unit=""):
     return "Unavailable"
 
 
-def _momentum_window_text(metrics, window):
-    resolved = resolve_momentum_window(metrics, window)
-    if resolved["status"] == "conflict":
-        return (
-            f"conflicting (history {_display(resolved['derived'], '%')}; "
-            f"provider {_display(resolved['provider'], '%')})"
-        )
-    if resolved["value"] is not None:
-        label = (
-            "observed history"
-            if resolved["source"] == "observed_history" else "provider"
-        )
-        return f"{_display(resolved['value'], '%')} ({label})"
-    return "Unavailable"
+def _provider_price_change_text(metrics, window):
+    return _display(metrics.get(f"price_change_{window}_pct"), "%")
 
 
 def _authority_summary(security):
@@ -364,7 +361,7 @@ def _callout_outcome_text(callout):
             "window."
         )
     if status == "not_tracked":
-        return "Outcome tracking is unavailable for this older callout."
+        return "Outcome tracking is disabled for callouts."
     if status == "insufficient_coverage":
         return (
             "Unscorable: the required market-observation coverage was "
@@ -477,6 +474,126 @@ def _callout_report_csv(records):
     return output.getvalue()
 
 
+_TEK_UTILITY_CALL_PATTERN = re.compile(
+    r"\b(?:tek|tech(?:nical|nology|nologies)?|utility|dexs?|"
+    r"launch\s*pads?|launchpads?|exchanges?|cexs?|"
+    r"compute(?:r|d|s|ing|ational)?|gpu|h100|"
+    r"inference|software|developer|api|ai|robotics|automation|"
+    r"semiconductor|chip|agentic)\b"
+    r"|\b(?:decentralized|decentralised) exchange\b"
+    r"|\bmachine learning\b|\bartificial intelligence\b"
+    r"|\bcloud computing\b|\bdata center\b|\bdata centre\b"
+    r"|\btrading platform\b|\border book\b|\baggregator\b|\bamm\b"
+    r"|\blaunch(?:ing|ed)?\s+(?:a\s+)?"
+    r"(?:launch\s*pad|launchpad|exchange|dex|cex)\b",
+    re.IGNORECASE,
+)
+_TEK_SOCIAL_HANDLE_PATTERN = re.compile(
+    r"exchanges?|launch\s*pads?|launchpads?|cexs?|(?<!in)dexs?",
+    re.IGNORECASE,
+)
+_TEK_COIN_MINT_OVERRIDES = frozenset({
+    "7au7hZMSaKbdzqV3tTLMe9tLbED1GCpxdDrR9cbpump",
+})
+
+
+def _split_compound_words(value):
+    value = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", value)
+    return re.sub(r"([A-Z])([A-Z][a-z])", r"\1 \2", value)
+
+
+def _is_tek_or_utility_coin(
+    mint, token_name, token_symbol, profile, assessment,
+):
+    if mint in _TEK_COIN_MINT_OVERRIDES:
+        return True
+    identity_parts = [token_name, token_symbol]
+    social_handles = []
+    for source in (profile, assessment):
+        if not isinstance(source, dict):
+            continue
+        for field in (
+            "description", "category", "token_category", "token_type",
+            "project_type", "use_case", "utility", "narrative_category",
+            "narrative_summary",
+        ):
+            value = source.get(field)
+            if isinstance(value, str):
+                identity_parts.append(value)
+            elif isinstance(value, list):
+                identity_parts.extend(
+                    item for item in value if isinstance(item, str)
+                )
+        social_links = source.get("social_links")
+        if isinstance(social_links, list):
+            for item in social_links:
+                if not isinstance(item, dict):
+                    continue
+                for key in ("url", "handle", "username", "screen_name"):
+                    value = item.get(key)
+                    if isinstance(value, str):
+                        social_handles.append(value)
+                        if key == "url":
+                            try:
+                                social_handles.extend(
+                                    part for part in urlparse(value).path.split("/")
+                                    if part
+                                )
+                            except ValueError:
+                                pass
+
+    # Social analysis and post-callout thesis objects keep account handles at
+    # varying nesting levels. Inspect only fields explicitly named as handles.
+    def collect_handles(value):
+        if isinstance(value, dict):
+            for key, child in value.items():
+                if (
+                    key.casefold() in {
+                        "handle", "username", "screen_name", "user_name",
+                    }
+                    and isinstance(child, str)
+                ):
+                    social_handles.append(child)
+                collect_handles(child)
+        elif isinstance(value, list):
+            for child in value:
+                collect_handles(child)
+
+    collect_handles(assessment)
+    narrative = assessment.get("narrative_analysis")
+    if isinstance(narrative, dict):
+        for field in ("narrative_category", "narrative_summary"):
+            value = narrative.get(field)
+            if isinstance(value, str):
+                identity_parts.append(value)
+    thesis = assessment.get("groq_post_callout_thesis")
+    if isinstance(thesis, dict):
+        thesis_analysis = thesis.get("analysis")
+        if isinstance(thesis_analysis, dict):
+            core_thesis = thesis_analysis.get("core_thesis")
+            if isinstance(core_thesis, dict):
+                value = core_thesis.get("text")
+                if isinstance(value, str):
+                    identity_parts.append(value)
+            positive_points = thesis_analysis.get("positive_points")
+            if isinstance(positive_points, list):
+                identity_parts.extend(
+                    item["text"] for item in positive_points
+                    if isinstance(item, dict)
+                    and isinstance(item.get("text"), str)
+                )
+    return any(
+        _TEK_UTILITY_CALL_PATTERN.search(_split_compound_words(value))
+        for value in identity_parts
+        if isinstance(value, str) and value
+    ) or any(
+        _TEK_SOCIAL_HANDLE_PATTERN.search(
+            _split_compound_words(value).casefold()
+        )
+        for value in social_handles if value
+    )
+
+
 def _callout_embed(callout):
     features = json.loads(callout.get("decision_features_json") or "{}")
     assessment = json.loads(callout.get("assessment_json") or "{}")
@@ -491,8 +608,14 @@ def _callout_embed(callout):
     profile = profile if isinstance(profile, dict) else {}
     snapshot = snapshot if isinstance(snapshot, dict) else {}
     mint = callout.get("mint", "Unavailable")
-    token_name = profile.get("name")
-    token_symbol = profile.get("symbol")
+    token_name = (
+        assessment.get("token_name")
+        or profile.get("name")
+    )
+    token_symbol = (
+        assessment.get("token_symbol")
+        or profile.get("symbol")
+    )
     target_side = snapshot.get("target_token_side")
     is_verified_target_pair = (
         snapshot.get("pairing_status") == "verified_exact_mint"
@@ -521,10 +644,23 @@ def _callout_embed(callout):
     else:
         token_title = f"Token {mint[:8]}" if isinstance(mint, str) else "Token"
 
+    is_tek_coin = _is_tek_or_utility_coin(
+        mint, token_name, token_symbol, profile, assessment
+    )
+
+    dexscreener_url = f"https://dexscreener.com/solana/{mint}"
+    token_heading = (
+        f"[{token_title}]({dexscreener_url})" if is_tek_coin else token_title
+    )
     embed = discord.Embed(
-        title=token_title[:256],
-        description=f"**Mint:** `{mint}`",
-        url=f"https://dexscreener.com/solana/{mint}",
+        title=(
+            "TEK COIN (VOLUME CALL)" if is_tek_coin else token_title[:256]
+        ),
+        description=(
+            f"**{token_heading}**\n**Mint:** `{mint}`"
+            if is_tek_coin else f"**Mint:** `{mint}`"
+        ),
+        url=None if is_tek_coin else dexscreener_url,
         color=0x4169E1,
     )
     image_url = profile.get("image_url")
@@ -547,6 +683,8 @@ def _callout_embed(callout):
         )
     else:
         confidence_text = _callout_confidence_text(callout)
+    if is_tek_coin:
+        confidence_text = "LOW CONFIDENCE / HIGH RISK"
     embed.add_field(name="Confidence", value=confidence_text[:1024], inline=False)
 
     if thesis_generated:
@@ -572,6 +710,31 @@ def _callout_embed(callout):
                 thesis_text = (
                     f"**{heading}**\n"
                     + "\n".join(f"> {text}" for text in point_texts)
+                )
+            citations = list(dict.fromkeys(
+                evidence_id
+                for item in positive_points[:3]
+                if isinstance(item, dict)
+                for evidence_id in item.get("evidence_ids", [])
+                if isinstance(evidence_id, str)
+            ))
+            if citations:
+                thesis_text += "\n\n**Evidence**\n" + "\n".join(
+                    f"<{url}>"
+                    for evidence_id in citations
+                    if isinstance(
+                        (url := thesis.get("evidence", {}).get(
+                            evidence_id, {}
+                        ).get("permalink")
+                        or thesis.get("evidence", {}).get(
+                            evidence_id, {}
+                        ).get("source_url")
+                        or thesis.get("evidence", {}).get(
+                            evidence_id, {}
+                        ).get("url")),
+                        str,
+                    )
+                    and url.startswith("https://")
                 )
             else:
                 thesis_text = ""
@@ -618,7 +781,7 @@ def _callout_embed(callout):
         thesis_text = "Thesis unavailable after bounded retries."
     else:
         thesis_text = "Thesis is being generated."
-    thesis_text = str(thesis_text)
+    thesis_text = hide_thesis_provider_names(str(thesis_text))
     if len(thesis_text) > 850:
         thesis_text = thesis_text[:847].rstrip() + "..."
     embed.add_field(name="Thesis", value=thesis_text, inline=False)
@@ -628,15 +791,13 @@ def _callout_embed(callout):
         inline=False,
     )
     embed.add_field(
-        name="Price change (5m / 1h / 24h)",
+        name="Price change (5m / 1h)",
         value=(
-            f"5m: {_momentum_window_text(metrics, 'm5')}\n"
-            f"1h: {_momentum_window_text(metrics, 'h1')}\n"
-            f"24h: {_momentum_window_text(metrics, 'h24')}"
+            f"5m: {_provider_price_change_text(metrics, 'm5')}\n"
+            f"1h: {_provider_price_change_text(metrics, 'h1')}"
         ),
         inline=False,
     )
-
     return embed
 
 
@@ -727,6 +888,7 @@ class HunterBot(commands.Bot):
         super().__init__(*args, **kwargs)
         self.callout_task = None
         self.callout_scan_task = None
+        self.callout_price_change_task = None
         self.thesis_task = None
         self.callout_channel = None
         self._callout_channel_retry_at = 0.0
@@ -755,6 +917,10 @@ class HunterBot(commands.Bot):
         self.callout_task = asyncio.create_task(
             self._callout_dispatch_loop(), name="hunter-callout-dispatch"
         )
+        self.callout_price_change_task = asyncio.create_task(
+            self._callout_price_change_loop(),
+            name="hunter-callout-price-change",
+        )
         self.thesis_task = asyncio.create_task(
             self._thesis_enrichment_loop(), name="hunter-thesis-enrichment"
         )
@@ -769,6 +935,7 @@ class HunterBot(commands.Bot):
         for task in (
             self.callout_scan_task,
             self.callout_task,
+            self.callout_price_change_task,
             self.thesis_task,
         ):
             if task is not None:
@@ -806,6 +973,19 @@ class HunterBot(commands.Bot):
                 logger.exception("Automatic callout scan failed.")
             await asyncio.sleep(CALLOUT_SCAN_SECONDS)
 
+    async def _callout_price_change_loop(self):
+        """Collect exact-pair price history for pending eligibility checks."""
+        await self.wait_until_ready()
+        while not self.is_closed():
+            try:
+                processed = await asyncio.to_thread(
+                    process_next_callout_price_change_job
+                )
+            except Exception:
+                logger.exception("Exact-pair price history worker failed.")
+                processed = False
+            await asyncio.sleep(0.5 if processed else 2)
+
     async def _callout_dispatch_loop(self):
         await self.wait_until_ready()
         while not self.is_closed():
@@ -829,6 +1009,11 @@ class HunterBot(commands.Bot):
                         CALLOUT_CHANNEL_ID,
                         type(self.callout_channel).__name__,
                     )
+                pending_mentions = await asyncio.to_thread(
+                    get_pending_callout_access_mentions
+                )
+                for callout in pending_mentions:
+                    await self._send_access_role_mention(callout)
                 for callout in pending:
                     try:
                         embed = _callout_embed(callout)
@@ -940,6 +1125,7 @@ class HunterBot(commands.Bot):
                                 if queued_at_ms is not None else "unknown",
                                 discord_send_ms,
                             )
+                            await self._send_access_role_mention(callout)
                 outcome_updates = await asyncio.to_thread(
                     get_pending_callout_outcome_updates
                 )
@@ -1052,6 +1238,62 @@ class HunterBot(commands.Bot):
                             mark_callout_thesis_message_updated,
                             callout["id"],
                         )
+                price_change_updates = await asyncio.to_thread(
+                    get_pending_callout_price_change_message_updates
+                )
+                for callout in price_change_updates:
+                    try:
+                        message = await self.callout_channel.fetch_message(
+                            int(callout["discord_message_id"])
+                        )
+                        await message.edit(embed=_callout_embed(callout))
+                    except discord.NotFound:
+                        logger.info(
+                            "Discord message for DexScreener price change is "
+                            "missing or deleted; marking update terminally "
+                            "for callout id=%s.",
+                            callout["id"],
+                        )
+                        await asyncio.to_thread(
+                            mark_callout_price_change_message_updated,
+                            callout["id"],
+                            True,
+                        )
+                    except discord.Forbidden as error:
+                        logger.error(
+                            "Could not update DexScreener price change on "
+                            "Discord for callout id=%s: %s",
+                            callout["id"],
+                            error,
+                        )
+                        await asyncio.to_thread(
+                            mark_callout_price_change_message_updated,
+                            callout["id"],
+                            True,
+                        )
+                    except (TypeError, ValueError) as error:
+                        logger.error(
+                            "Callout id=%s has an invalid Discord message ID: %s",
+                            callout["id"],
+                            error,
+                        )
+                        await asyncio.to_thread(
+                            mark_callout_price_change_message_updated,
+                            callout["id"],
+                            True,
+                        )
+                    except discord.HTTPException as error:
+                        logger.warning(
+                            "DexScreener price change update will be retried "
+                            "for callout id=%s, status=%s.",
+                            callout["id"],
+                            getattr(error, "status", "unknown"),
+                        )
+                    else:
+                        await asyncio.to_thread(
+                            mark_callout_price_change_message_updated,
+                            callout["id"],
+                        )
             except asyncio.CancelledError:
                 raise
             except discord.Forbidden as error:
@@ -1075,6 +1317,70 @@ class HunterBot(commands.Bot):
             except Exception:
                 logger.exception("Automatic callout dispatch failed.")
             await asyncio.sleep(CALLOUT_DISPATCH_SECONDS)
+
+    async def _send_access_role_mention(self, callout):
+        callout_id = callout.get("id")
+        started = await asyncio.to_thread(
+            mark_callout_access_mention_sending, callout_id
+        )
+        if not started:
+            return
+        guild = getattr(self.callout_channel, "guild", None)
+        role = next((
+            candidate for candidate in getattr(guild, "roles", ())
+            if candidate.name.casefold() == "access"
+        ), None)
+        if role is None and guild is not None:
+            try:
+                roles = await guild.fetch_roles()
+                role = next((
+                    candidate for candidate in roles
+                    if candidate.name.casefold() == "access"
+                ), None)
+            except Exception as error:
+                await asyncio.to_thread(
+                    mark_callout_access_mention_result, callout_id,
+                    sent=False, error=f"role_lookup_failed:{type(error).__name__}",
+                )
+                logger.exception(
+                    "Could not resolve the Access role after callout id=%s.",
+                    callout_id,
+                )
+                return
+        if role is None:
+            await asyncio.to_thread(
+                mark_callout_access_mention_result, callout_id,
+                sent=False, error="access_role_not_found",
+            )
+            logger.error(
+                "Access role was not found after callout id=%s; mention skipped.",
+                callout_id,
+            )
+            return
+        try:
+            await self.callout_channel.send(
+                role.mention,
+                allowed_mentions=discord.AllowedMentions(
+                    roles=[role], users=False, everyone=False,
+                    replied_user=False,
+                ),
+            )
+        except Exception as error:
+            await asyncio.to_thread(
+                mark_callout_access_mention_result, callout_id,
+                sent=False, error=f"{type(error).__name__}: {error}",
+            )
+            logger.exception(
+                "Could not send Access role mention after callout id=%s.",
+                callout_id,
+            )
+            return
+        await asyncio.to_thread(
+            mark_callout_access_mention_result, callout_id, sent=True
+        )
+        logger.info(
+            "Sent Access role mention after callout id=%s.", callout_id
+        )
 
 
 bot = HunterBot(
@@ -1208,7 +1514,13 @@ def main():
             ROOT, "discord-bot", DB_PATH, lock_path, "rejected",
             error=error,
         )
-        raise
+        logger.info("Discord bot already running; duplicate launch skipped.")
+        print(
+            "Discord bot already running; skipping duplicate launch: "
+            f"{error}",
+            flush=True,
+        )
+        return already_running_exit_code()
     record_runtime_process(
         ROOT, "discord-bot", DB_PATH, lock_path, "acquired"
     )
@@ -1219,6 +1531,15 @@ def main():
             # self.ws.sequence when DNS fails before its first websocket is
             # assigned and its internal reconnect loop retries.
             bot.run(token, reconnect=False)
+        except aiohttp.WSServerHandshakeError as error:
+            if error.status == 429 or error.status >= 500:
+                logger.warning(
+                    "Transient Discord gateway handshake failure status=%s; "
+                    "supervisor will retry.",
+                    error.status,
+                )
+                raise SystemExit(75) from error
+            raise
         except (aiohttp.ClientConnectorError, asyncio.TimeoutError) as error:
             logger.exception(
                 "Discord gateway connection failed before it became ready; "
@@ -1231,4 +1552,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main() or 0)

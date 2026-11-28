@@ -722,10 +722,7 @@ def _validate_runtime_schema(connection):
         "candidate_tracking_exclusions",
         "pumpportal_migration_event_inbox",
         "migration_enrichment_jobs",
-        "pumpportal_token_creation_event_inbox",
-        "pumpportal_curve_tracking",
         "mint_authority_observations",
-        "mint_creation_observations",
         "pumpportal_connection_events",
         "callout_observation_watch_state",
         "tracked_kol_wallets",
@@ -867,6 +864,7 @@ def initialize_solana_tracker_token_info_schema(connection):
             bundler_total_balance REAL,
             bundler_total_percentage REAL,
             risk_bundlers_json TEXT,
+            risk_activity_json TEXT,
             token_profile_json TEXT,
             market_stats_status TEXT,
             market_stats_json TEXT,
@@ -898,6 +896,7 @@ def initialize_solana_tracker_token_info_schema(connection):
         ("bundler_total_balance", "REAL"),
         ("bundler_total_percentage", "REAL"),
         ("risk_bundlers_json", "TEXT"),
+        ("risk_activity_json", "TEXT"),
         ("token_profile_json", "TEXT"),
         ("market_stats_status", "TEXT"),
         ("market_stats_json", "TEXT"),
@@ -965,31 +964,6 @@ def initialize_mint_authority_schema(connection):
             ON mint_authority_observations(mint,observed_at DESC,id DESC);
         CREATE INDEX IF NOT EXISTS idx_mint_authority_observations_due
             ON mint_authority_observations(verification_status,observed_at);
-        """
-    )
-
-
-def initialize_mint_creation_schema(connection):
-    """Store verified token-creation block times and bounded retry state."""
-    connection.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS mint_creation_observations (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            mint TEXT NOT NULL,
-            signature TEXT NOT NULL,
-            observed_at TEXT NOT NULL,
-            block_time TEXT,
-            verification_status TEXT NOT NULL,
-            attempt_count INTEGER NOT NULL DEFAULT 0,
-            next_attempt_at TEXT,
-            evidence_json TEXT NOT NULL,
-            error TEXT,
-            UNIQUE(mint,signature)
-        );
-        CREATE INDEX IF NOT EXISTS idx_mint_creation_observations_verified
-            ON mint_creation_observations(mint,verification_status,block_time);
-        CREATE INDEX IF NOT EXISTS idx_mint_creation_observations_retry
-            ON mint_creation_observations(verification_status,next_attempt_at);
         """
     )
 
@@ -1181,38 +1155,6 @@ def initialize_pumpportal_schema(connection):
         );
         CREATE INDEX IF NOT EXISTS idx_pumpportal_connection_events_time
             ON pumpportal_connection_events(occurred_at,id);
-        CREATE TABLE IF NOT EXISTS pumpportal_token_creation_event_inbox (
-            event_id TEXT PRIMARY KEY,
-            mint TEXT NOT NULL,
-            received_at TEXT NOT NULL,
-            event_json TEXT NOT NULL,
-            processing_status TEXT NOT NULL,
-            processing_error TEXT
-        );
-        CREATE INDEX IF NOT EXISTS idx_pumpportal_create_inbox_mint_time
-            ON pumpportal_token_creation_event_inbox(mint,received_at);
-        CREATE TABLE IF NOT EXISTS pumpportal_curve_tracking (
-            mint TEXT PRIMARY KEY,
-            created_at TEXT NOT NULL,
-            initial_virtual_sol REAL,
-            last_trade_at TEXT,
-            last_signature TEXT,
-            last_tx_type TEXT,
-            market_cap_sol REAL,
-            virtual_sol_reserves REAL,
-            virtual_token_reserves REAL,
-            estimated_progress_pct REAL,
-            trade_count INTEGER NOT NULL DEFAULT 0,
-            buy_count INTEGER NOT NULL DEFAULT 0,
-            sell_count INTEGER NOT NULL DEFAULT 0,
-            pre_migration_eligibility_status TEXT,
-            pre_migration_checks_json TEXT,
-            migration_seen INTEGER NOT NULL DEFAULT 0,
-            unsubscribed_at TEXT,
-            updated_at TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_pumpportal_curve_tracking_active
-            ON pumpportal_curve_tracking(migration_seen,created_at,unsubscribed_at);
         """
     )
     legacy_exists = connection.execute(
@@ -1306,23 +1248,6 @@ def initialize_pumpportal_schema(connection):
     )
     connection.execute(
         """UPDATE migration_enrichment_jobs
-        SET search_status='pending',search_next_attempt_at=NULL,
-            search_fee_total=NULL,search_data_received_at=NULL,
-            search_last_error=NULL,
-            fee_status=CASE WHEN fee_status='skipped_fee_ceiling'
-                THEN 'pending' ELSE fee_status END,
-            fee_next_attempt_at=CASE WHEN fee_status='skipped_fee_ceiling'
-                THEN NULL ELSE fee_next_attempt_at END,
-            dex_status=CASE WHEN dex_status='skipped_fee_ceiling'
-                THEN 'pending' ELSE dex_status END,
-            dex_next_attempt_at=CASE WHEN dex_status='skipped_fee_ceiling'
-                THEN NULL ELSE dex_next_attempt_at END,
-            updated_at=STRFTIME('%Y-%m-%dT%H:%M:%f+00:00','now')
-        WHERE search_status='rejected'
-          AND search_last_error='total_fees_paid_above_2_7_sol'"""
-    )
-    connection.execute(
-        """UPDATE migration_enrichment_jobs
         SET search_status='rejected',
             search_next_attempt_at=NULL,
             search_last_error=COALESCE(
@@ -1333,6 +1258,34 @@ def initialize_pumpportal_schema(connection):
           AND (
               fee_status='skipped_rugcheck_rejected'
               OR dex_status='skipped_rugcheck_rejected'
+          )"""
+    )
+    # An earlier eligibility rule rejected migrations whose fee total was
+    # above 2.7 SOL. That ceiling was removed; reopen only those legacy rows
+    # so the current minimum-only rule can evaluate them.
+    connection.execute(
+        """UPDATE migration_enrichment_jobs
+        SET search_status='pending',search_fee_total=NULL,
+            search_data_received_at=NULL,search_next_attempt_at=NULL,
+            search_last_error=NULL,
+            search_attempt_count=0,search_first_request_at=NULL,
+            fee_status='pending',fee_next_attempt_at=NULL,fee_last_error=NULL,
+            dex_status='pending',dex_next_attempt_at=NULL,dex_last_error=NULL,
+            updated_at=datetime('now')
+        WHERE search_status='rejected'
+          AND search_last_error='total_fees_paid_above_2_7_sol'"""
+    )
+    connection.execute(
+        """UPDATE pumpportal_migration_event_inbox
+        SET processing_status='pending',processed_at=NULL,
+            processing_error='waiting_for_market_snapshot',
+            next_discovery_at=NULL,last_discovery_error=NULL
+        WHERE processing_status='rejected_eligibility'
+          AND processing_error LIKE '%total_fees_paid_above_2_7_sol%'
+          AND event_id IN (
+              SELECT event_id FROM migration_enrichment_jobs
+              WHERE search_status='pending'
+                AND search_last_error IS NULL
           )"""
     )
     connection.execute(
@@ -1358,7 +1311,9 @@ def initialize_pumpportal_schema(connection):
         (event_id,mint,pool,event_received_at,created_at,updated_at)
         SELECT event_id,mint,pool,received_at,received_at,received_at
         FROM pumpportal_migration_event_inbox
-        WHERE mint IS NOT NULL AND processing_status NOT LIKE 'rejected%'"""
+        WHERE mint IS NOT NULL
+          AND processing_status NOT LIKE 'rejected%'
+          AND processing_status<>'coalesced_duplicate'"""
     )
 
 
@@ -1422,6 +1377,8 @@ def initialize_callout_schema(connection):
             outcome_return_pct REAL,
             outcome_resolved_ts TEXT,
             outcome_message_updated INTEGER NOT NULL DEFAULT 0,
+            access_mention_status TEXT NOT NULL DEFAULT 'sent',
+            access_mention_error TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
             UNIQUE (mint, stage),
@@ -1444,6 +1401,22 @@ def initialize_callout_schema(connection):
             ON automatic_callouts (delivery_status, next_attempt_at, id);
         CREATE INDEX IF NOT EXISTS idx_automatic_callouts_time
             ON automatic_callouts (callout_ts DESC);
+        CREATE TABLE IF NOT EXISTS callout_price_change_jobs (
+            snapshot_id INTEGER PRIMARY KEY,
+            mint TEXT NOT NULL,
+            pair_address TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            next_attempt_at TEXT,
+            last_error TEXT,
+            status TEXT NOT NULL DEFAULT 'queued',
+            m5_pct REAL,
+            h1_pct REAL,
+            observed_at TEXT,
+            pair_created_at_ms INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_callout_price_change_jobs_due
+            ON callout_price_change_jobs(status,next_attempt_at,snapshot_id);
         CREATE TABLE IF NOT EXISTS callout_snapshot_rechecks (
             snapshot_id INTEGER PRIMARY KEY,
             mint TEXT NOT NULL,
@@ -1503,13 +1476,13 @@ def initialize_callout_schema(connection):
             "recovery_count INTEGER NOT NULL DEFAULT 0"
         )
     initialize_mint_authority_schema(connection)
-    initialize_mint_creation_schema(connection)
     initialize_kol_wallet_schema(connection)
     callout_columns = {
         row[1] for row in connection.execute(
             "PRAGMA table_info(automatic_callouts)"
         )
     }
+    add_access_mention_state = "access_mention_status" not in callout_columns
     reset_peak_window_tracking = "peak_window_elapsed" not in callout_columns
     for column, definition in (
         ("discord_sent_at", "TEXT"),
@@ -1541,12 +1514,20 @@ def initialize_callout_schema(connection):
         ("outcome_return_pct", "REAL"),
         ("outcome_resolved_ts", "TEXT"),
         ("outcome_message_updated", "INTEGER NOT NULL DEFAULT 0"),
+        ("access_mention_status", "TEXT NOT NULL DEFAULT 'sent'"),
+        ("access_mention_error", "TEXT"),
         ("thesis_message_updated", "INTEGER NOT NULL DEFAULT 0"),
+        ("price_change_message_updated", "INTEGER NOT NULL DEFAULT 0"),
     ):
         if column not in callout_columns:
             connection.execute(
                 f"ALTER TABLE automatic_callouts ADD COLUMN {column} {definition}"
             )
+    if add_access_mention_state:
+        connection.execute(
+            """UPDATE automatic_callouts SET access_mention_status='pending'
+            WHERE delivery_status IN ('queued','sending')"""
+        )
     _ensure_token_lifecycle_job_columns(connection)
     quota_columns = {
         row[1] for row in connection.execute(
@@ -1635,14 +1616,17 @@ SNAPSHOT_ADDITIONS = {
     "volume_acceleration_h6_vs_h24": "REAL",
     "pool_age_minutes": "REAL",
     "token_age_minutes": "REAL",
+    "price_return_m1_pct": "REAL",
     "price_return_m5_pct": "REAL",
     "price_return_h1_pct": "REAL",
     "price_return_h6_pct": "REAL",
     "price_return_h24_pct": "REAL",
+    "price_volatility_m1_pct": "REAL",
     "price_volatility_m5_pct": "REAL",
     "price_volatility_h1_pct": "REAL",
     "price_volatility_h6_pct": "REAL",
     "price_volatility_h24_pct": "REAL",
+    "max_drawdown_m1_pct": "REAL",
     "max_drawdown_m5_pct": "REAL",
     "max_drawdown_h1_pct": "REAL",
     "max_drawdown_h6_pct": "REAL",
@@ -1871,7 +1855,6 @@ def _initialize_connection_schema(connection):
     )
     initialize_pumpportal_schema(connection)
     initialize_mint_authority_schema(connection)
-    initialize_mint_creation_schema(connection)
     initialize_kol_wallet_schema(connection)
     _ensure_token_lifecycle_job_columns(connection)
     snapshot_columns = {

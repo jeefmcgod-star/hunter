@@ -29,7 +29,10 @@ DEFAULT_MONTHLY_REQUEST_BUDGET_PER_KEY = 2_500
 DEFAULT_REQUEST_INTERVAL_SECONDS = 1.0
 DEFAULT_429_COOLDOWN_SECONDS = 1.0
 MAX_RETRY_AFTER_SECONDS = 24 * 60 * 60
-# Every Solana Tracker logical request makes exactly one HTTP attempt.
+MAX_KEY_FAILOVERS_PER_REQUEST = 3
+# Successful logical requests still use one HTTP attempt. Key-specific
+# authentication/credit failures can fail over to distinct keys, at most three
+# times, before Hunter receives a terminal key-exhaustion error.
 FORBIDDEN_KEY_QUARANTINE_SECONDS = 24 * 60 * 60
 _USAGE_SCHEMA_READY = set()
 LOGGER = logging.getLogger(__name__)
@@ -39,6 +42,7 @@ class SolanaTrackerError(RuntimeError):
     def __init__(
         self, message, *, http_status=None, retry_after_seconds=None,
         quota_exhausted=False, provider_blocked=False, provider_message=None,
+        key_failover_exhausted=False, key_quota_exhausted=False,
     ):
         super().__init__(message)
         self.http_status = http_status
@@ -46,6 +50,30 @@ class SolanaTrackerError(RuntimeError):
         self.quota_exhausted = bool(quota_exhausted)
         self.provider_blocked = bool(provider_blocked)
         self.provider_message = provider_message
+        self.key_failover_exhausted = bool(key_failover_exhausted)
+        self.key_quota_exhausted = bool(key_quota_exhausted)
+
+
+def _credit_exhaustion_message(value):
+    if isinstance(value, dict):
+        value = " ".join(
+            str(item) for key, item in value.items()
+            if key.casefold() in {"error", "message", "detail", "code"}
+        )
+    if not isinstance(value, str):
+        return False
+    normalized = value.casefold().replace("_", " ").replace("-", " ")
+    return any(marker in normalized for marker in (
+        "credit exhausted", "credits exhausted", "out of credits",
+        "credits have been exhausted", "credit limit reached",
+        "credit limit exceeded",
+        "monthly credits have been used", "credit usage limit",
+        "insufficient credits", "not enough credits", "credit balance",
+        "insufficient balance",
+        "monthly quota exceeded", "quota exhausted", "quota exceeded",
+        "payment required", "no credits remaining", "no credits available",
+        "no credits",
+    ))
 
 
 def _seconds_until_monthly_budget_reset(now=None):
@@ -92,10 +120,14 @@ def _endpoint_name(path):
 def configured_solana_tracker_api_keys():
     load_dotenv(ROOT / ".env", override=False)
     keys = []
-    # Slots are explicitly enabled here so credentials in Heroku Config Vars
-    # are only used after the operator opts them into the runtime.
-    for slot in range(9, 17):
-        name = f"SOLANA_TRACKER_API_KEY_{slot}"
+    # Accept the unsuffixed key and every numbered key slot.
+    names = ["SOLANA_TRACKER_API_KEY"]
+    names.extend(
+        name for name in os.environ
+        if name.startswith("SOLANA_TRACKER_API_KEY_")
+        and name.rsplit("_", 1)[-1].isdigit()
+    )
+    for name in names:
         value = os.getenv(name, "").strip()
         if value and value not in keys:
             keys.append(value)
@@ -132,8 +164,8 @@ class SolanaTrackerClient:
         if not self.api_keys:
             raise SolanaTrackerError(
                 "No Solana Tracker API key is configured; set "
-                "one or more of SOLANA_TRACKER_API_KEY_9 through "
-                "SOLANA_TRACKER_API_KEY_16."
+                "SOLANA_TRACKER_API_KEY or any numbered "
+                "SOLANA_TRACKER_API_KEY_N slot."
             )
         if (
             not isinstance(max_response_bytes, int)
@@ -243,21 +275,28 @@ class SolanaTrackerClient:
             ) % len(self.api_keys)
         return key
 
-    def _key_blocked_until(self, api_key):
+    def _key_blocked_state(self, api_key):
         fingerprint = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
         connection = self._open_usage_database()
         try:
             row = connection.execute(
-                "SELECT blocked_until FROM provider_key_health "
+                "SELECT blocked_until,last_http_status,provider_message "
+                "FROM provider_key_health "
                 "WHERE key_fingerprint=?",
                 (fingerprint,),
             ).fetchone()
             blocked_until = float(row[0]) if row is not None else 0.0
-            return blocked_until if blocked_until > time.time() else None
+            if blocked_until <= time.time():
+                return None
+            return {
+                "blocked_until": blocked_until,
+                "http_status": row[1],
+                "provider_message": row[2],
+            }
         finally:
             connection.close()
 
-    def _record_forbidden_key(self, api_key, endpoint, response):
+    def _record_forbidden_key(self, api_key, endpoint, response, status=403):
         fingerprint = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
         provider_message = (response.text or "")[:300]
         provider_message = provider_message.replace(api_key, "[redacted]")
@@ -272,7 +311,7 @@ class SolanaTrackerClient:
                     """INSERT INTO provider_key_health
                     (key_fingerprint,endpoint,last_http_status,provider_message,
                      blocked_until,updated_at)
-                    VALUES (?,?,403,?,?,?)
+                    VALUES (?,?,?,?,?,?)
                     ON CONFLICT(key_fingerprint) DO UPDATE SET
                         endpoint=excluded.endpoint,
                         last_http_status=excluded.last_http_status,
@@ -280,9 +319,40 @@ class SolanaTrackerClient:
                         blocked_until=excluded.blocked_until,
                         updated_at=excluded.updated_at""",
                     (
-                        fingerprint, endpoint, provider_message,
+                        fingerprint, endpoint, status, provider_message,
                         blocked_until, observed_at,
                     ),
+                ),
+            )
+        finally:
+            connection.close()
+        return blocked_until, provider_message
+
+    def _record_credit_exhausted_key(
+        self, api_key, endpoint, status, provider_message,
+    ):
+        fingerprint = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+        provider_message = (provider_message or "")[:300].replace(
+            api_key, "[redacted]"
+        )
+        blocked_until = time.time() + _seconds_until_monthly_budget_reset()
+        observed_at = datetime.now(timezone.utc).isoformat()
+        connection = self._open_usage_database()
+        try:
+            self._write(
+                connection, "quarantine_credit_exhausted_api_key",
+                lambda: connection.execute(
+                    """INSERT INTO provider_key_health
+                    (key_fingerprint,endpoint,last_http_status,provider_message,
+                     blocked_until,updated_at) VALUES (?,?,?,?,?,?)
+                    ON CONFLICT(key_fingerprint) DO UPDATE SET
+                      endpoint=excluded.endpoint,
+                      last_http_status=excluded.last_http_status,
+                      provider_message=excluded.provider_message,
+                      blocked_until=excluded.blocked_until,
+                      updated_at=excluded.updated_at""",
+                    (fingerprint, endpoint, status, provider_message,
+                     blocked_until, observed_at),
                 ),
             )
         finally:
@@ -583,17 +653,31 @@ class SolanaTrackerClient:
         finally:
             connection.close()
 
-    def get_json(self, path, *, params=None):
+    def get_json(
+        self, path, *, params=None, _key_failovers=0,
+        _credit_failure_seen=False, _tried_key_fingerprints=(),
+        _allow_key_failover=True, _fixed_api_key=None, _timeout=None,
+    ):
         if not isinstance(path, str) or not path.startswith("/"):
             raise ValueError("Solana Tracker API path must start with '/'.")
         api_key = None
         budget_errors = []
         blocked_keys = []
-        for _ in self.api_keys:
-            candidate = self._next_api_key()
-            blocked_until = self._key_blocked_until(candidate)
-            if blocked_until is not None:
-                blocked_keys.append(blocked_until)
+        tried_key_fingerprints = set(_tried_key_fingerprints)
+        candidates = ([_fixed_api_key] if _fixed_api_key else self.api_keys)
+        for candidate_option in candidates:
+            candidate = (
+                candidate_option if _fixed_api_key
+                else self._next_api_key()
+            )
+            candidate_fingerprint = hashlib.sha256(
+                candidate.encode("utf-8")
+            ).hexdigest()
+            if candidate_fingerprint in tried_key_fingerprints:
+                continue
+            blocked_state = self._key_blocked_state(candidate)
+            if blocked_state is not None:
+                blocked_keys.append(blocked_state)
                 continue
             try:
                 self._reserve_monthly_request(candidate)
@@ -603,6 +687,7 @@ class SolanaTrackerClient:
                 budget_errors.append(error)
                 continue
             api_key = candidate
+            tried_key_fingerprints.add(candidate_fingerprint)
             break
         if api_key is None:
             retry_delays = [
@@ -610,19 +695,34 @@ class SolanaTrackerClient:
                 if error.retry_after_seconds is not None
             ]
             retry_delays.extend(
-                max(1.0, blocked_until - time.time())
-                for blocked_until in blocked_keys
+                max(1.0, item["blocked_until"] - time.time())
+                for item in blocked_keys
             )
             if blocked_keys:
+                all_keys_unavailable = (
+                    len(blocked_keys) + len(budget_errors)
+                    >= len(self.api_keys)
+                )
+                credit_failure_seen = _credit_failure_seen or any(
+                    item["http_status"] == 402
+                    or _credit_exhaustion_message(item["provider_message"])
+                    for item in blocked_keys
+                )
                 raise SolanaTrackerError(
-                    "Solana Tracker API keys are quarantined after HTTP 403; "
-                    "check API-key access and provider entitlement.",
+                    "No usable Solana Tracker API key remains; check key "
+                    "credits, access, and the local request budget.",
                     retry_after_seconds=(
                         min(retry_delays) if retry_delays
                         else FORBIDDEN_KEY_QUARANTINE_SECONDS
                     ),
                     quota_exhausted=bool(budget_errors),
                     provider_blocked=True,
+                    key_failover_exhausted=(
+                        _key_failovers > 0 or all_keys_unavailable
+                    ),
+                    key_quota_exhausted=(
+                        all_keys_unavailable and credit_failure_seen
+                    ),
                 )
             raise SolanaTrackerError(
                 "Solana Tracker monthly request budget is exhausted for all "
@@ -632,14 +732,21 @@ class SolanaTrackerClient:
                     for error in budget_errors
                 ) if budget_errors else None,
                 quota_exhausted=bool(budget_errors),
+                key_failover_exhausted=(
+                    len(budget_errors) >= len(self.api_keys)
+                ),
             ) from (budget_errors[-1] if budget_errors else None)
         endpoint = _endpoint_name(path)
         self._wait_for_request_slot()
         try:
+            request_kwargs = {
+                "params": params,
+                "headers": {"x-api-key": api_key},
+            }
+            if _timeout is not None:
+                request_kwargs["timeout"] = _timeout
             response = self.client.get(
-                f"{self.base_url}{path}",
-                params=params,
-                headers={"x-api-key": api_key},
+                f"{self.base_url}{path}", **request_kwargs,
             )
         except httpx.HTTPError as error:
             self._record_endpoint_attempt(
@@ -672,20 +779,101 @@ class SolanaTrackerClient:
         if not 200 <= response.status_code < 300:
             blocked_until = None
             provider_message = None
-            if response.status_code == 403:
+            raw_message = (response.text or "")[:500]
+            is_credit_error = (
+                response.status_code == 402
+                or _credit_exhaustion_message(raw_message)
+            )
+            if is_credit_error:
+                blocked_until, provider_message = self._record_credit_exhausted_key(
+                    api_key, endpoint, response.status_code, raw_message
+                )
+                self._record_endpoint_outcome(endpoint)
+                LOGGER.warning(
+                    "Solana Tracker key credit/quota exhausted; key quarantined "
+                    "key_fingerprint=%s endpoint=%s retry_at=%s",
+                    hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16],
+                    endpoint,
+                    datetime.fromtimestamp(
+                        blocked_until, timezone.utc
+                    ).isoformat(),
+                )
+                if (
+                    _allow_key_failover
+                    and _key_failovers < MAX_KEY_FAILOVERS_PER_REQUEST
+                    and len(tried_key_fingerprints) < len(self.api_keys)
+                ):
+                    LOGGER.info(
+                        "Solana Tracker key credits exhausted; switching to "
+                        "the next distinct configured key endpoint=%s "
+                        "switch=%s/%s",
+                        endpoint, _key_failovers + 1,
+                        MAX_KEY_FAILOVERS_PER_REQUEST,
+                    )
+                    return self.get_json(
+                        path, params=params,
+                        _key_failovers=_key_failovers + 1,
+                        _credit_failure_seen=True,
+                        _tried_key_fingerprints=tuple(tried_key_fingerprints),
+                        _allow_key_failover=_allow_key_failover,
+                        _fixed_api_key=_fixed_api_key,
+                    )
+                raise SolanaTrackerError(
+                    "Solana Tracker credits were exhausted across the "
+                    "configured key failover attempts.",
+                    http_status=response.status_code,
+                    retry_after_seconds=max(1.0, blocked_until - time.time()),
+                    quota_exhausted=True,
+                    provider_blocked=True,
+                    provider_message=provider_message,
+                    key_failover_exhausted=True,
+                    key_quota_exhausted=True,
+                )
+            if response.status_code in {401, 403}:
                 blocked_until, provider_message = self._record_forbidden_key(
-                    api_key, endpoint, response
+                    api_key, endpoint, response, response.status_code
                 )
                 LOGGER.error(
-                    "Solana Tracker API key quarantined after HTTP 403 "
+                    "Solana Tracker API key quarantined after HTTP %s "
                     "key_fingerprint=%s endpoint=%s retry_at=%s "
                     "provider_message=%s",
+                    response.status_code,
                     hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16],
                     endpoint,
                     datetime.fromtimestamp(
                         blocked_until, timezone.utc
                     ).isoformat(),
                     provider_message or "unavailable",
+                )
+                self._record_endpoint_outcome(endpoint)
+                if (
+                    _allow_key_failover
+                    and _key_failovers < MAX_KEY_FAILOVERS_PER_REQUEST
+                    and len(tried_key_fingerprints) < len(self.api_keys)
+                ):
+                    LOGGER.info(
+                        "Solana Tracker key rejected; switching to the next "
+                        "distinct configured key endpoint=%s switch=%s/%s",
+                        endpoint, _key_failovers + 1,
+                        MAX_KEY_FAILOVERS_PER_REQUEST,
+                    )
+                    return self.get_json(
+                        path, params=params,
+                        _key_failovers=_key_failovers + 1,
+                        _credit_failure_seen=_credit_failure_seen,
+                        _tried_key_fingerprints=tuple(tried_key_fingerprints),
+                        _allow_key_failover=_allow_key_failover,
+                        _fixed_api_key=_fixed_api_key,
+                    )
+                raise SolanaTrackerError(
+                    f"Solana Tracker API key rejected (HTTP {response.status_code}); "
+                    "key failover attempts are exhausted.",
+                    http_status=response.status_code,
+                    retry_after_seconds=max(1.0, blocked_until - time.time()),
+                    provider_blocked=True,
+                    provider_message=provider_message,
+                    key_failover_exhausted=True,
+                    key_quota_exhausted=_credit_failure_seen,
                 )
             self._record_endpoint_outcome(endpoint)
             raise SolanaTrackerError(
@@ -714,6 +902,52 @@ class SolanaTrackerClient:
                 "Solana Tracker returned invalid JSON.",
                 http_status=response.status_code,
             ) from None
+        if _credit_exhaustion_message(payload):
+            provider_message = str(
+                payload.get("message") or payload.get("error") or payload
+            )[:500] if isinstance(payload, dict) else str(payload)[:500]
+            blocked_until, provider_message = self._record_credit_exhausted_key(
+                api_key, endpoint, response.status_code, provider_message
+            )
+            self._record_endpoint_outcome(endpoint)
+            LOGGER.warning(
+                "Solana Tracker response reported exhausted credits; key "
+                "quarantined key_fingerprint=%s endpoint=%s retry_at=%s",
+                hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16],
+                endpoint,
+                datetime.fromtimestamp(blocked_until, timezone.utc).isoformat(),
+            )
+            if (
+                _allow_key_failover
+                and _key_failovers < MAX_KEY_FAILOVERS_PER_REQUEST
+                and len(tried_key_fingerprints) < len(self.api_keys)
+            ):
+                LOGGER.info(
+                    "Solana Tracker response reported exhausted credits; "
+                    "switching to next distinct configured key endpoint=%s "
+                    "switch=%s/%s",
+                    endpoint, _key_failovers + 1,
+                    MAX_KEY_FAILOVERS_PER_REQUEST,
+                )
+                return self.get_json(
+                    path, params=params,
+                    _key_failovers=_key_failovers + 1,
+                    _credit_failure_seen=True,
+                    _tried_key_fingerprints=tuple(tried_key_fingerprints),
+                    _allow_key_failover=_allow_key_failover,
+                    _fixed_api_key=_fixed_api_key,
+                )
+            raise SolanaTrackerError(
+                "Solana Tracker credits were exhausted across the "
+                "configured key failover attempts.",
+                http_status=response.status_code,
+                retry_after_seconds=max(1.0, blocked_until - time.time()),
+                quota_exhausted=True,
+                provider_blocked=True,
+                provider_message=provider_message,
+                key_failover_exhausted=True,
+                key_quota_exhausted=True,
+            )
         self._record_endpoint_outcome(endpoint)
         return payload
 
@@ -738,6 +972,7 @@ class SolanaTrackerClient:
         return payload
 
     def search_tokens(self, query, *, max_fees_total=None, limit=100):
+        """Search indexed tokens, including exact-mint total-fee evidence."""
         if not isinstance(query, str) or not query.strip():
             raise ValueError("Solana Tracker search query must be non-empty.")
         if (
@@ -754,7 +989,9 @@ class SolanaTrackerClient:
                 or not math.isfinite(max_fees_total)
                 or max_fees_total < 0
             ):
-                raise ValueError("max_fees_total must be finite and non-negative.")
+                raise ValueError(
+                    "max_fees_total must be finite and non-negative."
+                )
             params["maxFeesTotal"] = max_fees_total
         payload = self.get_json("/search", params=params)
         if not isinstance(payload, dict) or not isinstance(

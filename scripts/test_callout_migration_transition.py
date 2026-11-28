@@ -2,6 +2,7 @@ import json
 import sqlite3
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 from app import callouts, db
 
@@ -149,169 +150,11 @@ class VerifiedMigrationCalloutTests(unittest.TestCase):
                     **changes,
                 }))
 
-    def test_pre_migration_stage_requires_matching_create_event(self):
-        created_at = datetime.fromtimestamp(1_800_000_000, timezone.utc)
-        evidence = {
-            "pumpportal_token_creation_event": True,
-            "event_id": "pre:create-signature",
-            "received_at": created_at.isoformat(),
-            "event": {
-                "txType": "create",
-                "mint": "TrackedMint",
-                "signature": "create-signature",
-            },
-        }
-        snapshot = {
-            **self.snapshot,
-            "ts": (created_at + timedelta(seconds=1)).isoformat(),
-            "lifecycle_observed_at": created_at.isoformat(),
-            "lifecycle_source": "pumpportal",
-            "lifecycle_launchpad": "pump.fun",
-            "lifecycle_status": "PRE_MIGRATION_CONFIRMED",
-            "lifecycle_mint": "TrackedMint",
-            "lifecycle_evidence_json": json.dumps(evidence),
-        }
 
-        self.assertEqual(callouts._stage(snapshot), "pre-migration")
-        self.assertIsNone(callouts._stage({
-            **snapshot,
-            "lifecycle_evidence_json": json.dumps({
-                **evidence,
-                "event": {
-                    **evidence["event"],
-                    "signature": "different-signature",
-                },
-            }),
-        }))
 
-    def test_pre_migration_frozen_rule_uses_the_requested_9k_liquidity_floor(self):
-        pre_rule = callouts._read_rule("pre-migration")
-        post_rule = callouts._read_rule("post-migration")
-        pre_liquidity = next(
-            item["value"] for item in pre_rule["conditions"]
-            if item.get("field") == "liquidity_usd"
-        )
-        post_liquidity = next(
-            item["value"] for item in post_rule["conditions"]
-            if item.get("field") == "liquidity_usd"
-        )
 
-        self.assertEqual(pre_liquidity, 9_000)
-        self.assertEqual(post_liquidity, 10_000)
 
-    def test_pre_migration_age_gate_uses_verified_creation_time(self):
-        db.initialize_mint_creation_schema(self.connection)
-        decision_time = datetime.fromtimestamp(1_800_000_000, timezone.utc)
-        created_at = decision_time - timedelta(minutes=59, seconds=59)
-        self.connection.execute(
-            """INSERT INTO mint_creation_observations
-            (mint,signature,observed_at,block_time,verification_status,
-             evidence_json)
-            VALUES ('TrackedMint','create-signature',?,?,'verified','{}')""",
-            (decision_time.isoformat(), created_at.isoformat()),
-        )
-        snapshot = {"mint": "TrackedMint", "ts": decision_time.isoformat()}
 
-        self.assertEqual(
-            callouts._premigration_token_age_gate(
-                self.connection, snapshot
-            )["status"],
-            "PASS",
-        )
-        self.connection.execute(
-            "UPDATE mint_creation_observations SET block_time=?",
-            ((decision_time - timedelta(minutes=60)).isoformat(),),
-        )
-        self.assertEqual(
-            callouts._premigration_token_age_gate(
-                self.connection, snapshot
-            )["status"],
-            "FAIL",
-        )
-
-    def test_pre_migration_search_fee_gate_requires_at_least_2_5_sol(self):
-        db.initialize_pumpportal_schema(self.connection)
-        decision_time = datetime.fromtimestamp(1_800_000_000, timezone.utc)
-        event = {
-            "txType": "create",
-            "mint": "TrackedMint",
-            "signature": "create-signature",
-        }
-        self.connection.execute(
-            """INSERT INTO pumpportal_token_creation_event_inbox
-            (event_id,mint,received_at,event_json,processing_status)
-            VALUES ('create-signature','TrackedMint',?,?,'candidate_saved')""",
-            (decision_time.isoformat(), json.dumps(event)),
-        )
-        self.connection.execute(
-            """INSERT INTO migration_enrichment_jobs
-            (event_id,mint,event_received_at,search_status,search_fee_total,
-             search_data_received_at,created_at,updated_at)
-            VALUES ('pre:create-signature','TrackedMint',?,'complete',2.5,?,?,?)""",
-            (
-                decision_time.isoformat(),
-                decision_time.isoformat(),
-                decision_time.isoformat(),
-                decision_time.isoformat(),
-            ),
-        )
-        snapshot = {
-            "mint": "TrackedMint",
-            "ts": decision_time.isoformat(),
-            "lifecycle_evidence_json": json.dumps({
-                "event_id": "pre:create-signature",
-            }),
-        }
-
-        self.assertEqual(
-            callouts._premigration_search_fee_gate(
-                self.connection, snapshot
-            )["status"],
-            "PASS",
-        )
-        self.connection.execute(
-            """UPDATE migration_enrichment_jobs SET search_fee_total=2.499
-            WHERE event_id='pre:create-signature'"""
-        )
-        self.assertEqual(
-            callouts._premigration_search_fee_gate(
-                self.connection, snapshot
-            )["status"],
-            "FAIL",
-        )
-
-    def test_unverified_rugcheck_cluster_shape_defers_callout(self):
-        self.connection.execute(
-            """CREATE TABLE security_observations (
-                id INTEGER PRIMARY KEY,
-                mint TEXT NOT NULL,
-                observed_at TEXT NOT NULL,
-                report_parse_status TEXT,
-                report_semantic_status TEXT,
-                report_json TEXT
-            )"""
-        )
-        observed_at = datetime.fromtimestamp(1_800_000_000, timezone.utc)
-        self.connection.execute(
-            """INSERT INTO security_observations
-            (mint,observed_at,report_parse_status,report_semantic_status,
-             report_json)
-            VALUES ('TrackedMint',?,'valid','valid',?)""",
-            (
-                observed_at.isoformat(),
-                json.dumps({"insiderNetworks": [{"share": 0.2}]}),
-            ),
-        )
-
-        result = callouts._premigration_single_cluster_gate(
-            self.connection,
-            {"mint": "TrackedMint", "ts": observed_at.isoformat()},
-        )
-
-        self.assertEqual(result["status"], "UNSUPPORTED")
-        self.assertEqual(
-            result["reason"], "rugcheck_cluster_share_schema_not_verified"
-        )
 
     def test_duplicate_callouts_remain_prevented_by_uniqueness(self):
         db.initialize_callout_schema(self.connection)

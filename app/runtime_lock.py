@@ -16,6 +16,17 @@ class ProcessAlreadyRunningError(RuntimeError):
     pass
 
 
+ALREADY_RUNNING_EXIT_CODE = 73
+
+
+def already_running_exit_code():
+    """Return a benign code for manual launches and a supervisor signal."""
+    return (
+        ALREADY_RUNNING_EXIT_CODE
+        if os.getenv("HUNTER_SUPERVISED") == "1" else 0
+    )
+
+
 def runtime_lock_path(project_root, service):
     project_root = Path(project_root).resolve()
     return project_root / "data" / f"hunter.{service}.lock"

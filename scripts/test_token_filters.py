@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 from app import callouts
 from app import token_analysis
-from app.db import initialize_mint_creation_schema, run_write_transaction
+from app.db import run_write_transaction
 from app.pumpportal import PumpPortalMigrationWorker
 from app.token_filters import (
     CriterionStatus,
@@ -85,6 +85,36 @@ def _provider_authority_evidence(mint, as_of, *, freshness="fresh",
 
 
 class TokenFilterProfileTests(unittest.TestCase):
+    def test_pre_migration_filters_are_configured_but_disabled(self):
+        config_path = Path(__file__).resolve().parents[1] / "config" / "pre_migration_rule.json"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        profile = get_profile("pre_bond")
+
+        self.assertFalse(config["enabled"])
+        self.assertIs(config["requires_bonded"], False)
+        self.assertEqual(config["market_cap_usd"], {
+            "minimum": 8_000, "maximum": 40_000,
+        })
+        self.assertEqual(config["pool_liquidity_usd"]["minimum"], 8_000)
+        self.assertEqual(config["buy_ratio_h24"]["minimum"], 0.60)
+        self.assertEqual(config["volume_to_market_cap_h24"]["minimum"], 0.01)
+        self.assertEqual(config["price_change_m5_pct"]["minimum"], 30)
+        self.assertIsNone(config["price_change_h1_pct"])
+        self.assertEqual(config["fees_paid_sol"]["minimum"], 1)
+        self.assertEqual(config["holder_concentration_max_pct"], {
+            "top1": 35, "top5": 65, "top10": 75,
+        })
+        self.assertEqual(profile["bounds"]["marketCap"], {
+            "min": 8_000, "max": 40_000,
+        })
+        self.assertEqual(profile["bounds"]["liquidity"]["min"], 8_000)
+        self.assertEqual(profile["bounds"]["fees"]["min"], 1)
+
+        with self.assertLogs(callouts.LOGGER, level="WARNING"):
+            self.assertFalse(callouts._filter_profile_allows_snapshot(
+                None, {}, {"mint": "fixture"}, "pre-migration"
+            ))
+
     def test_retired_helius_authority_observation_cannot_satisfy_current_gate(self):
         as_of = "2026-10-15T12:00:00+00:00"
         historical_claim = {
@@ -130,31 +160,6 @@ class TokenFilterProfileTests(unittest.TestCase):
             CriterionStatus.NOT_CONFIGURED,
         )
 
-    def test_post_bond_profile_has_only_requested_filters(self):
-        almost = get_profile("almost_bonded")
-        post = get_profile("post_bond")
-
-        self.assertEqual(almost["bounds"]["marketCap"], {"min": 20000, "max": 100000})
-        self.assertEqual(almost["bounds"]["holders"], {"min": 100, "max": None})
-        self.assertEqual(almost["bounds"]["fees"], {"min": 4, "max": None})
-        self.assertEqual(almost["bounds"]["transactions"], {"min": 100, "max": None})
-        self.assertEqual(post["bounds"]["marketCap"], {"min": 20000, "max": 100000})
-        self.assertEqual(post["bounds"]["holders"], {"min": None, "max": None})
-        self.assertEqual(post["bounds"]["transactions"], {"min": None, "max": None})
-        self.assertEqual(post["bounds"]["fees"], {"min": 1, "max": None})
-        self.assertTrue(post["atLeastOneSocial"])
-        self.assertEqual(
-            post["required_disabled_authorities"],
-            ("mint_authority", "freeze_authority"),
-        )
-        self.assertNotIn("protocols", post)
-        self.assertEqual(
-            almost["protocols"]["disabled"],
-            [
-                "raydium", "pumpAmm", "meteoraAmm", "meteoraAmmV2",
-                "liquidAfAmm", "orca", "wavebreak",
-            ],
-        )
 
     def test_post_bond_market_cap_is_unsupported_without_as_of_market_time(self):
         row = {
@@ -393,376 +398,25 @@ class TokenFilterProfileTests(unittest.TestCase):
                     CriterionStatus.NOT_CONFIGURED,
                 )
 
-    def test_almost_bonded_protocol_mappings_remain_distinct(self):
-        almost = get_profile("almost_bonded")["protocols"]
-        all_names = set(almost["enabled"]) | set(almost["disabled"])
 
-        self.assertEqual(len(all_names), 30)
-        self.assertEqual(
-            set(almost["enabled"]) & set(almost["disabled"]),
-            set(),
-        )
-        supported = set(PROVIDER_RESPONSE_FIXTURES)
-        for name in all_names:
-            with self.subTest(protocol=name):
-                resolved_protocol, _, _ = resolve_protocol(
-                    PROVIDER_RESPONSE_FIXTURES.get(name, {"dex_id": name})
-                )
-                result = evaluate_profile(
-                    "almost_bonded",
-                    PROVIDER_RESPONSE_FIXTURES.get(name, {"dex_id": name}),
-                )
-                expected_status = (
-                    CriterionStatus.PASS
-                    if name in supported and name in almost["enabled"]
-                    else CriterionStatus.FAIL
-                    if name in supported and name in almost["disabled"]
-                    else CriterionStatus.UNSUPPORTED
-                )
-                self.assertEqual(
-                    result.criteria["protocols"].status, expected_status
-                )
-                self.assertEqual(
-                    resolved_protocol, name if name in supported else None
-                )
 
-    def test_profile_copies_do_not_share_mutable_configuration(self):
-        almost = get_profile("almost_bonded")
-        post = get_profile("post_bond")
-        almost["protocols"]["enabled"].clear()
-        almost["bounds"]["marketCap"]["min"] = 1
-        almost["display"]["showQuoteTokens"]["sol"] = False
 
-        self.assertEqual(len(get_profile("almost_bonded")["protocols"]["enabled"]), 23)
-        self.assertNotIn("protocols", post)
-        self.assertEqual(get_profile("almost_bonded")["bounds"]["marketCap"]["min"], 20000)
-        self.assertEqual(post["bounds"]["marketCap"]["min"], 20000)
-        self.assertTrue(post["display"]["showQuoteTokens"]["sol"])
 
-    def test_market_cap_minimum_is_inclusive_for_both_profiles(self):
-        cases = (
-            ("almost_bonded", 20000, CriterionStatus.PASS),
-            ("almost_bonded", 19999, CriterionStatus.FAIL),
-            ("almost_bonded", 20001, CriterionStatus.PASS),
-            ("almost_bonded", 90000, CriterionStatus.PASS),
-            ("almost_bonded", 100000, CriterionStatus.PASS),
-            ("almost_bonded", 100001, CriterionStatus.FAIL),
-            ("post_bond", 20000, CriterionStatus.PASS),
-            ("post_bond", 19999, CriterionStatus.FAIL),
-            ("post_bond", 20001, CriterionStatus.PASS),
-            ("post_bond", 90000, CriterionStatus.PASS),
-            ("post_bond", 100000, CriterionStatus.PASS),
-            ("post_bond", 100001, CriterionStatus.FAIL),
-        )
-        for profile, market_cap, expected in cases:
-            with self.subTest(profile=profile, market_cap=market_cap):
-                result = evaluate_profile(
-                    profile, {"market_cap_usd": market_cap}
-                )
-                self.assertEqual(result.criteria["marketCap"].status, expected)
-                self.assertEqual(
-                    result.criteria["marketCap"].observed_value, market_cap
-                )
-                self.assertEqual(
-                    result.criteria["marketCap"].source_field,
-                    "exact-mint market snapshot market_cap_usd (USD)",
-                )
 
-    def test_market_cap_missing_null_zero_negative_and_malformed_are_distinct(self):
-        missing = evaluate_profile("almost_bonded", {})
-        null = evaluate_profile("almost_bonded", {"market_cap_usd": None})
-        zero = evaluate_profile("almost_bonded", {"market_cap_usd": 0})
-        negative = evaluate_profile("almost_bonded", {"market_cap_usd": -1})
-        malformed = evaluate_profile("almost_bonded", {"market_cap_usd": "3000"})
-        boolean = evaluate_profile("almost_bonded", {"market_cap_usd": True})
-        oversized = evaluate_profile(
-            "almost_bonded", {"market_cap_usd": 10**1000}
-        )
 
-        self.assertEqual(missing.criteria["marketCap"].status, CriterionStatus.UNSUPPORTED)
-        self.assertEqual(missing.criteria["marketCap"].observed_value, {"state": "missing"})
-        self.assertEqual(null.criteria["marketCap"].status, CriterionStatus.UNSUPPORTED)
-        self.assertIsNone(null.criteria["marketCap"].observed_value)
-        self.assertEqual(zero.criteria["marketCap"].status, CriterionStatus.FAIL)
-        self.assertEqual(negative.criteria["marketCap"].status, CriterionStatus.UNSUPPORTED)
-        self.assertEqual(malformed.criteria["marketCap"].status, CriterionStatus.UNSUPPORTED)
-        self.assertEqual(boolean.criteria["marketCap"].status, CriterionStatus.UNSUPPORTED)
-        self.assertEqual(oversized.criteria["marketCap"].status, CriterionStatus.UNSUPPORTED)
 
-    def test_market_cap_never_falls_back_to_fdv_or_legacy_mcap(self):
-        result = evaluate_profile(
-            "almost_bonded", {"fdv_usd": 90000, "mcap": 70000}
-        )
 
-        self.assertEqual(result.criteria["marketCap"].status, CriterionStatus.UNSUPPORTED)
-        self.assertEqual(result.criteria["marketCap"].observed_value, {"state": "missing"})
-        self.assertIn("market_cap_usd", result.criteria["marketCap"].source_field)
 
-    def test_stale_market_cap_is_unsupported_and_retains_timestamp(self):
-        result = evaluate_profile(
-            "almost_bonded",
-            {
-                "market_cap_usd": ObservedField(
-                    5000, stale=True, observed_at="2026-01-01T00:00:00Z"
-                )
-            },
-        )
 
-        self.assertEqual(result.criteria["marketCap"].status, CriterionStatus.UNSUPPORTED)
-        self.assertEqual(result.criteria["marketCap"].observed_value, 5000)
-        self.assertIn("2026-01-01", result.criteria["marketCap"].reason)
 
-    def test_rugcheck_holder_count_supports_almost_bonded_only(self):
-        almost = evaluate_profile("almost_bonded", {"total_holders": 100})
-        below = evaluate_profile("almost_bonded", {"total_holders": 99})
-        post = evaluate_profile("post_bond", {})
 
-        self.assertEqual(almost.criteria["holders"].status, CriterionStatus.PASS)
-        self.assertEqual(
-            almost.criteria["holders"].source_field,
-            "RugCheck.totalHolders -> security_observations.total_holders",
-        )
-        self.assertEqual(below.criteria["holders"].status, CriterionStatus.FAIL)
-        self.assertEqual(post.criteria["holders"].status, CriterionStatus.NOT_CONFIGURED)
 
-    def test_holder_null_missing_invalid_and_stale_values_are_not_passes(self):
-        cases = (
-            ({}, CriterionStatus.UNSUPPORTED),
-            ({"total_holders": None}, CriterionStatus.UNSUPPORTED),
-            ({"total_holders": -1}, CriterionStatus.UNSUPPORTED),
-            ({"total_holders": 100.5}, CriterionStatus.UNSUPPORTED),
-            ({"total_holders": True}, CriterionStatus.UNSUPPORTED),
-            ({"total_holders": ObservedField(100, stale=True)}, CriterionStatus.UNSUPPORTED),
-            ({"total_holders": 0}, CriterionStatus.FAIL),
-        )
-        for fields, expected in cases:
-            with self.subTest(fields=fields):
-                result = evaluate_profile("almost_bonded", fields)
-                self.assertEqual(result.criteria["holders"].status, expected)
-
-    def test_fee_threshold_settings_are_preserved_but_not_mapped_to_other_metrics(self):
-        result = evaluate_profile(
-            "almost_bonded",
-            {
-                "fees": 99,
-                "transactions_h24": 1000,
-                "dex_id": "pumpswap",
-            },
-        )
-
-        self.assertEqual(result.criteria["fees"].status, CriterionStatus.UNSUPPORTED)
-        self.assertEqual(result.criteria["fees"].configured_value["min"], 4)
-        self.assertEqual(result.criteria["transactions"].configured_value["min"], 100)
-        self.assertEqual(
-            result.criteria["fees"].observed_value,
-            {"state": "missing"},
-        )
-        self.assertEqual(result.criteria["transactions"].observed_value, 1000)
-        self.assertEqual(result.criteria["transactions"].status, CriterionStatus.PASS)
-        self.assertEqual(result.criteria["protocols"].observed_value, "pumpAmm")
-        self.assertIn("global_fees_paid_sol", result.criteria["fees"].reason)
-        self.assertIn("h24 buys + sells", result.criteria["transactions"].source_field)
-
-    def test_fee_threshold_boundaries_for_both_profiles(self):
-        cases = (
-            ("almost_bonded", 3.99, CriterionStatus.UNSUPPORTED),
-            ("almost_bonded", 4, CriterionStatus.UNSUPPORTED),
-            ("almost_bonded", 4.01, CriterionStatus.UNSUPPORTED),
-            ("post_bond", 0.99, CriterionStatus.FAIL),
-            ("post_bond", 1, CriterionStatus.PASS),
-            ("post_bond", 1.01, CriterionStatus.PASS),
-        )
-        for profile_name, amount, expected in cases:
-            with self.subTest(profile=profile_name, amount=amount):
-                field = "global_fees_paid_sol" if profile_name == "post_bond" else "fees"
-                result = evaluate_profile(profile_name, {field: amount})
-                self.assertEqual(result.criteria["fees"].status, expected)
-
-    def test_fee_unavailable_invalid_and_stale_states_do_not_pass(self):
-        for profile_name in ("almost_bonded",):
-            for value in (
-                None, -1, "", "5", True, {"lamports": 5},
-                ObservedField(99, stale=True),
-                ObservedField(None, unavailable_reason="Provider request failed."),
-            ):
-                with self.subTest(profile=profile_name, value=value):
-                    result = evaluate_profile(profile_name, {"fees": value})
-                    self.assertEqual(
-                        result.criteria["fees"].status,
-                        CriterionStatus.UNSUPPORTED,
-                    )
-        self.assertEqual(
-            evaluate_profile("almost_bonded", {}).criteria["fees"].status,
-            CriterionStatus.UNSUPPORTED,
-        )
-        self.assertEqual(
-            evaluate_profile("post_bond", {"global_fees_paid_sol": 99})
-            .criteria["fees"].status,
-            CriterionStatus.PASS,
-        )
-
-    def test_incomplete_global_fee_aggregate_remains_unsupported(self):
-        result = evaluate_profile(
-            "almost_bonded",
-            {"fees": ObservedField(
-                5,
-                observed_at="2026-10-12T00:00:00+00:00",
-                unavailable_reason="Historical pool coverage is incomplete.",
-            )},
-        )
-        self.assertEqual(result.criteria["fees"].status, CriterionStatus.UNSUPPORTED)
-
-    def test_fee_missing_stale_failure_and_malformed_states_are_unsupported(self):
-        cases = (
-            ("missing", {}),
-            ("null", {"fees": None}),
-            ("negative", {"fees": ObservedField(-1, unavailable_reason="Invalid source value.")}),
-            ("malformed", {"fees": ObservedField("4 SOL", unavailable_reason="Malformed value.")}),
-            ("stale", {"fees": ObservedField(4, stale=True, unavailable_reason="Stale pool data.")}),
-            ("failed source", {"fees": ObservedField(None, unavailable_reason="provider request failed.")}),
-        )
-        self.assertEqual(
-            evaluate_profile("almost_bonded", {"fees": 0}).criteria["fees"].status,
-            CriterionStatus.UNSUPPORTED,
-        )
-        for label, fields in cases:
-            with self.subTest(state=label):
-                self.assertEqual(
-                    evaluate_profile("almost_bonded", fields).criteria["fees"].status,
-                    CriterionStatus.UNSUPPORTED,
-                )
-                self.assertEqual(
-                    evaluate_profile(
-                        "post_bond",
-                        {
-                            "global_fees_paid_sol": fields.get(
-                                "global_fees_paid_sol",
-                                fields.get("fees"),
-                            )
-                        },
-                    ).criteria["fees"].status,
-                    CriterionStatus.UNSUPPORTED,
-                )
-
-    def test_unverified_fee_data_never_satisfies_threshold_evidence(self):
-        self.assertEqual(
-            get_profile("almost_bonded")["bounds"]["fees"]["min"], 4
-        )
-        for value in (3.99, 4, 4.01):
-            result = evaluate_profile(
-                "almost_bonded",
-                {"transaction_fee_sol": value, "fees": value},
-            )
-            self.assertEqual(
-                result.criteria["fees"].status, CriterionStatus.UNSUPPORTED
-            )
-        self.assertEqual(get_profile("post_bond")["bounds"]["fees"]["min"], 1)
-        self.assertEqual(
-            evaluate_profile(
-                "post_bond",
-                {"global_fees_paid_sol": ObservedField(3.9818671023060306)},
-            ).criteria["fees"].status,
-            CriterionStatus.PASS,
-        )
-        self.assertEqual(
-            evaluate_profile("post_bond", {"global_fees_paid_sol": 99})
-            .criteria["fees"].status,
-            CriterionStatus.PASS,
-        )
-        self.assertEqual(
-            evaluate_profile("almost_bonded", {})
-            .criteria["fees"].status,
-            CriterionStatus.UNSUPPORTED,
-        )
 
 
 class TokenFilterProtocolAndRemainingTests(unittest.TestCase):
-    def test_transaction_count_h24_boundaries_and_invalid_states(self):
-        cases = (
-            (100, CriterionStatus.PASS),
-            (99, CriterionStatus.FAIL),
-            (0, CriterionStatus.FAIL),
-            (-1, CriterionStatus.UNSUPPORTED),
-            (None, CriterionStatus.UNSUPPORTED),
-            ("", CriterionStatus.UNSUPPORTED),
-            ("100", CriterionStatus.UNSUPPORTED),
-            (ObservedField(100, stale=True), CriterionStatus.UNSUPPORTED),
-            (
-                ObservedField(None, unavailable_reason="DexScreener request failed."),
-                CriterionStatus.UNSUPPORTED,
-            ),
-        )
-        for value, expected in cases:
-            with self.subTest(value=value):
-                result = evaluate_profile("almost_bonded", {"transactions_h24": value})
-                self.assertEqual(result.criteria["transactions"].status, expected)
-        missing = evaluate_profile("almost_bonded", {})
-        self.assertEqual(missing.criteria["transactions"].status, CriterionStatus.UNSUPPORTED)
-        post = evaluate_profile("post_bond", {"transactions_h24": 0})
-        self.assertEqual(post.criteria["transactions"].status, CriterionStatus.NOT_CONFIGURED)
 
-    def test_unknown_ambiguous_and_missing_almost_bonded_protocol_mapping_never_passes(self):
-        for observed in (
-            {},
-            {"dex_id": "unrecognized-dex"},
-            {"dex_id": "pumpswap", "launchpad": "some-launchpad"},
-            {"provider_protocol": "pump"},
-            {"provider_protocol": "unknown"},
-            {"launchpad": "pump.fun"},
-        ):
-            with self.subTest(observed=observed):
-                result = evaluate_profile("almost_bonded", observed)
-                self.assertEqual(
-                    result.criteria["protocols"].status,
-                    CriterionStatus.UNSUPPORTED,
-                )
 
-    def test_unverified_transaction_evidence_does_not_guess_protocol_identity(self):
-        unverified_transaction = {
-            "type": "SWAP",
-            "source": "UNKNOWN_SOURCE",
-            "feePayer": "fixture-fee-payer",
-            "tokenTransfers": [{"mint": "fixture-mint", "tokenAmount": 1}],
-            "nativeTransfers": [],
-            "instructions": [
-                {"programId": "fixture-program-id", "accounts": ["fixture-account"]}
-            ],
-        }
-        cases = (
-            {"provider_evidence": [unverified_transaction]},
-            {"provider_protocol": "unknown"},
-            {"provider_evidence": []},
-        )
-        for observation in cases:
-            with self.subTest(observation=observation):
-                self.assertIsNone(resolve_protocol(observation)[0])
-                self.assertEqual(
-                    evaluate_profile("almost_bonded", observation)
-                    .criteria["protocols"].status,
-                    CriterionStatus.UNSUPPORTED,
-                )
-                self.assertNotIn(
-                    "protocols",
-                    evaluate_profile("post_bond", observation).criteria,
-                )
-        self.assertEqual(
-            resolve_protocol({
-                "dex_id": "pumpswap",
-                "provider_protocol": "raydium",
-            })[0],
-            "pumpAmm",
-        )
 
-    def test_provider_fixture_mappings_pass_when_enabled_and_fail_when_disabled(self):
-        for protocol, fixture in PROVIDER_RESPONSE_FIXTURES.items():
-            with self.subTest(protocol=protocol):
-                almost = evaluate_profile("almost_bonded", fixture).criteria["protocols"]
-                self.assertEqual(almost.status, CriterionStatus.FAIL)
-                self.assertNotIn(
-                    "protocols",
-                    evaluate_profile("post_bond", fixture).criteria,
-                )
-                self.assertEqual(almost.observed_value, protocol)
 
     def test_launchpad_identifiers_without_provider_evidence_stay_unresolved(self):
         for identifier in ("pump", "pumpAmm", "liquidAf", "liquidAfAmm",
@@ -771,81 +425,9 @@ class TokenFilterProtocolAndRemainingTests(unittest.TestCase):
                 resolved, _, _ = resolve_protocol({"provider_protocol": identifier})
                 self.assertIsNone(resolved)
 
-    def test_empty_keywords_unset_bounds_and_display_fields_are_not_rules(self):
-        profile = get_profile("almost_bonded")
-        result = evaluate_profile("almost_bonded", {})
 
-        self.assertEqual(profile["searchKeywords"], [])
-        self.assertEqual(profile["excludeKeywords"], [])
-        self.assertEqual(profile["twitterHandles"], [])
-        self.assertEqual(result.criteria["searchKeywords"].status, CriterionStatus.NOT_CONFIGURED)
-        self.assertEqual(result.criteria["excludeKeywords"].status, CriterionStatus.NOT_CONFIGURED)
-        self.assertEqual(result.criteria["twitterHandles"].status, CriterionStatus.NOT_CONFIGURED)
-        for name in (
-            "age", "userCount", "axiomCommunityMembers", "liquidity",
-            "volume", "numBuys", "numSells", "tweetAgeMins",
-        ):
-            self.assertEqual(result.criteria[name].status, CriterionStatus.NOT_CONFIGURED)
-        self.assertNotIn("display", result.criteria)
-        self.assertTrue(profile["display"]["showPumpOffchain"])
-        self.assertTrue(profile["display"]["showCashback"])
-        self.assertTrue(profile["display"]["showBoosted"])
-        self.assertTrue(profile["display"]["showAgents"])
-        self.assertTrue(all(profile["display"]["showQuoteTokens"].values()))
-        self.assertEqual(profile["display"]["tab"], "finalStretch")
 
-    def test_social_presence_semantics_differ_without_inverting_false(self):
-        almost_missing = evaluate_profile("almost_bonded", {})
-        almost_present = evaluate_profile("almost_bonded", {"has_social": True})
-        almost_absent = evaluate_profile("almost_bonded", {"has_social": False})
-        post_absent = evaluate_profile("post_bond", {"has_social": False})
 
-        self.assertEqual(
-            almost_missing.criteria["atLeastOneSocial"].status,
-            CriterionStatus.UNSUPPORTED,
-        )
-        self.assertEqual(
-            almost_present.criteria["atLeastOneSocial"].status,
-            CriterionStatus.PASS,
-        )
-        self.assertEqual(
-            almost_absent.criteria["atLeastOneSocial"].status,
-            CriterionStatus.FAIL,
-        )
-        self.assertEqual(
-            post_absent.criteria["atLeastOneSocial"].status,
-            CriterionStatus.FAIL,
-        )
-        self.assertTrue(get_profile("post_bond")["atLeastOneSocial"])
-
-    def test_false_attribute_settings_are_preserved_but_not_inverted(self):
-        result = evaluate_profile("almost_bonded", {})
-        profile = get_profile("almost_bonded")
-
-        for key in (
-            "dexPaid", "twitterExists", "website", "telegram", "tiktok",
-            "isStreaming", "mustEndInPump",
-        ):
-            self.assertFalse(profile[key])
-            self.assertEqual(result.criteria[key].status, CriterionStatus.NOT_CONFIGURED)
-
-    def test_overall_result_is_blocked_when_required_criteria_are_unsupported(self):
-        result = evaluate_profile(
-            "almost_bonded",
-            {
-                "market_cap_usd": 20000,
-                "total_holders": 100,
-                "has_social": True,
-            },
-        )
-
-        self.assertEqual(result.criteria["marketCap"].status, CriterionStatus.PASS)
-        self.assertEqual(result.criteria["holders"].status, CriterionStatus.PASS)
-        self.assertEqual(result.criteria["fees"].status, CriterionStatus.UNSUPPORTED)
-        self.assertEqual(result.criteria["transactions"].status, CriterionStatus.UNSUPPORTED)
-        self.assertEqual(result.criteria["protocols"].status, CriterionStatus.UNSUPPORTED)
-        self.assertEqual(result.status, OverallStatus.BLOCKED)
-        self.assertGreater(result.summary["UNSUPPORTED"], 0)
 
     def test_post_bond_has_no_configured_holder_or_transaction_requirement(self):
         as_of = "2026-01-01T12:00:00+00:00"
@@ -883,11 +465,13 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
             CREATE TABLE candidates (mint TEXT PRIMARY KEY);
             CREATE TABLE snapshots (
                 id INTEGER PRIMARY KEY,
-                mint TEXT, ts TEXT, market_source_ts TEXT,
+                mint TEXT, target_token_mint TEXT, ts TEXT, market_source_ts TEXT,
                 market_source TEXT, market_data_status TEXT,
                 found INTEGER, dex_id TEXT, pair_address TEXT,
                 pairing_status TEXT, mcap REAL, market_cap_usd REAL,
                 fdv_usd REAL, price_usd REAL, liquidity_usd REAL,
+                volume_h24_usd REAL, price_change_m5_pct REAL,
+                price_change_h1_pct REAL,
                 buys_h24 INTEGER, sells_h24 INTEGER, txns_h24 INTEGER,
                 pair_created_at_ms INTEGER,
                 has_social INTEGER, raw_json TEXT
@@ -905,7 +489,6 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
         callouts.initialize_callout_schema(connection)
         from app.rugcheck_logger import _initialize_database_schema
         _initialize_database_schema(connection)
-        initialize_mint_creation_schema(connection)
         connection.execute(
             """INSERT INTO automatic_callout_scan_state
             (id,last_snapshot_id,updated_at) VALUES (1,0,?)""",
@@ -930,6 +513,7 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
         raw_json=None,
         txns_h24=100,
         liquidity_usd=10_000,
+        volume_h24_usd=None,
         buys_h24=60,
         sells_h24=40,
         lifecycle_source="pumpportal",
@@ -939,35 +523,44 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
     ):
         snapshot_time = datetime.now(timezone.utc).isoformat()
         mint = mint or f"mint-{stage}-{market_cap}"
-        pair_json = raw_json
-        if pair_json is None:
-            pair_json = json.dumps({
-                "chainId": "solana",
-                "pairAddress": "pair",
-                "dexId": dex_id,
-                "baseToken": {"address": mint, "symbol": "TOKEN"},
-                "quoteToken": {"address": "QuoteMint", "symbol": "QUOTE"},
-            })
+        pair_json = raw_json or json.dumps({
+            "chainId": "solana",
+            "pairAddress": "pair",
+            "dexId": dex_id,
+            "baseToken": {"address": mint, "symbol": "TOKEN"},
+            "quoteToken": {"address": "QuoteMint", "symbol": "QUOTE"},
+        })
+        if (
+            volume_h24_usd is None
+            and isinstance(market_cap, (int, float))
+            and not isinstance(market_cap, bool)
+            and market_cap > 0
+        ):
+            volume_h24_usd = market_cap * 0.05
         connection = sqlite3.connect(self.database_path)
-        candidate_cursor = connection.execute(
-            "INSERT INTO candidates (mint) VALUES (?)",
+        connection.execute(
+            """INSERT INTO candidates (mint) VALUES (?)""",
             (mint,),
         )
         snapshot_cursor = connection.execute(
             """INSERT INTO snapshots
-            (mint,ts,market_source_ts,market_source,market_data_status,found,
+            (mint,target_token_mint,ts,market_source_ts,market_source,market_data_status,found,
              dex_id,pair_address,pairing_status,market_cap_usd,price_usd,
-             liquidity_usd,has_social,raw_json,txns_h24,buys_h24,sells_h24)
-            VALUES (?,?,?,'solana_tracker','complete',1,?,?,
-                    'verified_exact_mint',?,1,?,?,?,?,?,?)""",
+             liquidity_usd,volume_h24_usd,price_change_m5_pct,has_social,raw_json,txns_h24,
+             buys_h24,sells_h24)
+            VALUES (?,?,?,?,'solana_tracker','complete',1,?,?,
+                    'verified_exact_mint',?,1,?,?,?,?,?,?,?,?)""",
             (
+                mint,
                 mint,
                 snapshot_time,
                 snapshot_time,
                 dex_id,
                 "pair",
                 market_cap,
-                None if stage == "pre-migration" else liquidity_usd,
+                liquidity_usd,
+                volume_h24_usd,
+                50.0,
                 has_social,
                 pair_json,
                 txns_h24,
@@ -976,23 +569,7 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
             ),
         )
         snapshot_id = snapshot_cursor.lastrowid
-        connection.execute(
-            """INSERT INTO mint_creation_observations
-            (mint,signature,observed_at,block_time,verification_status,
-             attempt_count,evidence_json)
-            VALUES (?,?,?,?, 'verified',1,'{}')""",
-            (
-                mint,
-                f"create-signature-{mint}",
-                snapshot_time,
-                (
-                    datetime.fromisoformat(snapshot_time)
-                    - timedelta(minutes=30)
-                ).isoformat(),
-            ),
-        )
         default_status = {
-            "pre-migration": "CURVE_ACTIVE",
             "post-migration": "MIGRATED_CONFIRMED",
         }.get(stage)
         observed_status = (
@@ -1112,9 +689,10 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
 
     def _scan(
         self, *, mint_status="absent", freeze_status="absent",
-        authority_available=True, fee_observation=None, groq_gate=None,
-        groq_error=None, timing_assessment=None, groq_key="fixture-key",
-        metrics=None, snapshot_features_mock=None,
+        authority_available=True, fee_observation=None,
+        timing_assessment=None,
+        metrics=None, snapshot_features_mock=None, x_followers=500,
+        x_views=1_500, x_post_freshness="fresh",
     ):
         def open_test_database():
             connection = sqlite3.connect(self.database_path)
@@ -1140,6 +718,25 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
             ),
             patch.object(
                 callouts,
+                "scrape_x_evidence",
+                return_value={
+                    "status": "available",
+                    "x_profile": {
+                        "status": "available",
+                        "handle": "fixture",
+                        "followers_count": x_followers,
+                        "observed_at": datetime.now(timezone.utc).isoformat(),
+                    },
+                    "posts": [{
+                        "post_id": "fixture-post",
+                        "views_count": x_views,
+                        "freshness": x_post_freshness,
+                        "published_at": datetime.now(timezone.utc).isoformat(),
+                    }],
+                },
+            ),
+            patch.object(
+                callouts,
                 "_snapshot_features",
                 new=snapshot_features_mock or Mock(return_value=(
                     {
@@ -1154,25 +751,7 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
             patch.object(
                 callouts,
                 "next_configured_groq_api_key",
-                return_value=groq_key,
-            ),
-            patch.object(
-                callouts,
-                "assess_callout_with_groq",
-                side_effect=groq_error,
-            ) if groq_error is not None else patch.object(
-                callouts,
-                "assess_callout_with_groq",
-                return_value=groq_gate or {
-                    "status": "assessed",
-                    "decision": {
-                        "decision": "approve",
-                        "reason": "Fixture assessment approved.",
-                        "evidence_ids": ["snapshot:fixture"],
-                        "risks": [],
-                    },
-                    "social_evidence_status": "unavailable",
-                },
+                return_value=None,
             ),
             patch.object(
                 callouts,
@@ -1341,32 +920,19 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
         )
 
 
-    def test_groq_rejection_is_a_persisted_final_gate(self):
+    def test_groq_decision_does_not_control_callout_eligibility(self):
         self._insert_candidate(
             stage="post-migration", market_cap=20_000, dex_id="pumpswap"
         )
 
-        result = self._scan(groq_gate={
-            "status": "assessed",
-            "decision": {
-                "decision": "reject",
-                "reason": "The evidence does not support a timely callout.",
-                "evidence_ids": ["snapshot:fixture"],
-                "risks": [{
-                    "text": "Current metrics are mixed.",
-                    "evidence_ids": ["snapshot:fixture"],
-                }],
-            },
-        })
-
-        self.assertEqual(result, 0)
+        self.assertEqual(self._scan(), 1)
         connection = sqlite3.connect(self.database_path)
         try:
             self.assertEqual(
                 connection.execute(
                     "SELECT COUNT(*) FROM automatic_callouts"
                 ).fetchone()[0],
-                0,
+                1,
             )
             status, checks_json = connection.execute(
                 """SELECT decision_status,checks_json
@@ -1374,72 +940,31 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
             ).fetchone()
         finally:
             connection.close()
-        self.assertEqual(status, "INELIGIBLE")
-        self.assertEqual(
-            json.loads(checks_json)["groq_final_gate"]["status"], "FAIL"
-        )
+        self.assertEqual(status, "ELIGIBLE")
+        self.assertNotIn("groq_final_gate", json.loads(checks_json))
 
-    def test_groq_unavailable_holds_candidate_for_retry(self):
+    def test_missing_groq_key_does_not_hold_eligibility(self):
         self._insert_candidate(
             stage="post-migration", market_cap=20_000, dex_id="pumpswap"
         )
 
-        with patch.object(callouts, "_filter_profile_allows_snapshot", return_value=True):
-            self.assertEqual(
-                self._scan(groq_error=callouts.SocialAnalysisError(
-                    "synthetic request failure"
-                )),
-                0,
-            )
+        self.assertEqual(self._scan(), 1)
 
         connection = sqlite3.connect(self.database_path)
         try:
             queued = connection.execute(
                 "SELECT COUNT(*) FROM automatic_callouts"
             ).fetchone()[0]
-        finally:
-            connection.close()
-        self.assertEqual(queued, 0)
-        connection = sqlite3.connect(self.database_path)
-        try:
-            retry_count = connection.execute(
+            groq_rechecks = connection.execute(
                 "SELECT COUNT(*) FROM callout_snapshot_rechecks "
-                "WHERE reason='assessment_failed'"
+                "WHERE reason IN ('assessment_failed', 'no_configured_groq_api_keys')"
             ).fetchone()[0]
         finally:
             connection.close()
-        self.assertEqual(retry_count, 1)
+        self.assertEqual(queued, 1)
+        self.assertEqual(groq_rechecks, 0)
 
-    def test_missing_groq_keys_hold_candidate_without_callout(self):
-        self._insert_candidate(
-            stage="post-migration", market_cap=20_000, dex_id="pumpswap"
-        )
-
-        with (
-            patch.object(callouts, "configured_groq_api_keys", return_value=()),
-            patch.object(callouts, "_filter_profile_allows_snapshot", return_value=True),
-        ):
-            self.assertEqual(self._scan(groq_key=None), 0)
-
-        connection = sqlite3.connect(self.database_path)
-        try:
-            queued = connection.execute(
-                "SELECT COUNT(*) FROM automatic_callouts"
-            ).fetchone()[0]
-        finally:
-            connection.close()
-        self.assertEqual(queued, 0)
-        connection = sqlite3.connect(self.database_path)
-        try:
-            retry_count = connection.execute(
-                "SELECT COUNT(*) FROM callout_snapshot_rechecks "
-                "WHERE reason='no_configured_groq_api_keys'"
-            ).fetchone()[0]
-        finally:
-            connection.close()
-        self.assertEqual(retry_count, 1)
-
-    def test_timing_defer_happens_before_groq_request(self):
+    def test_timing_defer_happens_without_a_groq_eligibility_request(self):
         self._insert_candidate(
             stage="post-migration", market_cap=20_000, dex_id="pumpswap"
         )
@@ -1468,81 +993,6 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
             connection.close()
         self.assertNotIn("groq_final_gate", json.loads(checks_json))
 
-    def test_pumpportal_migration_waits_when_authority_evidence_is_unknown(self):
-        mint = "So11111111111111111111111111111111111111112"
-        self._insert_candidate(
-            stage="pre-migration",
-            market_cap=20_000,
-            mint=mint,
-            dex_id="pumpswap",
-        )
-        connection = sqlite3.connect(self.database_path)
-        snapshot_id, snapshot_time = connection.execute(
-            "SELECT id,ts FROM snapshots WHERE mint=?", (mint,)
-        ).fetchone()
-        migration_time = (
-            datetime.fromisoformat(snapshot_time) - timedelta(seconds=1)
-        ).isoformat()
-        worker = PumpPortalMigrationWorker(
-            db_path=self.database_path, api_key="test-key"
-        )
-        with patch("app.pumpportal.utc_now", return_value=migration_time):
-            self.assertTrue(worker._persist_event(connection, {
-                "txType": "migrate",
-                "mint": mint,
-                "signature": "integration-migration-signature",
-                "pool": "pump-amm",
-            }))
-        run_write_transaction(
-            connection,
-            "update_test_snapshot_liquidity",
-            lambda: connection.execute(
-                "UPDATE snapshots SET liquidity_usd=10000 WHERE id=?",
-                (snapshot_id,),
-            ),
-            component="test",
-        )
-        self.assertTrue(
-            worker.associate_snapshots(connection, [(snapshot_id, mint, "pair")])
-        )
-        lifecycle = connection.execute(
-            """SELECT status,source,migration_signature,destination_pool
-            FROM token_lifecycle_observations WHERE snapshot_id=?""",
-            (snapshot_id,),
-        ).fetchone()
-        self.assertEqual(
-            lifecycle,
-            ("MIGRATED_CONFIRMED", "pumpportal",
-             "integration-migration-signature", "pump-amm"),
-        )
-        connection.execute(
-            """INSERT INTO solana_tracker_token_info_observations
-            (mint,snapshot_id,observed_at,status,risk_fee_total,risk_fees_json,
-             token_profile_json)
-            VALUES (?,?,?,'success',10,'{"total":10}',?)""",
-            (mint, snapshot_id, snapshot_time, json.dumps({
-                "status": "available",
-                "mint": mint,
-                "social_links_status": "available",
-                "social_links": [{
-                    "platform": "twitter", "url": "https://x.com/fixture"
-                }],
-            })),
-        )
-        connection.commit()
-        connection.close()
-
-        self.assertEqual(self._scan(authority_available=False), 0)
-        connection = sqlite3.connect(self.database_path)
-        try:
-            self.assertEqual(
-                connection.execute(
-                    "SELECT COUNT(*) FROM automatic_callouts"
-                ).fetchone()[0],
-                0,
-            )
-        finally:
-            connection.close()
 
     def test_market_cap_failure_blocks_callout_without_stopping_tracking(self):
         mint = "mint-post-migration-19999"
@@ -1582,6 +1032,81 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
             json.loads(decision[1])["hard_market_cap_minimum"]["reason"],
             "market_cap_below_minimum",
         )
+
+    def test_missing_rugcheck_final_liquidity_defers_callout_even_without_price_history(self):
+        mint = "mint-post-migration-price-history-pending"
+        snapshot_id = self._insert_candidate(
+            stage="post-migration",
+            market_cap=35_000,
+            mint=mint,
+            dex_id="pumpfun-amm",
+            liquidity_usd=12_000,
+        )
+        connection = sqlite3.connect(self.database_path)
+        connection.execute(
+            """UPDATE snapshots
+            SET price_change_m5_pct=NULL,price_change_h1_pct=NULL
+            WHERE id=?""",
+            (snapshot_id,),
+        )
+        connection.commit()
+        connection.close()
+
+        with patch.object(
+            callouts,
+            "_final_rugcheck_liquidity_check",
+            return_value={
+                "status": "RETRY",
+                "action": "defer",
+                "reason": "final_rugcheck_report_unavailable",
+            },
+        ):
+            self.assertEqual(self._scan(), 0)
+
+        connection = sqlite3.connect(self.database_path)
+        connection.execute(
+            "UPDATE callout_snapshot_rechecks "
+            "SET attempts=1,next_attempt_at='2000-01-01T00:00:00+00:00' "
+            "WHERE snapshot_id=?",
+            (snapshot_id,),
+        )
+        connection.commit()
+        connection.close()
+
+        with patch.object(
+            callouts,
+            "_final_rugcheck_liquidity_check",
+            return_value={
+                "status": "RETRY",
+                "action": "defer",
+                "reason": "final_rugcheck_report_unavailable",
+            },
+        ):
+            self.assertEqual(self._scan(), 0)
+
+        connection = sqlite3.connect(self.database_path)
+        try:
+            event_status = connection.execute(
+                """SELECT processing_status FROM pumpportal_migration_event_inbox
+                WHERE mint=?""",
+                (mint,),
+            ).fetchone()[0]
+            decision_status, decision = connection.execute(
+                """SELECT decision_status,checks_json
+                FROM callout_eligibility_decisions
+                WHERE snapshot_id=?""",
+                (snapshot_id,),
+            ).fetchone()
+            callout_count = connection.execute(
+                "SELECT COUNT(*) FROM automatic_callouts WHERE mint=?",
+                (mint,),
+            ).fetchone()[0]
+        finally:
+            connection.close()
+
+        self.assertEqual(event_status, "rejected_eligibility")
+        self.assertEqual(decision_status, "INELIGIBLE")
+        self.assertEqual(callout_count, 0)
 
     def test_market_cap_above_100k_blocks_callout_without_stopping_tracking(self):
         mint = "mint-post-migration-100001"
@@ -1624,65 +1149,116 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
 
         self.assertEqual(self._scan(), 1)
 
-    def test_token_older_than_one_hour_can_pass_callout_age_gate(self):
-        self._insert_candidate(
-            stage="post-migration",
-            market_cap=30_000,
-            dex_id="pumpswap",
+    def test_x_account_below_minimum_followers_is_ineligible(self):
+        snapshot_id = self._insert_candidate(
+            stage="post-migration", market_cap=30_000, dex_id="pumpswap"
         )
-        connection = sqlite3.connect(self.database_path)
-        snapshot_time = connection.execute(
-            "SELECT ts FROM snapshots"
-        ).fetchone()[0]
-        creation_time = (
-            datetime.fromisoformat(snapshot_time) - timedelta(hours=12)
-        ).isoformat()
-        connection.execute(
-            "UPDATE mint_creation_observations SET block_time=?",
-            (creation_time,),
-        )
-        connection.commit()
-        connection.close()
 
-        self.assertEqual(self._scan(), 1)
+        self.assertEqual(self._scan(x_followers=17), 0)
 
-    def test_verified_token_older_than_one_hour_can_pass_callout_age_gate(self):
-        mint = "mint-post-migration-older-than-12-hours"
-        self._insert_candidate(
-            stage="post-migration",
-            market_cap=30_000,
-            mint=mint,
-            dex_id="pumpswap",
-        )
-        connection = sqlite3.connect(self.database_path)
-        snapshot_time = connection.execute(
-            "SELECT ts FROM snapshots WHERE mint=?", (mint,)
-        ).fetchone()[0]
-        creation_time = (
-            datetime.fromisoformat(snapshot_time)
-            - timedelta(hours=12, seconds=1)
-        ).isoformat()
-        connection.execute(
-            "UPDATE mint_creation_observations SET block_time=? WHERE mint=?",
-            (creation_time, mint),
-        )
-        connection.commit()
-        connection.close()
-
-        self.assertEqual(self._scan(), 1)
         connection = sqlite3.connect(self.database_path)
         try:
             decision = connection.execute(
-                """SELECT decision_status,checks_json
-                FROM callout_eligibility_decisions
-                WHERE snapshot_id=(SELECT id FROM snapshots WHERE mint=?)""",
-                (mint,),
+                "SELECT decision_status,checks_json "
+                "FROM callout_eligibility_decisions WHERE snapshot_id=?",
+                (snapshot_id,),
             ).fetchone()
         finally:
             connection.close()
-        self.assertEqual(decision[0], "ELIGIBLE")
+        checks = json.loads(decision[1])
+        self.assertEqual(decision[0], "INELIGIBLE")
+        self.assertEqual(checks["x_account_attention_gate"]["status"], "FAIL")
+        self.assertEqual(checks["x_account_attention_gate"]["observed_followers"], 17)
 
-    def test_unknown_token_age_does_not_block_callout(self):
+    def test_unavailable_x_follower_count_does_not_block_callout(self):
+        snapshot_id = self._insert_candidate(
+            stage="post-migration", market_cap=30_000, dex_id="pumpswap"
+        )
+
+        self.assertEqual(self._scan(x_followers=None), 1)
+
+        connection = sqlite3.connect(self.database_path)
+        try:
+            decision = connection.execute(
+                "SELECT decision_status,checks_json "
+                "FROM callout_eligibility_decisions WHERE snapshot_id=?",
+                (snapshot_id,),
+            ).fetchone()
+        finally:
+            connection.close()
+        checks = json.loads(decision[1])
+        self.assertEqual(decision[0], "ELIGIBLE")
+        self.assertEqual(
+            checks["x_account_attention_gate"]["status"], "NOT_CONFIGURED"
+        )
+
+    def test_recent_x_post_below_minimum_views_is_ineligible(self):
+        snapshot_id = self._insert_candidate(
+            stage="post-migration", market_cap=30_000, dex_id="pumpswap"
+        )
+
+        self.assertEqual(self._scan(x_views=999), 0)
+
+        connection = sqlite3.connect(self.database_path)
+        try:
+            decision = connection.execute(
+                "SELECT decision_status,checks_json "
+                "FROM callout_eligibility_decisions WHERE snapshot_id=?",
+                (snapshot_id,),
+            ).fetchone()
+        finally:
+            connection.close()
+        checks = json.loads(decision[1])
+        self.assertEqual(decision[0], "INELIGIBLE")
+        gate = checks["x_account_attention_gate"]
+        self.assertEqual(gate["status"], "FAIL")
+        self.assertEqual(gate["observed_post_views"], 999)
+
+    def test_missing_x_post_view_count_does_not_block_callout(self):
+        snapshot_id = self._insert_candidate(
+            stage="post-migration", market_cap=30_000, dex_id="pumpswap"
+        )
+
+        self.assertEqual(self._scan(x_views=None), 1)
+
+        connection = sqlite3.connect(self.database_path)
+        try:
+            decision = connection.execute(
+                "SELECT decision_status,checks_json "
+                "FROM callout_eligibility_decisions WHERE snapshot_id=?",
+                (snapshot_id,),
+            ).fetchone()
+        finally:
+            connection.close()
+        checks = json.loads(decision[1])
+        self.assertEqual(decision[0], "ELIGIBLE")
+        gate = checks["x_account_attention_gate"]
+        self.assertEqual(gate["status"], "NOT_CONFIGURED")
+        self.assertEqual(gate["views_status"], "NOT_CONFIGURED")
+
+    def test_stale_x_post_does_not_block_callout(self):
+        snapshot_id = self._insert_candidate(
+            stage="post-migration", market_cap=30_000, dex_id="pumpswap"
+        )
+
+        self.assertEqual(self._scan(x_post_freshness="stale"), 1)
+
+        connection = sqlite3.connect(self.database_path)
+        try:
+            decision = connection.execute(
+                "SELECT decision_status,checks_json "
+                "FROM callout_eligibility_decisions WHERE snapshot_id=?",
+                (snapshot_id,),
+            ).fetchone()
+        finally:
+            connection.close()
+        checks = json.loads(decision[1])
+        self.assertEqual(decision[0], "ELIGIBLE")
+        self.assertEqual(
+            checks["x_account_attention_gate"]["status"], "NOT_CONFIGURED"
+        )
+
+    def test_callout_does_not_depend_on_mint_creation_tracking(self):
         mint = "mint-post-migration-age-unknown"
         self._insert_candidate(
             stage="post-migration",
@@ -1690,12 +1266,6 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
             mint=mint,
             dex_id="pumpswap",
         )
-        connection = sqlite3.connect(self.database_path)
-        connection.execute(
-            "DELETE FROM mint_creation_observations WHERE mint=?", (mint,)
-        )
-        connection.commit()
-        connection.close()
 
         self.assertEqual(self._scan(), 1)
         connection = sqlite3.connect(self.database_path)
@@ -1709,6 +1279,7 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
         finally:
             connection.close()
         self.assertEqual(decision[0], "ELIGIBLE", decision[1])
+        self.assertNotIn("token_age", json.loads(decision[1]))
 
     def test_callout_hard_guard_rejects_low_cap_even_if_profile_is_misrouted(self):
         snapshot = {
@@ -1725,9 +1296,6 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
         self.assertFalse(allowed)
         self.assertIn("market_cap_below_minimum", captured.records[0].getMessage())
 
-    def test_almost_bonded_3000_cap_is_not_eligible_anymore(self):
-        result = evaluate_profile("almost_bonded", {"market_cap_usd": 3_000})
-        self.assertEqual(result.criteria["marketCap"].status, CriterionStatus.FAIL)
 
     def test_unsupported_gate_evidence_does_not_exclude_candidate(self):
         mint = "mint-post-migration-20000"
@@ -1801,39 +1369,6 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
         self.assertEqual(queued, 0)
         return message, criteria
 
-    def test_pre_migration_candidates_are_never_evaluated_for_callout(self):
-        self._insert_candidate(stage="pre-migration", market_cap=30_000)
-
-        def open_test_database():
-            connection = sqlite3.connect(self.database_path)
-            connection.row_factory = sqlite3.Row
-            return connection
-
-        with (
-            patch.object(
-                callouts, "_open_database", side_effect=open_test_database
-            ),
-            patch.object(
-                callouts,
-                "_filter_profile_allows_snapshot",
-                side_effect=AssertionError(
-                    "Pre-migration snapshots must not reach callout eligibility."
-                ),
-            ),
-            patch.object(callouts, "_snapshot_features"),
-            patch.object(callouts, "_process_ml_shadow_cycle"),
-            patch.object(callouts, "_capture_ml_shadow_decision"),
-        ):
-            self.assertEqual(callouts.scan_new_snapshots(), 0)
-
-        connection = sqlite3.connect(self.database_path)
-        self.assertEqual(
-            connection.execute(
-                "SELECT COUNT(*) FROM automatic_callouts"
-            ).fetchone()[0],
-            0,
-        )
-        connection.close()
 
     def test_post_migration_uses_destination_dex_not_launchpad_as_protocol(self):
         as_of = datetime.now(timezone.utc).isoformat()
@@ -1912,12 +1447,12 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
 
     def test_active_selection_uses_fresh_token_info_fee_proxy(self):
         self._insert_candidate(
-            stage="post-migration", market_cap=30_000, fee_total=0.99
+            stage="post-migration", market_cap=30_000, fee_total=2.09
         )
         self.assertEqual(self._scan(), 0)
 
         self._insert_candidate(
-            stage="post-migration", market_cap=30_001, fee_total=1
+            stage="post-migration", market_cap=30_001, fee_total=2.1
         )
         self.assertEqual(self._scan(), 1)
 
@@ -1928,7 +1463,7 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
         connection = sqlite3.connect(self.database_path)
         connection.execute(
             """UPDATE migration_enrichment_jobs
-            SET search_fee_total=2.69 WHERE mint=?""",
+            SET search_fee_total=1.29 WHERE mint=?""",
             ("mint-post-migration-30000",),
         )
         connection.commit()
@@ -1956,6 +1491,55 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
             stage="post-migration", market_cap=20_000, dex_id="unmapped-dex"
         )
         self.assertEqual(self._scan(), 1)
+
+    def test_low_h24_volume_blocks_post_migration_callout(self):
+        snapshot_id = self._insert_candidate(
+            stage="post-migration",
+            market_cap=30_000,
+            volume_h24_usd=500,
+        )
+
+        self.assertEqual(self._scan(), 0)
+        connection = sqlite3.connect(self.database_path)
+        decision = connection.execute(
+            """SELECT decision_status,checks_json
+            FROM callout_eligibility_decisions WHERE snapshot_id=?""",
+            (snapshot_id,),
+        ).fetchone()
+        connection.close()
+        self.assertEqual(decision[0], "INELIGIBLE")
+        frozen_rule = json.loads(decision[1])["frozen_rule"]
+        self.assertEqual(
+            frozen_rule["criteria"]["volume_to_market_cap_h24"]["status"],
+            "FAIL",
+        )
+
+    def test_missing_h24_volume_blocks_post_migration_callout(self):
+        snapshot_id = self._insert_candidate(
+            stage="post-migration",
+            market_cap=30_000,
+        )
+        connection = sqlite3.connect(self.database_path)
+        connection.execute(
+            "UPDATE snapshots SET volume_h24_usd=NULL WHERE id=?",
+            (snapshot_id,),
+        )
+        connection.commit()
+        connection.close()
+
+        self.assertEqual(self._scan(), 0)
+        connection = sqlite3.connect(self.database_path)
+        decision = connection.execute(
+            """SELECT decision_status,checks_json
+            FROM callout_eligibility_decisions WHERE snapshot_id=?""",
+            (snapshot_id,),
+        ).fetchone()
+        connection.close()
+        self.assertEqual(decision[0], "INELIGIBLE")
+        criteria = json.loads(decision[1])["frozen_rule"]["criteria"]
+        self.assertEqual(
+            criteria["volume_to_market_cap_h24"]["status"], "UNSUPPORTED"
+        )
 
     def test_active_selection_never_uses_legacy_mcap_or_fdv(self):
         snapshot_id = self._insert_candidate(
@@ -2036,94 +1620,6 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
         self.assertEqual(cursor, 1)
         connection.close()
 
-    def test_queued_old_snapshot_recheck_is_processed_without_rewinding_cursor(self):
-        mint = "mint-queued-old-snapshot"
-        self._insert_candidate(
-            stage="pre-migration", market_cap=20_000, dex_id="pumpswap",
-            mint=mint,
-        )
-        connection = sqlite3.connect(self.database_path)
-        snapshot_time = connection.execute(
-            "SELECT ts FROM snapshots WHERE mint=?", (mint,)
-        ).fetchone()[0]
-        snapshot_id = connection.execute(
-            "SELECT id FROM snapshots WHERE mint=?", (mint,)
-        ).fetchone()[0]
-        connection.execute(
-            """INSERT INTO solana_tracker_token_info_observations
-            (mint,snapshot_id,observed_at,status,risk_fee_total,
-             risk_fees_json,token_profile_json)
-            VALUES (?,?,?,'success',10,'{"total":10}',?)""",
-            (mint, snapshot_id, snapshot_time, json.dumps({
-                "status": "available", "mint": mint,
-                "social_links_status": "available",
-                "social_links": [{"platform": "twitter", "url": "https://x.com/a"}],
-            })),
-        )
-        # First scan sees no migration and advances past the snapshot.
-        connection.execute(
-            "DELETE FROM token_lifecycle_observations WHERE snapshot_id=?",
-            (snapshot_id,),
-        )
-        connection.execute(
-            "UPDATE snapshots SET liquidity_usd=10000 WHERE id=?",
-            (snapshot_id,),
-        )
-        connection.commit()
-        connection.close()
-        self.assertEqual(self._scan(), 0)
-
-        connection = sqlite3.connect(self.database_path)
-        connection.execute(
-            """INSERT INTO token_lifecycle_observations
-            (snapshot_id,mint,launchpad,status,observed_at,source,
-             migration_signature,destination_pool,evidence_json)
-            SELECT id,mint,'pump.fun','MIGRATED_CONFIRMED',ts,'pumpportal',
-                   'late-signature','late-pool',?
-            FROM snapshots WHERE id=?""",
-            (
-                json.dumps({
-                    "pumpportal_migration_event": True,
-                    "received_at": snapshot_time,
-                    "event": {
-                        "txType": "migrate",
-                        "mint": mint,
-                        "signature": "late-signature",
-                        "pool": "late-pool",
-                    },
-                }),
-                snapshot_id,
-            ),
-        )
-        connection.execute(
-            """INSERT INTO callout_snapshot_rechecks
-            (snapshot_id,mint,reason,created_at)
-            VALUES (?,?,?,?)""",
-            (
-                snapshot_id,
-                mint,
-                "pumpportal_migration_evidence",
-                datetime.now(timezone.utc).isoformat(),
-            ),
-        )
-        connection.commit()
-        connection.close()
-
-        # Missing RugCheck holder evidence remains unknown and cannot pass the
-        # compulsory holder-concentration gate; the durable recheck is still
-        # consumed without rewinding the normal scan cursor.
-        self.assertEqual(self._scan(fee_observation=ObservedField(10)), 0)
-        connection = sqlite3.connect(self.database_path)
-        cursor = connection.execute(
-            "SELECT last_snapshot_id FROM automatic_callout_scan_state WHERE id=1"
-        ).fetchone()[0]
-        remaining = connection.execute(
-            "SELECT COUNT(*) FROM callout_snapshot_rechecks WHERE snapshot_id=?",
-            (snapshot_id,),
-        ).fetchone()[0]
-        connection.close()
-        self.assertEqual(cursor, snapshot_id)
-        self.assertEqual(remaining, 0)
 
     def test_missing_social_links_block_post_migration_callout(self):
         snapshot_id = self._insert_candidate(

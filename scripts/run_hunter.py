@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT))
 load_dotenv(ROOT / ".env", override=False)
 
 from app.runtime_lock import (
+    ALREADY_RUNNING_EXIT_CODE,
     ProcessAlreadyRunningError,
     ProcessLock,
     record_runtime_process,
@@ -81,6 +82,8 @@ def _validate_configuration(require_discord=True):
 
 def _stop_children(children):
     for name, process in reversed(children):
+        if process is None:
+            continue
         if process.poll() is None:
             LOGGER.info("Stopping Hunter service %s pid=%s.", name, process.pid)
             print(f"Stopping {name}...", flush=True)
@@ -92,6 +95,8 @@ def _stop_children(children):
             except OSError:
                 process.terminate()
     for name, process in reversed(children):
+        if process is None:
+            continue
         if process.poll() is None:
             try:
                 process.wait(timeout=10)
@@ -161,21 +166,40 @@ def _start_service(script):
     )
 
 
+def _service_lock_is_held(script):
+    service_names = {
+        "run_discord_bot": "discord-bot",
+        "run_collector": "collector",
+        "run_rugcheck_logger": "rugcheck",
+    }
+    service = service_names.get(script.stem)
+    if service is None:
+        return False
+    lock = ProcessLock(runtime_lock_path(ROOT, service))
+    try:
+        lock.acquire()
+    except ProcessAlreadyRunningError:
+        return True
+    lock.close()
+    return False
+
+
 def _configure_runtime_logging():
     log_directory = ROOT / "logs"
     log_directory.mkdir(parents=True, exist_ok=True)
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
-        handlers=[
-            RotatingFileHandler(
-                log_directory / "hunter_runtime.log",
-                maxBytes=10 * 1024 * 1024,
-                backupCount=3,
-                encoding="utf-8",
-            ),
-        ],
-    )
+    if not logging.getLogger().handlers:
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s %(levelname)s %(name)s %(message)s",
+            handlers=[
+                RotatingFileHandler(
+                    log_directory / "hunter_runtime.log",
+                    maxBytes=10 * 1024 * 1024,
+                    backupCount=3,
+                    encoding="utf-8",
+                ),
+            ],
+        )
 
 
 def _positive_seconds(value):
@@ -265,6 +289,14 @@ def _console_thesis_worker(stop_event):
                 mint = (
                     result.get("callout_mint", "unknown")
                     if isinstance(result, dict) else "unknown"
+                )
+                entry_mcap = (
+                    result.get("entry_mcap")
+                    if isinstance(result, dict) else None
+                )
+                mcap_str = (
+                    f"${entry_mcap:,.2f}"
+                    if isinstance(entry_mcap, (int, float)) else "n/a"
                 )
                 if isinstance(result, dict) and result.get("status") == "generated":
                     analysis = result.get("analysis", {})
@@ -422,8 +454,40 @@ def _run_services(options):
 
         while deadline is None or time.monotonic() < deadline:
             for child_index, (name, process) in enumerate(tuple(children)):
+                if process is None:
+                    if _service_lock_is_held(service_scripts[name]):
+                        continue
+                    try:
+                        restarted = _start_service(service_scripts[name])
+                    except OSError:
+                        LOGGER.exception(
+                            "Could not restart Hunter service %s.", name
+                        )
+                        continue
+                    children[child_index] = (name, restarted)
+                    LOGGER.info(
+                        "Restarted Hunter service %s after its external "
+                        "owner released the runtime lock pid=%s",
+                        name, restarted.pid,
+                    )
+                    print(
+                        f"Restarted {name} (PID {restarted.pid}).",
+                        flush=True,
+                    )
+                    continue
                 return_code = process.poll()
                 if return_code is not None:
+                    if (
+                        return_code == ALREADY_RUNNING_EXIT_CODE
+                        and _service_lock_is_held(service_scripts[name])
+                    ):
+                        LOGGER.info(
+                            "%s launch skipped because another process "
+                            "already owns its runtime lock; monitoring it.",
+                            name,
+                        )
+                        children[child_index] = (name, None)
+                        continue
                     attempt = restart_attempts.get(name, 0) + 1
                     restart_attempts[name] = attempt
                     delay = _service_restart_delay(attempt)

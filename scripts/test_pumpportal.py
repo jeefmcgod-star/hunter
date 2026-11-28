@@ -1,4 +1,5 @@
 import json
+import socket
 import sqlite3
 import tempfile
 import threading
@@ -9,9 +10,12 @@ from unittest.mock import patch
 
 from app import collector
 from app.pumpportal import (
+    MigrationTransactionUnavailable,
+    PUMP_AMM_PROGRAM_ID,
+    PUMP_PROGRAM_ID,
     PumpPortalMigrationWorker,
+    WEBSOCKET_RECV_QUEUE_LIMIT,
     parse_migration_event,
-    parse_token_creation_event,
     pumpportal_websocket_url,
 )
 from app.db import initialize_pumpportal_schema
@@ -93,90 +97,97 @@ class PumpPortalMigrationTests(unittest.TestCase):
         self.assertIsNotNone(parsed_case_variant)
         self.assertIsNone(parse_migration_event(self._event(signature="")))
 
-    def test_creation_parser_validates_exact_mint_events(self):
-        create = {
-            "txType": "create",
-            "mint": MINT,
-            "signature": "create-signature",
+    def test_pumpswap_migration_uses_onchain_base_mint_not_quote_mint(self):
+        base_mint = "C2MEPrVQuWfW35J5oo4yBju2hKnrGQZDxjaLAPzwpump"
+        quote_mint = "Pren1FvFX6J3E4kXhJuCiAD5aDmGEb7qJRncwA8Lkhw"
+        event = self._event(
+            mint=quote_mint,
+            signature="migration-v2-signature",
+            pool="pump-amm",
+        )
+        transaction = {
+            "meta": {"err": None},
+            "transaction": {
+                "signatures": [event["signature"]],
+                "message": {
+                    "instructions": [{
+                        "programId": PUMP_PROGRAM_ID,
+                        "data": "YQq8B6nbicx",
+                        "accounts": [
+                            "11111111111111111111111111111111",
+                            "11111111111111111111111111111111",
+                            base_mint,
+                            quote_mint,
+                            PUMP_AMM_PROGRAM_ID,
+                        ],
+                    }],
+                },
+            },
         }
 
-        self.assertEqual(
-            parse_token_creation_event(create)["signature"],
-            "create-signature",
-        )
-        self.assertEqual(
-            parse_token_creation_event({
-                **create, "txType": " CREATE "
-            })["signature"],
-            "create-signature",
-        )
-        self.assertIsNone(parse_token_creation_event({
-            **create, "signature": ""
-        }))
+        class FakeResponse:
+            status_code = 200
 
-    def test_token_creation_is_durably_persisted_and_idempotent(self):
-        event = {
-            "txType": "create",
-            "mint": MINT,
-            "signature": "create-signature",
-            "symbol": "NEW",
-            "vSolInBondingCurve": 30.0,
-        }
-        received_at = "2026-10-15T12:00:00+00:00"
-        self.connection.execute(
-            """INSERT INTO snapshots (mint,ts,found,pair_address)
-            VALUES (?,?,1,'existing-pool')""",
-            (MINT, received_at),
-        )
+            @staticmethod
+            def json():
+                return {"result": transaction}
 
-        self.assertTrue(self.worker._persist_token_creation(
-            self.connection, event, received_at=received_at
-        ))
-        self.assertFalse(self.worker._persist_token_creation(
-            self.connection, event, received_at=received_at
-        ))
+        with tempfile.TemporaryDirectory() as directory:
+            self.worker.spool_path = Path(directory) / "spool"
+            self.worker._spool_event(event)
+            with patch(
+                "app.pumpportal.httpx.post",
+                return_value=FakeResponse(),
+            ) as rpc_post:
+                self.worker._replay_spooled_events(self.connection)
+
+        row = self.connection.execute(
+            """SELECT mint,event_json,processing_status
+            FROM pumpportal_migration_event_inbox WHERE event_id=?""",
+            (event["signature"],),
+        ).fetchone()
+        self.assertEqual(row[0], base_mint)
+        self.assertEqual(row[2], "pending")
+        stored_event = json.loads(row[1])
+        self.assertEqual(stored_event["mint"], base_mint)
+        self.assertEqual(stored_event["provider_reported_mint"], quote_mint)
         self.assertEqual(
             self.connection.execute(
-                """SELECT processing_status FROM
-                pumpportal_token_creation_event_inbox
-                WHERE event_id='create-signature'"""
+                "SELECT mint FROM migration_enrichment_jobs WHERE event_id=?",
+                (event["signature"],),
             ).fetchone(),
-            ("candidate_saved",),
+            (base_mint,),
         )
-        self.assertEqual(
-            self.connection.execute(
-                """SELECT mint,search_status FROM migration_enrichment_jobs
-                WHERE event_id='pre:create-signature'"""
-            ).fetchone(),
-            (MINT, "pending"),
+        self.assertEqual(rpc_post.call_count, 1)
+
+    def test_pumpswap_migration_spool_waits_for_rpc_before_persisting(self):
+        event = self._event(
+            signature="migration-rpc-retry-signature",
+            pool="pump-amm",
         )
-        self.assertEqual(
-            self.connection.execute(
-                """SELECT symbol FROM candidates WHERE mint=?""", (MINT,)
-            ).fetchone(),
-            ("NEW",),
-        )
-        self.assertEqual(
-            self.connection.execute(
-                "SELECT trade_count,migration_seen FROM pumpportal_curve_tracking WHERE mint=?",
-                (MINT,),
-            ).fetchone(),
-            (0, 0),
-        )
-        self.assertEqual(
-            self.connection.execute(
-                """SELECT status,source FROM token_lifecycle_observations
-                WHERE mint=?""",
-                (MINT,),
-            ).fetchone(),
-            ("PRE_MIGRATION_CONFIRMED", "pumpportal"),
-        )
-        self.assertEqual(
-            self.connection.execute(
-                "SELECT COUNT(*) FROM snapshots WHERE mint=?", (MINT,)
-            ).fetchone(),
-            (2,),
-        )
+        with tempfile.TemporaryDirectory() as directory:
+            self.worker.spool_path = Path(directory) / "spool"
+            spool_file = self.worker._spool_event(event)
+            with patch.object(
+                self.worker,
+                "_fetch_migration_transaction",
+                side_effect=MigrationTransactionUnavailable(
+                    "temporary timeout"
+                ),
+            ) as rpc_post:
+                self.worker._replay_spooled_events(self.connection)
+                self.worker._replay_spooled_events(self.connection)
+            self.assertTrue(spool_file.exists())
+            self.assertEqual(rpc_post.call_count, 1)
+            self.assertIsNone(
+                self.connection.execute(
+                    "SELECT 1 FROM pumpportal_migration_event_inbox "
+                    "WHERE event_id=?",
+                    (event["signature"],),
+                ).fetchone()
+            )
+
+
 
     def test_websocket_url_encodes_api_key_as_query_parameter(self):
         self.assertEqual(
@@ -220,6 +231,266 @@ class PumpPortalMigrationTests(unittest.TestCase):
                     "pending",
                 ),
             ],
+        )
+
+    def test_rpc_migration_persistence_records_its_source(self):
+        self.connection.execute(
+            "ALTER TABLE snapshots ADD COLUMN market_source TEXT"
+        )
+        self.connection.execute(
+            "ALTER TABLE snapshots ADD COLUMN market_data_status TEXT"
+        )
+        self.connection.execute(
+            "ALTER TABLE snapshots ADD COLUMN market_coverage_json TEXT"
+        )
+        event = self._event(pool="pump-amm", signature="rpc-migration-source")
+        self.assertTrue(
+            self.worker.persist_verified_migration(
+                self.connection,
+                event,
+                source="solana_tracker_rpc",
+            )
+        )
+        stored = self.connection.execute(
+            """SELECT event_json FROM pumpportal_migration_event_inbox
+            WHERE event_id=?""",
+            (event["signature"],),
+        ).fetchone()
+        self.assertEqual(json.loads(stored[0])["_hunter_source"], "solana_tracker_rpc")
+        snapshot = self.connection.execute(
+            """SELECT market_source,market_coverage_json FROM snapshots
+            WHERE mint=?""",
+            (MINT,),
+        ).fetchone()
+        self.assertEqual(snapshot[0], "solana_tracker_rpc_migration_event")
+        self.assertEqual(
+            json.loads(snapshot[1])["provider"],
+            "solana_tracker_rpc",
+        )
+
+    def test_pumpportal_event_cannot_override_its_recorded_source(self):
+        self.connection.execute(
+            "ALTER TABLE snapshots ADD COLUMN market_source TEXT"
+        )
+        self.connection.execute(
+            "ALTER TABLE snapshots ADD COLUMN market_data_status TEXT"
+        )
+        self.connection.execute(
+            "ALTER TABLE snapshots ADD COLUMN market_coverage_json TEXT"
+        )
+        event = self._event(
+            pool="pump-amm",
+            signature="pumpportal-source-spoof",
+            _hunter_source="solana_tracker_rpc",
+        )
+        self.assertTrue(self.worker._persist_event(self.connection, event))
+        stored = self.connection.execute(
+            """SELECT event_json FROM pumpportal_migration_event_inbox
+            WHERE event_id=?""",
+            (event["signature"],),
+        ).fetchone()
+        self.assertNotIn("_hunter_source", json.loads(stored[0]))
+        snapshot = self.connection.execute(
+            """SELECT market_source FROM snapshots WHERE mint=?""",
+            (MINT,),
+        ).fetchone()
+        self.assertEqual(snapshot[0], "pumpportal_migration_event")
+
+    def test_verified_rpc_migration_promotes_rejected_pumpportal_signature(self):
+        signature = "shared-rejected-signature"
+        rejected = self._event(
+            mint=None,
+            signature=signature,
+            pool="pump-amm",
+            _hunter_verification_error="temporary verification mismatch",
+        )
+        self.assertTrue(self.worker._persist_event(self.connection, rejected))
+        self.assertTrue(
+            self.worker.persist_verified_migration(
+                self.connection,
+                self._event(mint=MINT, signature=signature, pool="pump-amm"),
+                source="solana_tracker_rpc",
+            )
+        )
+
+        row = self.connection.execute(
+            """SELECT mint,pool,processing_status,event_json
+            FROM pumpportal_migration_event_inbox WHERE event_id=?""",
+            (signature,),
+        ).fetchone()
+        self.assertEqual(row[:3], (MINT, "pump-amm", "pending"))
+        self.assertEqual(
+            json.loads(row[3])["_hunter_source"],
+            "solana_tracker_rpc",
+        )
+        self.assertEqual(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM pumpportal_migration_event_inbox "
+                "WHERE event_id=?",
+                (signature,),
+            ).fetchone()[0],
+            1,
+        )
+        self.assertEqual(
+            self.connection.execute(
+                "SELECT mint FROM migration_enrichment_jobs WHERE event_id=?",
+                (signature,),
+            ).fetchone(),
+            (MINT,),
+        )
+
+    def test_distinct_same_mint_events_from_both_feeds_share_one_job(self):
+        received_at = datetime(2026, 11, 21, 3, 40, tzinfo=timezone.utc)
+        canonical = self._event(
+            pool="pump-amm",
+            signature="pumpportal-migration-signature",
+        )
+        duplicate = self._event(
+            pool="alternate-pool-label",
+            signature="rpc-migration-signature",
+        )
+
+        self.assertTrue(self.worker._persist_event(
+            self.connection, canonical,
+            received_at=received_at.isoformat(),
+            source="pumpportal",
+        ))
+        self.assertTrue(self.worker._persist_event(
+            self.connection, duplicate,
+            received_at=(received_at + timedelta(seconds=2)).isoformat(),
+            source="solana_tracker_rpc",
+        ))
+
+        status, matched_snapshot_id, error = self.connection.execute(
+            """SELECT processing_status,matched_snapshot_id,processing_error
+            FROM pumpportal_migration_event_inbox WHERE event_id=?""",
+            (duplicate["signature"],),
+        ).fetchone()
+        self.assertEqual(status, "coalesced_duplicate")
+        self.assertIsNone(matched_snapshot_id)
+        self.assertEqual(
+            error, f"duplicate_of:{canonical['signature']}"
+        )
+        self.assertEqual(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM migration_enrichment_jobs"
+            ).fetchone()[0],
+            1,
+        )
+        initialize_pumpportal_schema(self.connection)
+        self.assertEqual(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM migration_enrichment_jobs"
+            ).fetchone()[0],
+            1,
+        )
+
+    def test_rejected_migration_still_coalesces_later_rpc_detection(self):
+        canonical = self._event(
+            pool="pump-amm",
+            signature="rejected-migration-signature",
+        )
+        later = self._event(
+            pool="pump-amm",
+            signature="later-migration-signature",
+        )
+        received_at = datetime(2026, 11, 21, 3, 40, tzinfo=timezone.utc)
+        self.worker._persist_event(
+            self.connection, canonical, received_at=received_at.isoformat()
+        )
+        self.connection.execute(
+            """UPDATE pumpportal_migration_event_inbox
+            SET processing_status='rejected_eligibility'
+            WHERE event_id=?""",
+            (canonical["signature"],),
+        )
+
+        self.assertTrue(self.worker._persist_event(
+            self.connection,
+            later,
+            received_at=(received_at + timedelta(seconds=2)).isoformat(),
+            source="solana_tracker_rpc",
+        ))
+        self.assertEqual(
+            self.connection.execute(
+                """SELECT processing_status,processing_error
+                FROM pumpportal_migration_event_inbox WHERE event_id=?""",
+                (later["signature"],),
+            ).fetchone(),
+            (
+                "coalesced_duplicate",
+                f"duplicate_of:{canonical['signature']}",
+            ),
+        )
+        self.assertEqual(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM migration_enrichment_jobs"
+            ).fetchone()[0],
+            1,
+        )
+        self.assertEqual(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM migration_enrichment_jobs"
+            ).fetchone()[0],
+            2,
+        )
+
+    def test_same_valid_migration_from_both_feeds_is_persisted_once(self):
+        event = self._event(pool="pump-amm", signature="shared-valid-signature")
+        self.assertTrue(self.worker._persist_event(self.connection, event))
+        self.assertFalse(
+            self.worker.persist_verified_migration(
+                self.connection,
+                event,
+                source="solana_tracker_rpc",
+            )
+        )
+        self.assertEqual(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM pumpportal_migration_event_inbox "
+                "WHERE event_id=?",
+                (event["signature"],),
+            ).fetchone()[0],
+            1,
+        )
+        self.assertEqual(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM migration_enrichment_jobs "
+                "WHERE event_id=?",
+                (event["signature"],),
+            ).fetchone()[0],
+            1,
+        )
+
+    def test_conflicting_valid_duplicate_does_not_create_stray_candidate(self):
+        signature = "shared-conflicting-signature"
+        original = self._event(pool="pump-amm", signature=signature)
+        conflicting = self._event(
+            mint="C2MEPrVQuWfW35J5oo4yBju2hKnrGQZDxjaLAPzwpump",
+            pool="pump-amm",
+            signature=signature,
+        )
+        self.assertTrue(self.worker._persist_event(self.connection, original))
+        self.assertFalse(
+            self.worker.persist_verified_migration(
+                self.connection,
+                conflicting,
+                source="solana_tracker_rpc",
+            )
+        )
+        self.assertIsNone(
+            self.connection.execute(
+                "SELECT 1 FROM candidates WHERE mint=?",
+                (conflicting["mint"],),
+            ).fetchone()
+        )
+        self.assertEqual(
+            self.connection.execute(
+                "SELECT mint FROM pumpportal_migration_event_inbox "
+                "WHERE event_id=?",
+                (signature,),
+            ).fetchone(),
+            (MINT,),
         )
 
     def test_excluded_mints_are_retained_and_queued_for_discovery(self):
@@ -405,84 +676,6 @@ class PumpPortalMigrationTests(unittest.TestCase):
         finally:
             connection.close()
 
-    def test_database_persistence_cannot_block_token_creation_intake(self):
-        events = [
-            {
-                "txType": "create",
-                "mint": MINT,
-                "signature": f"queued-create-{index}",
-                "symbol": "LIVE",
-            }
-            for index in (1, 2)
-        ]
-        persistence_started = threading.Event()
-        release_persistence = threading.Event()
-        spool_count_while_blocked = []
-        worker = self.worker
-
-        class FakeSocket:
-            def __init__(self):
-                self.messages = iter(json.dumps(event) for event in events)
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *_args):
-                return False
-
-            def send(self, _message):
-                return None
-
-            def recv(self, timeout):
-                try:
-                    return next(self.messages)
-                except StopIteration:
-                    persistence_started.wait(timeout=2)
-                    spool_count_while_blocked.append(
-                        len(list(worker.spool_path.glob("*.json")))
-                    )
-                    release_persistence.set()
-                    worker.stop_event.set()
-                    raise TimeoutError
-
-        class FakeSocketContext:
-            def __enter__(self):
-                return FakeSocket()
-
-            def __exit__(self, *_args):
-                return False
-
-        with tempfile.TemporaryDirectory() as directory:
-            self.worker.db_path = Path(directory) / "hunter.db"
-            self.worker.spool_path = Path(directory) / "spool"
-            original_persist = self.worker._persist_token_creation
-
-            def blocked_persist(*args, **kwargs):
-                persistence_started.set()
-                release_persistence.wait(timeout=5)
-                return original_persist(*args, **kwargs)
-
-            with patch(
-                "app.pumpportal.websocket_connect",
-                return_value=FakeSocketContext(),
-            ), patch.object(
-                self.worker, "_persist_token_creation",
-                side_effect=blocked_persist,
-            ), patch.object(self.worker, "_log_error"):
-                self.worker._run()
-
-            self.assertEqual(spool_count_while_blocked, [2])
-            connection = sqlite3.connect(self.worker.db_path)
-            try:
-                self.assertEqual(
-                    connection.execute(
-                        """SELECT COUNT(*) FROM
-                        pumpportal_token_creation_event_inbox"""
-                    ).fetchone()[0],
-                    2,
-                )
-            finally:
-                connection.close()
 
     def test_missing_snapshot_keeps_valid_event_pending(self):
         received_at = datetime(2026, 10, 15, 12, 0, tzinfo=timezone.utc)
@@ -622,6 +815,7 @@ class PumpPortalMigrationTests(unittest.TestCase):
             errors="provider diagnostic attached to the event",
         )
         sent_methods = []
+        connection_options = []
 
         class FakeSocket:
             def __init__(self, index, stop_event):
@@ -645,11 +839,26 @@ class PumpPortalMigrationTests(unittest.TestCase):
                         json.dumps({
                             "errors": "Minimum balance not met for PumpSwap websocket data."
                         }),
-                        json.dumps({"message": "Successfully subscribed to new token events."}),
                         json.dumps({"message": "Successfully subscribed to migration events."}),
                         json.dumps({
                             "txType": "create", "mint": MINT,
                             "signature": "create-from-stream", "symbol": "LIVE",
+                        }),
+                        json.dumps({
+                            "txType": "migrate_v2",
+                            "data": {
+                                "mint": MINT,
+                                "signature": "migration-v2-from-stream",
+                                "pool": "pump-amm",
+                            },
+                        }),
+                        json.dumps({
+                            "payload": {
+                                "txType": "migrate",
+                                "mint": MINT,
+                                "signature": "nested-migration-from-stream",
+                                "pool": "pump-amm",
+                            },
                         }),
                         json.dumps(migration_event),
                     ))
@@ -674,8 +883,9 @@ class PumpPortalMigrationTests(unittest.TestCase):
             self.worker.spool_path = Path(directory) / "spool"
             calls = []
 
-            def fake_connect(*_args, **_kwargs):
+            def fake_connect(*_args, **kwargs):
                 calls.append(1)
+                connection_options.append(kwargs)
                 return FakeSocketContext(
                     FakeSocket(len(calls), self.worker.stop_event)
                 )
@@ -687,22 +897,40 @@ class PumpPortalMigrationTests(unittest.TestCase):
                     with patch.object(
                         self.worker.stop_event, "wait", return_value=False
                     ):
-                        self.worker._run()
+                        with self.assertLogs(
+                            "app.pumpportal", level="WARNING"
+                        ) as pumpportal_logs:
+                            self.worker._run()
+            self.assertTrue(any(
+                "minimum balance" in line.lower()
+                for line in pumpportal_logs.output
+            ))
+            self.assertTrue(any(
+                "possible migration schema change" in line.lower()
+                for line in pumpportal_logs.output
+            ))
+            self.assertTrue(any(
+                "possible schema change" in line.lower()
+                for line in pumpportal_logs.output
+            ))
             self.assertEqual(
                 sent_methods,
                 [
                     "subscribeMigration",
-                    "subscribeNewToken",
                     "subscribeMigration",
-                    "subscribeNewToken",
                 ],
             )
             self.assertFalse(any(
                 "minimum balance" in str(call.args[0]).lower()
                 for call in log_error.call_args_list
             ))
+            self.assertTrue(self.worker.wait_until_connected(timeout=0))
 
             self.assertEqual(len(calls), 2)
+            self.assertEqual(
+                [options["max_queue"] for options in connection_options],
+                [WEBSOCKET_RECV_QUEUE_LIMIT] * 2,
+            )
             connection = sqlite3.connect(self.worker.db_path)
             try:
                 self.assertEqual(
@@ -721,15 +949,19 @@ class PumpPortalMigrationTests(unittest.TestCase):
             try:
                 self.assertEqual(
                     connection.execute(
-                        "SELECT symbol FROM candidates WHERE mint=?", (MINT,)
+                        """SELECT COUNT(*) FROM candidates
+                        WHERE mint=? AND symbol='LIVE'""",
+                        (MINT,),
                     ).fetchone(),
-                    ("LIVE",),
+                    (0,),
                 )
                 self.assertEqual(
                     connection.execute(
-                        "SELECT COUNT(*) FROM pumpportal_token_creation_event_inbox"
+                        """SELECT COUNT(*) FROM sqlite_master
+                        WHERE type='table'
+                          AND name='pumpportal_token_creation_event_inbox'"""
                     ).fetchone(),
-                    (1,),
+                    (0,),
                 )
                 self.assertEqual(
                     connection.execute(
@@ -741,6 +973,118 @@ class PumpPortalMigrationTests(unittest.TestCase):
                 )
             finally:
                 connection.close()
+
+    def test_persistence_worker_is_restarted_after_unexpected_exit(self):
+        class DeadThread:
+            @staticmethod
+            def is_alive():
+                return False
+
+        class ReplacementThread:
+            def __init__(self):
+                self.started = False
+
+            def start(self):
+                self.started = True
+
+            def is_alive(self):
+                return self.started
+
+        replacement = ReplacementThread()
+        self.worker.persistence_thread = DeadThread()
+        self.worker.stop_event.clear()
+        self.worker._persistence_stop.clear()
+        with patch(
+            "app.pumpportal.threading.Thread",
+            return_value=replacement,
+        ) as thread_factory:
+            self.assertTrue(self.worker._ensure_persistence_worker())
+
+        thread_factory.assert_called_once_with(
+            target=self.worker._persist_spooled_events,
+            name="pumpportal-event-persistence",
+            daemon=True,
+        )
+        self.assertTrue(replacement.started)
+        self.assertTrue(self.worker._persistence_wakeup.is_set())
+
+    def test_intake_health_warns_when_spool_backlog_grows(self):
+        class AliveThread:
+            @staticmethod
+            def is_alive():
+                return True
+
+        with tempfile.TemporaryDirectory() as directory:
+            self.worker.spool_path = Path(directory) / "spool"
+            self.worker._spool_event(self._event())
+            self.worker.persistence_thread = AliveThread()
+            with patch(
+                "app.pumpportal.INTAKE_HEALTH_LOG_INTERVAL_SECONDS", 0
+            ), patch(
+                "app.pumpportal.SPOOL_BACKLOG_WARNING_COUNT", 1
+            ), self.assertLogs("app.pumpportal", level="WARNING") as logs:
+                self.worker._log_intake_health()
+
+        self.assertTrue(any(
+            "spool_backlog=1" in message
+            for message in logs.output
+        ))
+
+    def test_run_warns_when_lifecycle_message_has_unknown_event_type(self):
+        unknown_event = self._event(
+            txType="migrated",
+            signature="unknown-lifecycle-signature",
+        )
+        messages = iter((
+            json.dumps({"message": "Successfully subscribed to new token events."}),
+            json.dumps({"message": "Successfully subscribed to migration events."}),
+            json.dumps(unknown_event),
+        ))
+
+        class FakeSocket:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def send(self, _message):
+                return None
+
+            def recv(self, timeout):
+                try:
+                    return next(messages)
+                except StopIteration:
+                    self.worker.stop_event.set()
+                    raise TimeoutError
+
+        class FakeSocketContext:
+            def __enter__(self):
+                return fake_socket
+
+            def __exit__(self, *_args):
+                return False
+
+        with tempfile.TemporaryDirectory() as directory:
+            self.worker.db_path = Path(directory) / "hunter.db"
+            self.worker.spool_path = Path(directory) / "spool"
+            fake_socket = FakeSocket()
+            fake_socket.worker = self.worker
+            with (
+                patch(
+                    "app.pumpportal.websocket_connect",
+                    return_value=FakeSocketContext(),
+                ),
+                self.assertLogs("app.pumpportal", level="WARNING") as captured,
+            ):
+                self.worker._run()
+
+        self.assertTrue(any(
+            "lifecycle-shaped message had an unrecognized event type"
+            in message
+            and "unknown-lifecycle-signature" in message
+            for message in captured.output
+        ))
 
     def test_database_persistence_cannot_block_migration_socket_intake(self):
         first_event = self._event(signature="queued-migration-1")
@@ -924,6 +1268,35 @@ class PumpPortalMigrationTests(unittest.TestCase):
 
             self.assertEqual(len(attempts), 5)
             self.assertEqual(waits, [2.5, 5.0, 10.0, 10.0])
+
+    def test_dns_reconnect_backoff_is_short_and_bounded(self):
+        delays = []
+        waits = []
+
+        def fake_wait(seconds):
+            waits.append(seconds)
+            if len(waits) == 5:
+                self.worker.stop_event.set()
+            return False
+
+        with tempfile.TemporaryDirectory() as directory:
+            self.worker.db_path = Path(directory) / "hunter.db"
+
+            def fail_dns(*_args, **_kwargs):
+                raise socket.gaierror("temporary resolver failure")
+
+            with patch(
+                "app.pumpportal.websocket_connect", side_effect=fail_dns
+            ), patch(
+                "app.pumpportal._jittered_backoff",
+                side_effect=lambda delay, _maximum: delays.append(delay) or delay,
+            ), patch.object(
+                self.worker.stop_event, "wait", side_effect=fake_wait
+            ), patch.object(self.worker, "_log_error"):
+                self.worker._run()
+
+        self.assertEqual(delays, [0.25, 0.5, 1.0, 1.0, 1.0])
+        self.assertEqual(waits, delays)
 
     def test_recovered_subscription_logs_that_gap_events_were_not_backfilled(self):
         class FakeSocket:
@@ -1113,6 +1486,7 @@ class PumpPortalMigrationTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertNotIn("connected", connection_events)
         self.assertIn("disconnected", connection_events)
+        self.assertFalse(self.worker.wait_until_connected(timeout=0))
 
     def test_supervisor_restarts_worker_after_unexpected_exit(self):
         calls = []
@@ -1203,38 +1577,6 @@ class PumpPortalMigrationTests(unittest.TestCase):
                 self.worker._replay_spooled_events(self.connection)
             self.assertEqual(len(list(self.worker.spool_path.glob("*.json"))), 1)
 
-    def test_spooled_token_creation_is_persisted_before_spool_removal(self):
-        with tempfile.TemporaryDirectory() as directory:
-            self.worker.spool_path = Path(directory) / "spool"
-            event = {
-                "txType": "create",
-                "mint": MINT,
-                "signature": "spooled-create-signature",
-                "symbol": "NEW",
-            }
-            staged = self.worker._spool_event(event)
-
-            self.worker._replay_spooled_events(self.connection)
-
-            self.assertEqual(
-                self.connection.execute(
-                    """SELECT event_id,mint,processing_status
-                    FROM pumpportal_token_creation_event_inbox"""
-                ).fetchall(),
-                [(
-                    "spooled-create-signature",
-                    MINT,
-                    "candidate_saved",
-                )],
-            )
-            self.assertEqual(
-                self.connection.execute(
-                    """SELECT mint,search_status FROM migration_enrichment_jobs
-                    WHERE event_id='pre:spooled-create-signature'"""
-                ).fetchone(),
-                (MINT, "pending"),
-            )
-            self.assertFalse(staged.exists())
 
     def test_unknown_pool_migration_spool_replays_into_inbox(self):
         with tempfile.TemporaryDirectory() as directory:

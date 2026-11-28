@@ -12,6 +12,7 @@ load_dotenv(ROOT / ".env", override=False)
 from app.db import DB_PATH
 from app.rugcheck_logger import run_forever
 from app.runtime_lock import (
+    already_running_exit_code,
     ProcessAlreadyRunningError,
     ProcessLock,
     record_runtime_process,
@@ -22,16 +23,17 @@ from app.runtime_lock import (
 if __name__ == "__main__":
     log_directory = ROOT / "logs"
     log_directory.mkdir(parents=True, exist_ok=True)
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
-        handlers=[RotatingFileHandler(
-            log_directory / "rugcheck_runtime.log",
-            maxBytes=10 * 1024 * 1024,
-            backupCount=3,
-            encoding="utf-8",
-        )],
-    )
+    if not logging.getLogger().handlers:
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s %(levelname)s %(name)s %(message)s",
+            handlers=[RotatingFileHandler(
+                log_directory / "rugcheck_runtime.log",
+                maxBytes=10 * 1024 * 1024,
+                backupCount=3,
+                encoding="utf-8",
+            )],
+        )
     lock_path = runtime_lock_path(ROOT, "rugcheck")
     lock = ProcessLock(lock_path)
     try:
@@ -41,7 +43,14 @@ if __name__ == "__main__":
             ROOT, "rugcheck", DB_PATH, lock_path, "rejected",
             error=error,
         )
-        raise
+        logging.getLogger(__name__).info(
+            "RugCheck logger already running; duplicate launch skipped."
+        )
+        print(
+            f"RugCheck logger already running; skipping duplicate launch: {error}",
+            flush=True,
+        )
+        raise SystemExit(already_running_exit_code()) from None
     record_runtime_process(
         ROOT, "rugcheck", DB_PATH, lock_path, "acquired"
     )

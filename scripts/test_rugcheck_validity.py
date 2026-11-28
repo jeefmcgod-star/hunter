@@ -74,6 +74,28 @@ class RugCheckValidityTests(unittest.TestCase):
         self.connection.close()
         self.tempdir.cleanup()
 
+    def test_active_frozen_rule_fields_are_supported_by_both_gates(self):
+        rule = rugcheck_logger.load_rule(
+            datetime.now(timezone.utc)
+        )
+        configured_fields = {
+            item["field"] for item in rule["conditions"]
+        }
+        callout_values = callouts._rule_values({})
+        self.assertTrue(configured_fields.issubset(callout_values))
+        rugcheck_conditions = rugcheck_logger._rugcheck_candidate_conditions(
+            rule["conditions"]
+        )
+        self.assertTrue(all(
+            item["field"] not in {
+                "volume_h24_usd", "volume_to_market_cap_h24",
+            }
+            for item in rugcheck_conditions
+        ))
+        # H24 volume is Solana Tracker market data; RugCheck supplies no
+        # volume field and must never become the source of that frozen rule.
+        self.assertNotIn("volume_h24_usd", configured_fields)
+
     def test_only_confirmed_migrations_enter_migration_holder_priority(self):
         now = datetime.now(timezone.utc)
         for event_id, mint in (
@@ -105,30 +127,237 @@ class RugCheckValidityTests(unittest.TestCase):
             ["migrated-mint"],
         )
 
+    def test_stale_complete_migration_holder_evidence_is_reselected(self):
+        now = datetime.now(timezone.utc)
+        mint = "stale-migration-mint"
+        event_id = "stale-migration-event"
+        received_at = (now - timedelta(hours=2)).isoformat()
+        cursor = self.connection.execute(
+            """INSERT INTO snapshots
+            (mint,ts,found,pair_address,market_cap_usd,liquidity_usd)
+            VALUES (?,?,1,?,40000,15000)""",
+            (mint, received_at, "pool-stale-migration"),
+        )
+        snapshot_id = cursor.lastrowid
+        self.connection.execute(
+            """INSERT INTO migration_enrichment_jobs
+            (event_id,mint,event_received_at,holder_status,created_at,updated_at)
+            VALUES (?,?,?,'complete',?,?)""",
+            (event_id, mint, received_at, received_at, received_at),
+        )
+        self.connection.execute(
+            """INSERT INTO security_observations
+            (snapshot_id,mint,observed_at,http_status,report_parse_status,
+             report_semantic_status,top1_nonpool_pct,top5_nonpool_pct,
+             top10_nonpool_pct,risks_json)
+            VALUES (?,?,?,200,'valid','valid',1,5,10,'[]')""",
+            (snapshot_id, mint, (now - timedelta(hours=1)).isoformat()),
+        )
+        self.connection.commit()
+
+        candidates = rugcheck_logger.select_migration_candidates(
+            self.connection, now, limit=6
+        )
+        self.assertEqual(
+            [candidate["mint"] for candidate in candidates],
+            [mint],
+        )
+
+    def test_failed_migration_rugcheck_is_terminal_without_retry(self):
+        mint = "rugcheck-single-attempt-mint"
+        event_id = "rugcheck-single-attempt-event"
+        requested_at = datetime.now(timezone.utc).isoformat()
+        cursor = self.connection.execute(
+            """INSERT INTO snapshots
+            (mint,ts,found,pair_address,market_cap_usd,liquidity_usd)
+            VALUES (?,?,1,'exact-pool',20000,12000)""",
+            (mint, requested_at),
+        )
+        snapshot_id = cursor.lastrowid
+        self.connection.execute(
+            """INSERT INTO migration_enrichment_jobs
+            (event_id,mint,pool,event_received_at,holder_status,
+             search_status,created_at,updated_at)
+            VALUES (?,?, 'exact-pool',?,'pending','pending',?,?)""",
+            (event_id, mint, requested_at, requested_at, requested_at),
+        )
+        row = rugcheck_logger.make_check_row(
+            {
+                "mint": mint,
+                "snapshot_id": snapshot_id,
+                "ts": requested_at,
+                "liquidity_usd": 12000,
+                "mcap": 20000,
+                "known_pool_addresses": ["exact-pool"],
+            },
+            503,
+            None,
+            report_parse_status="request_failed",
+            error_info="synthetic RugCheck outage",
+        )
+        row.update({
+            "migration_enrichment_event_id": event_id,
+            "migration_holder_request_started_at": requested_at,
+            "migration_holder_success": 0,
+            "migration_holder_attempts_exhausted": True,
+            "migration_holder_next_attempt_at": None,
+        })
+        self.connection.commit()
+
+        rugcheck_logger.persist_rugcheck_observation(self.connection, row)
+
+        state = self.connection.execute(
+            """SELECT holder_status,holder_next_attempt_at,
+                      search_status,search_next_attempt_at
+            FROM migration_enrichment_jobs WHERE event_id=?""",
+            (event_id,),
+        ).fetchone()
+        self.assertEqual(tuple(state), ("failed", None, "failed", None))
+        self.assertEqual(
+            rugcheck_logger.select_migration_candidates(
+                self.connection, datetime.now(timezone.utc)
+            ),
+            [],
+        )
+
+    def test_http_400_migration_retries_are_bounded(self):
+        retry_at = "2026-11-19T12:01:00+00:00"
+        with patch(
+            "app.rugcheck_logger.stage_retry_at",
+            return_value=retry_at,
+        ) as schedule_retry:
+            exhausted, next_attempt_at = rugcheck_logger._migration_holder_retry(
+                400, False, 1
+            )
+        self.assertFalse(exhausted)
+        self.assertEqual(next_attempt_at, retry_at)
+        schedule_retry.assert_called_once_with(
+            1, base_seconds=60, maximum_seconds=300
+        )
+
+        exhausted, next_attempt_at = rugcheck_logger._migration_holder_retry(
+            400, False, rugcheck_logger.MIGRATION_HTTP_400_MAX_ATTEMPTS
+        )
+        self.assertTrue(exhausted)
+        self.assertIsNone(next_attempt_at)
+        exhausted, next_attempt_at = rugcheck_logger._migration_holder_retry(
+            503, False, 1
+        )
+        self.assertFalse(exhausted)
+        self.assertIsNotNone(next_attempt_at)
+
+    def test_retryable_migration_http_400_does_not_close_enrichment(self):
+        mint = "rugcheck-http-400-retry-mint"
+        event_id = "rugcheck-http-400-retry-event"
+        requested_at = datetime.now(timezone.utc)
+        next_attempt_at = (
+            requested_at + timedelta(seconds=60)
+        ).isoformat()
+        cursor = self.connection.execute(
+            """INSERT INTO snapshots
+            (mint,ts,found,pair_address,market_cap_usd,liquidity_usd)
+            VALUES (?,?,1,'exact-pool',20000,12000)""",
+            (mint, requested_at.isoformat()),
+        )
+        snapshot_id = cursor.lastrowid
+        self.connection.execute(
+            """INSERT INTO pumpportal_migration_event_inbox
+            (event_id,signature,mint,pool,received_at,event_json,
+             processing_status)
+            VALUES (?,? ,?,'exact-pool',?,?,'associated')""",
+            (
+                event_id, "verified-signature", mint,
+                requested_at.isoformat(),
+                json.dumps({
+                    "txType": "migrate",
+                    "mint": mint,
+                    "signature": "verified-signature",
+                    "pool": "exact-pool",
+                }),
+            ),
+        )
+        self.connection.execute(
+            """INSERT INTO migration_enrichment_jobs
+            (event_id,mint,pool,event_received_at,holder_status,
+             holder_attempt_count,search_status,created_at,updated_at)
+            VALUES (?,?,'exact-pool',?,'pending',1,'pending',?,?)""",
+            (
+                event_id, mint, requested_at.isoformat(),
+                requested_at.isoformat(), requested_at.isoformat(),
+            ),
+        )
+        self.connection.commit()
+        row = rugcheck_logger.make_check_row(
+            {
+                "mint": mint,
+                "snapshot_id": snapshot_id,
+                "ts": requested_at.isoformat(),
+                "liquidity_usd": 12000,
+                "mcap": 20000,
+                "known_pool_addresses": ["exact-pool"],
+            },
+            400,
+            None,
+            report_parse_status="not_attempted",
+            error_info=rugcheck_logger._error_observation(
+                "http_error", status=400,
+                content_type="application/json",
+            ),
+        )
+        row.update({
+            "migration_enrichment_event_id": event_id,
+            "migration_holder_request_started_at": requested_at.isoformat(),
+            "migration_holder_success": 0,
+            "migration_holder_attempts_exhausted": False,
+            "migration_holder_next_attempt_at": next_attempt_at,
+        })
+
+        rugcheck_logger.persist_rugcheck_observation(self.connection, row)
+
+        job = self.connection.execute(
+            """SELECT holder_status,holder_next_attempt_at,search_status
+            FROM migration_enrichment_jobs WHERE event_id=?""",
+            (event_id,),
+        ).fetchone()
+        event = self.connection.execute(
+            """SELECT processing_status FROM pumpportal_migration_event_inbox
+            WHERE event_id=?""",
+            (event_id,),
+        ).fetchone()
+        self.assertEqual(tuple(job), ("pending", next_attempt_at, "pending"))
+        self.assertEqual(event["processing_status"], "associated")
+
     def _insert_holder_gate_observation(
         self, snapshot_id, percentages, semantic_status="valid", risks=None,
-        danger_risk_count=0,
+        danger_risk_count=0, pair_address=None, report=None,
+        top_holders_json=None, creator=None,
     ):
         risks = risks or []
+        mint = f"holder-gate-{snapshot_id}"
         self.connection.execute(
             """INSERT INTO security_observations
             (snapshot_id,mint,observed_at,http_status,rugged,
              danger_risk_count,warn_risk_count,risks_json,
              report_parse_status,report_semantic_status,
              top1_nonpool_pct,top5_nonpool_pct,top10_nonpool_pct,
-             top_holders_json)
-            VALUES (?,?,?,200,0,?,0,?,'valid',?,?,?,?,?)""",
+             top_holders_json,report_json,creator)
+            VALUES (?,?,?,200,0,?,?,?,'valid',?,?,?,?,?,?,?)""",
             (
                 snapshot_id,
-                f"holder-gate-{snapshot_id}",
+                mint,
                 self.now,
                 danger_risk_count,
+                sum(
+                    isinstance(item.get("level"), str)
+                    and item["level"].strip().casefold() == "warn"
+                    for item in risks
+                ),
                 json.dumps(risks),
                 semantic_status,
                 sum(percentages[:1]),
                 sum(percentages[:5]),
                 sum(percentages[:10]),
-                json.dumps([
+                top_holders_json or json.dumps([
                     {
                         "pct": value,
                         "pool": False,
@@ -136,12 +365,18 @@ class RugCheckValidityTests(unittest.TestCase):
                     }
                     for index, value in enumerate(percentages)
                 ]),
+                json.dumps(report) if report is not None else None,
+                creator,
             ),
         )
         self.connection.commit()
         return callouts._rug_risk_gate(
             self.connection,
-            {"mint": f"holder-gate-{snapshot_id}", "ts": self.now},
+            {
+                "mint": mint,
+                "ts": self.now,
+                "pair_address": pair_address,
+            },
         )
 
     def test_missing_metadata_danger_alone_does_not_veto_rugcheck_gate(self):
@@ -160,45 +395,182 @@ class RugCheckValidityTests(unittest.TestCase):
             "missing_metadata_only_rugcheck_danger_ignored",
         )
 
-    def test_missing_metadata_does_not_mask_other_danger_risks(self):
+    def test_creator_history_danger_alone_is_exempt_for_respected_creator(self):
+        creators = (
+            "7ufmve7ZSFCzuNcKRunYrGtyb2Ka1MXzkWwf7jZhVsmL",
+            "CoSBdHyBnZA8uAeu3fJn1mByCK3qeX2q6mqUVTsagDDT",
+            "RZt69VG7ECgdL2EMGYuQpzSiB1QYGzchz6qv1Yemzq8",
+        )
+        for snapshot_id, creator in enumerate(creators, start=9015):
+            with self.subTest(creator=creator):
+                result = self._insert_holder_gate_observation(
+                    snapshot_id,
+                    [30, 10, 8, 6, 6, 1, 1, 1, 1, 1],
+                    risks=[{
+                        "name": "Creator history of rugged tokens",
+                        "level": "danger",
+                    }],
+                    danger_risk_count=1,
+                    creator=creator,
+                )
+                self.assertEqual(result["status"], "PASS")
+                self.assertEqual(
+                    result["reason"],
+                    "creator_history_rugcheck_danger_ignored",
+                )
+                self.assertEqual(
+                    result["ignored_danger_risks"],
+                    ["Creator history of rugged tokens"],
+                )
+
+    def test_creator_history_danger_still_blocks_unknown_creator(self):
         result = self._insert_holder_gate_observation(
-            9011,
+            9017,
             [30, 10, 8, 6, 6, 1, 1, 1, 1, 1],
-            risks=[
-                {"name": "Missing metadata", "level": "danger"},
-                {"name": "Low Liquidity", "level": "danger"},
-            ],
-            danger_risk_count=2,
+            risks=[{
+                "name": "Creator history of rugged tokens",
+                "level": "danger",
+            }],
+            danger_risk_count=1,
+            creator="unknownCreatorWallet",
         )
         self.assertEqual(result["status"], "FAIL")
         self.assertIn(
             "rugcheck_reports_danger_level_risks", result["reasons"]
         )
-        self.assertEqual(result["ignored_danger_risks"], [])
 
-    def test_missing_metadata_does_not_bypass_missing_holder_coverage(self):
+    def test_creator_history_danger_does_not_mask_other_dangers(self):
+        result = self._insert_holder_gate_observation(
+            9016,
+            [30, 10, 8, 6, 6, 1, 1, 1, 1, 1],
+            risks=[
+                {
+                    "name": "Creator history of rugged tokens",
+                    "level": "danger",
+                },
+                {"name": "High transfer fee", "level": "danger"},
+            ],
+            danger_risk_count=2,
+            creator="7ufmve7ZSFCzuNcKRunYrGtyb2Ka1MXzkWwf7jZhVsmL",
+        )
+        self.assertEqual(result["status"], "FAIL")
+        self.assertIn(
+            "rugcheck_reports_danger_level_risks", result["reasons"]
+        )
+        self.assertEqual(
+            result["ignored_danger_risks"],
+            ["Creator history of rugged tokens"],
+        )
+
+    def test_missing_metadata_and_low_liquidity_require_market_confirmation(self):
+        result = self._insert_holder_gate_observation(
+            9011,
+            [30, 10, 8, 6, 6, 1, 1, 1, 1, 1],
+            risks=[
+                {"name": "Missing metadata", "level": "danger"},
+                {
+                    "name": "Low Liquidity",
+                    "level": "danger",
+                    "value": "$0.72",
+                },
+            ],
+            danger_risk_count=2,
+            pair_address="pool-9011",
+            report={
+                "markets": [{
+                    "pubkey": "pool-9011",
+                    "mintA": "holder-gate-9011",
+                    "mintB": "So11111111111111111111111111111111111111112",
+                }],
+            },
+        )
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["ignored_danger_risks"], ["Missing metadata"])
+        self.assertTrue(result["liquidity_confirmation_required"])
+        self.assertEqual(
+            [item["name"] for item in result["rugcheck_liquidity_risk_signals"]],
+            ["Low Liquidity"],
+        )
+
+    def test_unmatched_market_dangers_are_held_for_exact_pool_confirmation(self):
+        result = self._insert_holder_gate_observation(
+            9013,
+            [30, 10, 8, 6, 6, 1, 1, 1, 1, 1],
+            risks=[
+                {"name": "Large Amount of LP Unlocked", "level": "danger"},
+                {"name": "Low Liquidity", "level": "danger"},
+            ],
+            danger_risk_count=2,
+            pair_address="pump-amm-pool",
+            report={
+                "markets": [{
+                    "pubkey": "older-meteora-pool",
+                    "mintA": "holder-gate-9013",
+                    "mintB": "So11111111111111111111111111111111111111112",
+                }],
+            },
+        )
+
+        self.assertEqual(result["status"], "PASS")
+        self.assertTrue(result["liquidity_confirmation_required"])
+        self.assertEqual(
+            [item["name"] for item in result["rugcheck_liquidity_risk_signals"]],
+            ["Large Amount of LP Unlocked", "Low Liquidity"],
+        )
+
+    def test_market_dangers_are_reconciled_with_exact_pool_market_data(self):
+        result = self._insert_holder_gate_observation(
+            9014,
+            [30, 10, 8, 6, 6, 1, 1, 1, 1, 1],
+            risks=[{"name": "Low Liquidity", "level": "danger"}],
+            danger_risk_count=1,
+            pair_address="matching-pool",
+            report={
+                "markets": [{
+                    "pubkey": "matching-pool",
+                    "mintA": "holder-gate-9014",
+                    "mintB": "So11111111111111111111111111111111111111112",
+                }],
+            },
+        )
+
+        self.assertEqual(result["status"], "PASS")
+        self.assertTrue(result["liquidity_confirmation_required"])
+        self.assertEqual(
+            result["rugcheck_liquidity_risk_signals"][0]["name"],
+            "Low Liquidity",
+        )
+
+    def test_missing_metadata_and_holder_coverage_gap_are_nonblocking(self):
         result = self._insert_holder_gate_observation(
             9012,
             [],
             risks=[{"name": "Missing metadata", "level": "danger"}],
             danger_risk_count=1,
         )
-        self.assertEqual(result["status"], "UNSUPPORTED")
+        self.assertEqual(result["status"], "PASS")
         self.assertEqual(
             result["holder_concentration_gate"]["status"], "UNSUPPORTED"
+        )
+        self.assertEqual(
+            result["holder_concentration_gate"]["reason"],
+            "holder_concentration_coverage_incomplete",
         )
         self.assertEqual(
             result["ignored_danger_risks"], ["Missing metadata"]
         )
 
     def test_compulsory_holder_concentration_gate_enforces_caps(self):
-        # The maxima are inclusive: exactly 35/65/70 percent passes.
+        # The maxima are inclusive: exactly 35/65/80 percent passes.
         passing = self._insert_holder_gate_observation(
-            9001, [35, 10, 8, 6, 6, 1, 1, 1, 1, 1]
+            9001, [35, 10, 8, 6, 6, 3, 3, 3, 3, 3]
         )
         self.assertEqual(passing["status"], "PASS")
         self.assertEqual(
             passing["holder_concentration_gate"]["status"], "PASS"
+        )
+        self.assertEqual(
+            passing["limits_pct"]["top10_nonpool_pct"], 80.0
         )
 
         over_single = self._insert_holder_gate_observation(
@@ -220,12 +592,33 @@ class RugCheckValidityTests(unittest.TestCase):
         )
 
         over_top10 = self._insert_holder_gate_observation(
-            9004, [34, 10, 8, 7, 6, 2, 1, 1, 1, 1.01]
+            9004, [34, 10, 8, 7, 6, 4, 4, 3, 3, 1.01]
         )
         self.assertEqual(over_top10["status"], "FAIL")
         self.assertIn(
             "top10_nonpool_pct",
             over_top10["holder_concentration_gate"]["violations"],
+        )
+
+    def test_holder_concentration_warning_below_caps_does_not_veto(self):
+        result = self._insert_holder_gate_observation(
+            9015,
+            [20.53, 3.05, 2.48, 2.36, 2.23, 2.07, 1.92, 1.79, 1.69, 1.59],
+            risks=[{"name": "Single holder ownership", "level": "warn"}],
+        )
+
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(
+            result["holder_concentration_gate"]["status"], "PASS"
+        )
+        self.assertAlmostEqual(
+            result["concentration_pct"]["top1_nonpool_pct"], 20.53
+        )
+        self.assertAlmostEqual(
+            result["concentration_pct"]["top5_nonpool_pct"], 30.65
+        )
+        self.assertAlmostEqual(
+            result["concentration_pct"]["top10_nonpool_pct"], 39.71
         )
 
     def test_identity_matched_partial_report_can_use_complete_holder_evidence(self):
@@ -236,18 +629,48 @@ class RugCheckValidityTests(unittest.TestCase):
         )
         self.assertEqual(result["holder_concentration_gate"]["status"], "PASS")
 
-    def test_incomplete_top_ten_holder_coverage_cannot_pass_gate(self):
+    def test_incomplete_top_ten_holder_coverage_is_nonblocking(self):
         incomplete = self._insert_holder_gate_observation(
             9005, [20, 10, 8, 6, 5, 4, 3, 2, 1]
         )
-        self.assertEqual(incomplete["status"], "UNSUPPORTED")
+        self.assertEqual(incomplete["status"], "PASS")
         self.assertEqual(
             incomplete["holder_concentration_gate"]["status"],
             "UNSUPPORTED",
         )
+        self.assertEqual(
+            incomplete["holder_concentration_gate"]["reason"],
+            "holder_concentration_coverage_incomplete",
+        )
         self.assertIn(
             "top10_nonpool_pct",
             incomplete["holder_concentration_gate"]["missing_coverage"],
+        )
+
+    def test_only_holder_coverage_gaps_are_allowed_at_callout_gate(self):
+        self.assertTrue(callouts._holder_concentration_gate_allows_callout({
+            "status": "UNSUPPORTED",
+            "reason": "holder_concentration_coverage_incomplete",
+        }))
+        self.assertFalse(callouts._holder_concentration_gate_allows_callout({
+            "status": "UNSUPPORTED",
+            "reason": "rugcheck_observation_invalid_or_stale",
+        }))
+        self.assertFalse(callouts._holder_concentration_gate_allows_callout({
+            "status": "FAIL",
+            "reason": "holder_concentration_exceeds_maximum",
+        }))
+
+    def test_partial_holder_coverage_with_known_violation_still_fails(self):
+        incomplete = self._insert_holder_gate_observation(9016, [35.01])
+
+        self.assertEqual(incomplete["status"], "FAIL")
+        self.assertEqual(
+            incomplete["holder_concentration_gate"]["status"], "FAIL"
+        )
+        self.assertIn(
+            "top1_nonpool_pct",
+            incomplete["holder_concentration_gate"]["violations"],
         )
 
     def test_stale_rugcheck_is_requeued_only_when_other_gates_pass(self):
@@ -360,6 +783,50 @@ class RugCheckValidityTests(unittest.TestCase):
         self.assertEqual(values["top5_nonpool_pct"], 45)
         self.assertEqual(values["top10_nonpool_pct"], 65)
         self.assertEqual(len(json.loads(values["top_holders_json"])), 12)
+
+    def test_known_amm_owner_is_excluded_from_holder_concentration_gate(self):
+        non_pool_percentages = [
+            20.61, 4.10, 3.52, 3.39, 2.81,
+            2.76, 2.62, 2.38, 2.37, 2.03,
+        ]
+        report = {
+            "knownAccounts": {"pump-amm-owner": {"type": "AMM"}},
+            "markets": [],
+            "topHolders": [
+                {
+                    "address": "pump-amm-token-account",
+                    "owner": "pump-amm-owner",
+                    "pct": 100,
+                },
+                *[
+                    {
+                        "address": f"token-account-{index}",
+                        "owner": f"owner-{index}",
+                        "pct": percentage,
+                    }
+                    for index, percentage in enumerate(non_pool_percentages)
+                ],
+            ],
+        }
+        holders = rugcheck_logger.pool_holders_data(report)
+        normalized_holders = json.loads(holders["top_holders_json"])
+
+        self.assertTrue(normalized_holders[0]["pool"])
+        self.assertEqual(holders["pool_held_pct"], 100)
+        self.assertAlmostEqual(
+            holders["top1_nonpool_pct"], non_pool_percentages[0]
+        )
+
+        result = self._insert_holder_gate_observation(
+            9020,
+            non_pool_percentages,
+            report=report,
+            top_holders_json=holders["top_holders_json"],
+        )
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(
+            result["holder_concentration_gate"]["status"], "PASS"
+        )
 
     def _snapshot(self, *, http_status, parse_status, report, values=None):
         self.mint_number += 1
@@ -1085,6 +1552,107 @@ class RugCheckValidityTests(unittest.TestCase):
             "private-token",
             rugcheck_logger._sanitize_error_text('"token":"private-token"'),
         )
+
+
+class FinalRugCheckLiquidityTests(unittest.TestCase):
+    def test_final_check_blocks_when_total_market_liquidity_is_below_10000(self):
+        report = {
+            "totalMarketLiquidity": 9999.99,
+            "markets": [{"lp": {"quoteUSD": 600, "baseUSD": 600}}],
+            "risks": [{
+                "name": "Low Liquidity",
+                "level": "danger",
+                "value": "$1200",
+            }],
+        }
+        with patch(
+            "app.callouts._fetch_final_rugcheck_report",
+            return_value={
+                "http_status": 200,
+                "succeeded": True,
+                "report": report,
+            },
+        ):
+            result = callouts._final_rugcheck_liquidity_check("mint")
+
+        self.assertEqual(result["status"], "FAIL")
+        self.assertEqual(result["action"], "block")
+        self.assertEqual(result["observed_value_usd"], 9999.99)
+        self.assertEqual(result["required"]["value_usd"], 10000.0)
+        self.assertEqual(result["source"], "totalMarketLiquidity")
+
+    def test_final_check_uses_aggregate_liquidity_not_individual_markets(self):
+        with patch(
+            "app.callouts._fetch_final_rugcheck_report",
+            return_value={
+                "http_status": 200,
+                "succeeded": True,
+                "report": {
+                    "totalMarketLiquidity": 10000.0,
+                    "markets": [
+                        {"lp": {"quoteUSD": 4850, "baseUSD": 4850}},
+                        {"lp": {"quoteUSD": 0.8, "baseUSD": 0.76}},
+                    ],
+                    "risks": [{
+                        "name": "Low Liquidity",
+                        "level": "danger",
+                        "value": "$1.56",
+                    }],
+                },
+            },
+        ):
+            result = callouts._final_rugcheck_liquidity_check("mint")
+
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["observed_value_usd"], 10000.0)
+        self.assertEqual(result["required"]["value_usd"], 10000.0)
+        self.assertEqual(result["source"], "totalMarketLiquidity")
+
+    def test_zero_final_liquidity_is_deferred_for_scheduled_retry(self):
+        with patch(
+            "app.callouts._fetch_final_rugcheck_report",
+            return_value={
+                "http_status": 200,
+                "succeeded": True,
+                "report": {"totalMarketLiquidity": 0},
+            },
+        ):
+            result = callouts._final_rugcheck_liquidity_check("mint")
+
+        self.assertEqual(result["status"], "RETRY")
+        self.assertEqual(result["action"], "defer")
+        self.assertEqual(
+            result["reason"], "final_rugcheck_zero_liquidity_retry"
+        )
+
+    def test_unavailable_final_rugcheck_is_deferred_for_retry(self):
+        with patch(
+            "app.callouts._fetch_final_rugcheck_report",
+            return_value={
+                "http_status": 503,
+                "succeeded": False,
+                "report": None,
+                "error": {"category": "http_error"},
+            },
+        ):
+            result = callouts._final_rugcheck_liquidity_check("mint")
+
+        self.assertEqual(result["status"], "RETRY")
+        self.assertEqual(result["action"], "defer")
+
+    def test_final_check_without_liquidity_data_is_deferred_for_retry(self):
+        with patch(
+            "app.callouts._fetch_final_rugcheck_report",
+            return_value={
+                "http_status": 200,
+                "succeeded": True,
+                "report": {"risks": []},
+            },
+        ):
+            result = callouts._final_rugcheck_liquidity_check("mint")
+
+        self.assertEqual(result["status"], "RETRY")
+        self.assertEqual(result["action"], "defer")
 
 
 if __name__ == "__main__":

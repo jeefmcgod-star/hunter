@@ -394,6 +394,7 @@ METRIC_GROUPS = {
         "liquidity_change_h24_pct",
     ),
     "momentum": (
+        "price_return_m1_pct",
         "price_return_m5_pct",
         "price_return_h1_pct",
         "price_return_h6_pct",
@@ -457,6 +458,7 @@ SNAPSHOT_FIELDS = tuple(
                 "liquidity_to_market_cap", "liquidity_change_m5_pct",
                 "liquidity_change_h1_pct", "liquidity_change_h6_pct",
                 "liquidity_change_h24_pct", "price_return_m5_pct",
+                "price_return_m1_pct",
                 "price_return_h1_pct", "price_return_h6_pct",
                 "price_return_h24_pct", "volume_acceleration_m5_vs_h1",
                 "volume_acceleration_h1_vs_h6",

@@ -1631,7 +1631,7 @@ class NarrativeAnalysisTests(unittest.TestCase):
             for item in assessment["lp_lock_observations"]
         ))
 
-    def test_callout_embed_renders_lp_claim_in_dedicated_field(self):
+    def test_callout_embed_keeps_lp_claim_out_of_pending_thesis(self):
         embed = _callout_embed({
             "decision_features_json": json.dumps({
                 "snapshot": {},
@@ -1706,15 +1706,12 @@ class NarrativeAnalysisTests(unittest.TestCase):
             [
                 "Confidence",
                 "Thesis",
+                "Market cap",
                 "Price change (5m / 1h / 24h)",
-                "1-hour reward rate",
-                "Post-callout peak mcap",
-                "Callout mcap",
-                "24h volume",
             ],
         )
 
-    def test_discord_callout_renders_registered_public_metrics_without_overflow(self):
+    def test_discord_callout_uses_compact_fields_without_raw_metric_keys(self):
         metric_groups = {}
         for group_name, fields in METRIC_GROUPS.items():
             metric_groups[group_name] = {
@@ -1766,17 +1763,14 @@ class NarrativeAnalysisTests(unittest.TestCase):
             [
                 "Confidence",
                 "Thesis",
+                "Market cap",
                 "Price change (5m / 1h / 24h)",
-                "1-hour reward rate",
-                "Post-callout peak mcap",
-                "Callout mcap",
-                "24h volume",
             ],
         )
         self.assertNotIn("holder_distribution_status", rendered)
         self.assertLessEqual(len(embed), 6000)
 
-    def test_discord_callout_shows_kol_and_bundler_as_informational_metrics(self):
+    def test_discord_callout_ignores_legacy_kol_and_bundler_details(self):
         embed = _callout_embed({
             "decision_features_json": json.dumps({"snapshot": {}, "metrics": {},
                                                    "security_observation": {}, "coverage": {}}),
@@ -1805,11 +1799,8 @@ class NarrativeAnalysisTests(unittest.TestCase):
             {
                 "Confidence",
                 "Thesis",
+                "Market cap",
                 "Price change (5m / 1h / 24h)",
-                "1-hour reward rate",
-                "Post-callout peak mcap",
-                "Callout mcap",
-                "24h volume",
             },
         )
         self.assertLessEqual(len(embed), 6000)
@@ -1859,7 +1850,15 @@ class NarrativeAnalysisTests(unittest.TestCase):
         self.assertIn("cautious thesis", fields["Thesis"])
         self.assertIn("MEDIUM", fields["Confidence"])
         self.assertEqual(fields["Confidence"], "MEDIUM")
-        self.assertEqual(len(fields), 7)
+        self.assertEqual(
+            list(fields),
+            [
+                "Confidence",
+                "Thesis",
+                "Market cap",
+                "Price change (5m / 1h / 24h)",
+            ],
+        )
         self.assertLessEqual(len(embed), 6000)
 
     def test_token_analysis_loads_persisted_lp_evidence_for_callout_only(self):
@@ -2055,9 +2054,13 @@ class NarrativeAnalysisTests(unittest.TestCase):
             },
             "social_evidence": {"posts": []},
         }
+        _validate_unknown_metrics_and_social(
+            {"interpretation": "No social sentiment was measured."},
+            token_analysis,
+        )
         with self.assertRaisesRegex(SocialAnalysisError, "social or community"):
             _validate_unknown_metrics_and_social(
-                {"interpretation": "No social sentiment was measured."},
+                {"interpretation": "The community is excited."},
                 token_analysis,
             )
         for statement in (

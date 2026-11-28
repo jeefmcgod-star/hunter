@@ -3,13 +3,14 @@ import logging
 import math
 import sqlite3
 import threading
+import time
+import httpx
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit, urlunsplit
 
 from app.db import (
     DB_PATH,
     connect,
-    is_sqlite_lock_error,
     run_write_transaction,
 )
 from app.providers.solana_tracker import (
@@ -25,11 +26,15 @@ from app.token_filters import MIN_TOTAL_FEES_PAID_SOL
 
 POOL_LIMIT = 55
 MAX_CANDIDATE_TOKEN_INFO_ATTEMPTS_PER_MINT = 1
+# A migration can arrive before Solana Tracker indexes its exact AMM pool.
+# Retry that specific eventual-consistency response a few times; all other
+# migration token-info requests retain the one-request budget.
+MAX_MIGRATION_POOL_INDEX_ATTEMPTS_PER_MINT = 5
+MAX_CANDIDATE_POOL_STATS_FAILURES = 1
+MAX_MIGRATION_POOL_STATS_FAILURES = 1
 # Do not spend Solana Tracker requests after a callout has been sent.
 # Post-callout outcome coverage may remain incomplete as a result.
 MAX_CALLOUT_WATCH_TOKEN_INFO_ATTEMPTS_PER_MINT = 0
-MAX_CANDIDATE_POOL_STATS_FAILURES = 1
-MAX_MIGRATION_POOL_STATS_FAILURES = 1
 TOKEN_INFO_REQUEST_LEASE_SECONDS = 120
 # `solana_tracker_token_info_schedule.next_attempt_at` is NOT NULL. Use a
 # terminal timestamp when a mint exhausts its request budget so the scheduler
@@ -48,15 +53,55 @@ DISCOVERY_FAILURE_RETRY_MAX_SECONDS = 5 * 60
 # throttle cadence. The client still enforces its configured RPM/RPS budget;
 # the old two-second idle wait added latency when migration jobs were queued.
 TOKEN_INFO_CHECK_INTERVAL_SECONDS = 1
-RUGCHECK_RECHECK_SECONDS = 5
-PREMIGRATION_MIN_FEES_PAID_SOL = 2.5
-PREMIGRATION_EVIDENCE_RETRY_SECONDS = 5
-RUGCHECK_REFRESH_REASONS = frozenset({
-    "no_exact_mint_rugcheck_observation_as_of_decision",
-    "rugcheck_observation_invalid_or_stale",
-    "holder_concentration_coverage_incomplete",
-})
+POST_FEE_STATS_SETTLE_SECONDS = 4
+RUGCHECK_UNAVAILABLE_RETRY_SECONDS = 60
+MIGRATION_FEE_SEARCH_MAX_WAIT_SECONDS = 60
 LOGGER = logging.getLogger(__name__)
+DEXSCREENER_PAIR_URL = "https://api.dexscreener.com/latest/dex/pairs/solana/{}"
+DEXSCREENER_TOKEN_PAIRS_URL = "https://api.dexscreener.com/token-pairs/v1/solana/{}"
+def _dexscreener_pool_price_changes(mint, pool_address):
+    """Fetch optional price changes from one exact-pool lookup."""
+    empty = {"m5": None, "h1": None}
+    if not isinstance(pool_address, str) or not pool_address:
+        return empty, "pool_address_unavailable", 0
+    url = DEXSCREENER_PAIR_URL.format(pool_address)
+    try:
+        response = httpx.get(
+            url,
+            timeout=httpx.Timeout(1.5, connect=0.75),
+            follow_redirects=True,
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except (httpx.HTTPError, ValueError) as error:
+        return empty, type(error).__name__, 1
+    pairs = payload.get("pairs") if isinstance(payload, dict) else None
+    if not isinstance(pairs, list):
+        pairs = []
+    single_pair = payload.get("pair") if isinstance(payload, dict) else None
+    if isinstance(single_pair, dict):
+        pairs.append(single_pair)
+    pair = next((
+        item for item in pairs
+        if isinstance(item, dict)
+        and item.get("pairAddress") == pool_address
+        and any(
+            isinstance(item.get(side), dict)
+            and item[side].get("address") == mint
+            for side in ("baseToken", "quoteToken")
+        )
+    ), None)
+    if pair is None:
+        return empty, "exact_pool_unavailable_from_dexscreener", 1
+    changes = pair.get("priceChange")
+    changes = changes if isinstance(changes, dict) else {}
+    result = {
+        window: _finite_number(changes.get(window))
+        for window in ("m5", "h1")
+    }
+    has_price_change = any(result.get(key) is not None for key in ("m5", "h1"))
+    error = None if has_price_change else "exact_pool_price_change_unavailable"
+    return result, error, 1
 
 
 def _callout_watch_interval_seconds(watch_started_at, observed_at):
@@ -173,6 +218,169 @@ def _finite_number(value):
         return None
 
 
+def _token_activity_risk_summary(risk):
+    """Retain compact activity-risk fields from the existing token response."""
+    if not isinstance(risk, dict):
+        return None
+
+    def group(name):
+        value = risk.get(name)
+        if not isinstance(value, dict):
+            return None
+        count = value.get("count")
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            count = None
+        balance = _finite_number(value.get("totalBalance"))
+        percentage = _finite_number(value.get("totalPercentage"))
+        return {
+            "count": count,
+            "total_balance": balance if balance is not None and balance >= 0 else None,
+            "total_percentage": (
+                percentage if percentage is not None and 0 <= percentage <= 100
+                else None
+            ),
+        }
+
+    dev = risk.get("dev")
+    if isinstance(dev, dict):
+        dev_percentage = _finite_number(
+            dev.get("percentage", dev.get("totalPercentage"))
+        )
+        dev_amount = _finite_number(dev.get("amount", dev.get("balance")))
+        dev_summary = {
+            "percentage": (
+                dev_percentage
+                if dev_percentage is not None and 0 <= dev_percentage <= 100
+                else None
+            ),
+            "amount": dev_amount if dev_amount is not None and dev_amount >= 0 else None,
+        }
+    else:
+        dev_summary = None
+
+    raw_risks = risk.get("risks")
+    risks = None
+    if isinstance(raw_risks, list):
+        risks = []
+        for item in raw_risks[:100]:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name")
+            level = item.get("level")
+            description = item.get("description")
+            if not isinstance(name, str) or not name.strip():
+                continue
+            risks.append({
+                "name": name.strip()[:120],
+                "level": level.strip().casefold()[:30]
+                if isinstance(level, str) else "unknown",
+                "description": description.strip()[:500]
+                if isinstance(description, str) else "",
+                "value": item.get("value") if isinstance(
+                    item.get("value"), (str, int, float)
+                ) else None,
+            })
+
+    score = _finite_number(risk.get("score"))
+    return {
+        "status": "observed" if risks is not None else "incomplete",
+        "score": score if score is not None and 0 <= score <= 10 else None,
+        "snipers": group("snipers"),
+        "insiders": group("insiders"),
+        "bundlers": group("bundlers"),
+        "dev": dev_summary,
+        "risks": risks,
+    }
+
+
+def _h24_stats_values(stats):
+    """Return validated H24 volume and buy/sell counts from ST stats."""
+    if not isinstance(stats, dict):
+        return {"volume": None, "buys": None, "sells": None}
+    window = stats.get("24h") or stats.get("h24")
+    if not isinstance(window, dict):
+        window = {}
+    volume_data = window.get("volume")
+    volume = _finite_number(
+        volume_data.get("total") if isinstance(volume_data, dict) else None
+    )
+    # The provider documents integer counts, but some edge responses serialize
+    # count values as numeric strings/floats. Normalize finite whole numbers
+    # instead of silently dropping otherwise usable pool stats.
+    buys = _finite_number(window.get("buys"))
+    sells = _finite_number(window.get("sells"))
+    buys = int(buys) if buys is not None and buys.is_integer() and buys >= 0 else None
+    sells = int(sells) if sells is not None and sells.is_integer() and sells >= 0 else None
+    return {
+        "volume": volume if volume is not None and volume >= 0 else None,
+        "buys": buys if isinstance(buys, int) and not isinstance(buys, bool) and buys >= 0 else None,
+        "sells": sells if isinstance(sells, int) and not isinstance(sells, bool) and sells >= 0 else None,
+    }
+
+
+def _chart_rolling_price_change(
+    candles, current_price, observed_at_epoch, window_seconds,
+    candle_seconds=300,
+):
+    """Return exact-pool rolling change from the window-start close to now.
+
+    The lowest price in a window measures draw-up, not price change. Also,
+    treating a pool's few seconds of history as both a 5m and 1h window
+    invents rolling values. Require a candle close at or just before the
+    actual window boundary and recent chart coverage. Callers separately gate
+    provider percentages on the exact pool having existed for the full window.
+    """
+    current_price = _finite_number(current_price)
+    if (
+        current_price is None or current_price <= 0
+        or not isinstance(candles, list)
+    ):
+        return None
+    parsed = []
+    for candle in candles:
+        if not isinstance(candle, dict):
+            continue
+        timestamp = _finite_number(candle.get("time"))
+        close = _finite_number(candle.get("close"))
+        if timestamp is None or close is None or close <= 0:
+            continue
+        if timestamp >= 10_000_000_000:
+            timestamp /= 1000.0
+        if timestamp <= observed_at_epoch:
+            parsed.append((timestamp, close))
+    parsed.sort()
+    if not parsed:
+        return None
+
+    start = observed_at_epoch - window_seconds
+    if start >= observed_at_epoch:
+        return None
+    # Chart timestamps mark candle opens. Use the close of the last complete
+    # candle at/before the requested boundary as the best available exact-pool
+    # baseline. If that candle is too far from the boundary, the window is
+    # unknown instead of being shortened to the pool's age.
+    baseline_candidates = [
+        (timestamp, close) for timestamp, close in parsed
+        if timestamp + candle_seconds <= start
+    ]
+    if not baseline_candidates:
+        return None
+    baseline_time, baseline_price = baseline_candidates[-1]
+    latest_time, _latest_close = parsed[-1]
+    max_gap = candle_seconds * 2
+    if start - (baseline_time + candle_seconds) > candle_seconds:
+        return None
+    if observed_at_epoch - (latest_time + candle_seconds) > max_gap:
+        return None
+    if any(
+        later[0] - (earlier[0] + candle_seconds) > max_gap
+        for earlier, later in zip(parsed, parsed[1:])
+        if earlier[0] >= baseline_time
+    ):
+        return None
+    return (current_price / baseline_price - 1.0) * 100.0
+
+
 def _search_fee_result(payload, mint, *, minimum_fees_sol=MIN_TOTAL_FEES_PAID_SOL):
     data = payload.get("data") if isinstance(payload, dict) else None
     matches = [
@@ -262,6 +470,27 @@ def _solana_tracker_pool(payload, mint, migration_pool=None):
         ]
         if len(matching) != 1:
             matching = []
+    # Pump AMM migrations can land on a provider pool market with a newly
+    # indexed/renamed label (for example Meteora DLMM). If the migration-label
+    # match is absent, use exactly one positive-liquidity exact-mint pool rather
+    # than waiting forever for Solana Tracker to repeat the original label.
+    if not matching and expected_market is not None:
+        positive_liquidity = [
+            pool for pool in pools
+            if isinstance(pool, dict)
+            and pool.get("tokenAddress") == mint
+            and is_solana_public_key(pool.get("poolId"))
+            and _finite_number(
+                pool.get("liquidity", {}).get("usd")
+                if isinstance(pool.get("liquidity"), dict) else None
+            ) is not None
+            and _finite_number(
+                pool.get("liquidity", {}).get("usd")
+                if isinstance(pool.get("liquidity"), dict) else None
+            ) > 0
+        ]
+        if len(positive_liquidity) == 1:
+            matching = positive_liquidity
     if not matching:
         return None
     pool = max(
@@ -410,8 +639,7 @@ def _solana_tracker_market_pair(payload, mint, migration_pool, stats):
 
     price_change = {}
     for source_window, target_window in (
-        ("5m", "m5"), ("1h", "h1"), ("4h", "h4"),
-        ("6h", "h6"), ("24h", "h24"),
+        ("4h", "h4"), ("6h", "h6"), ("24h", "h24"),
     ):
         event = provider_events.get(source_window)
         if isinstance(event, dict):
@@ -475,6 +703,25 @@ def _solana_tracker_market_pair(payload, mint, migration_pool, stats):
         "_provider_stats": stats,
         "_provider_raw": payload,
     }
+
+
+def _apply_authoritative_h24_stats(market_pair, stats):
+    """Pin exact-pool H24 stats to the selected pool snapshot."""
+    if not isinstance(market_pair, dict) or not isinstance(stats, dict):
+        return market_pair
+    values = _h24_stats_values(stats)
+    volume = market_pair.setdefault("volume", {})
+    txns = market_pair.setdefault("txns", {})
+    if values["volume"] is not None:
+        volume["h24"] = values["volume"]
+    if values["buys"] is not None and values["sells"] is not None:
+        txns["h24"] = {
+            "buys": values["buys"],
+            "sells": values["sells"],
+            "total": values["buys"] + values["sells"],
+        }
+    market_pair["_provider_stats"] = stats
+    return market_pair
 
 
 def _token_authority_evidence(payload, mint):
@@ -641,15 +888,24 @@ class SolanaTrackerCollectionWorker:
         # The worker may be passed a plain sqlite3 connection by tests or
         # maintenance code. These query results are consumed by column name.
         connection.row_factory = sqlite3.Row
-        # Only durable jobs created while persisting a validated PumpPortal
-        # migration event may trigger Solana Tracker HTTP requests.
+        # Only one canonical durable migration job per mint may trigger
+        # Solana Tracker HTTP requests, regardless of which RPC reported it.
         enrichment_ready = connection.execute(
             """SELECT 1 FROM sqlite_master
             WHERE type='table' AND name='migration_enrichment_jobs'"""
         ).fetchone() is not None
+        if enrichment_ready:
+            self._expire_migration_fee_search_waits(connection, now)
+            self._reactivate_holder_coverage_blocked_migrations(
+                connection, now
+            )
+            self._reactivate_market_index_waiting_migrations(connection, now)
+            self._reconcile_exhausted_market_index_migrations(connection, now)
         event_rows = connection.execute(
             """SELECT j.event_id,j.mint,j.pool,j.search_status,
                       j.search_attempt_count,j.search_fee_total,
+                      j.search_data_received_at,j.search_last_error,j.updated_at,
+                      j.holder_attempt_count,
                       j.fee_status,j.dex_status,
                       j.fee_attempt_count,j.dex_attempt_count,j.dex_last_error,
                       j.dex_pair_available_at,
@@ -665,13 +921,36 @@ class SolanaTrackerCollectionWorker:
                 AND pp.pool=j.pool
                 AND datetime(pp.received_at)=datetime(j.event_received_at)
                 AND pp.processing_status NOT LIKE 'rejected%'
+                AND pp.processing_status<>'failed_market_data_unavailable'
+                AND pp.processing_status<>'coalesced_duplicate'
                 AND json_valid(pp.event_json)
                 AND json_extract(pp.event_json,'$.txType')='migrate'
                 AND json_extract(pp.event_json,'$.mint')=j.mint
                 AND json_extract(pp.event_json,'$.pool')=j.pool
                 AND pp.signature IS NOT NULL
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM pumpportal_migration_event_inbox earlier
+                    WHERE earlier.mint=pp.mint
+                      AND earlier.event_id<>pp.event_id
+                      AND earlier.signature IS NOT NULL
+                      AND earlier.processing_status<>'coalesced_duplicate'
+                      AND json_valid(earlier.event_json)
+                      AND json_extract(earlier.event_json,'$.txType')='migrate'
+                      AND (
+                          datetime(earlier.received_at)
+                              < datetime(pp.received_at)
+                          OR (
+                              datetime(earlier.received_at)
+                                  = datetime(pp.received_at)
+                              AND earlier.event_id<pp.event_id
+                          )
+                      )
+                )
                WHERE (
                    (j.search_status='pending'
+                    AND j.search_attempt_count=0
+                    AND j.holder_status='complete'
                     AND (j.search_next_attempt_at IS NULL
                          OR datetime(j.search_next_attempt_at)<=datetime(?)))
                    OR (j.search_status='complete' AND (
@@ -683,7 +962,28 @@ class SolanaTrackerCollectionWorker:
                                 OR datetime(j.dex_next_attempt_at)<=datetime(?)))
                    ))
                )
-               ORDER BY datetime(j.event_received_at),j.event_id
+               ORDER BY
+                   CASE
+                     WHEN j.search_status='pending'
+                          AND j.search_attempt_count=0 THEN 0
+                     WHEN j.search_status='pending' THEN 1
+                     ELSE 2
+                   END,
+                   CASE
+                     WHEN j.search_status='pending'
+                          AND j.search_last_error IS NULL THEN 0
+                     WHEN j.search_status='pending' THEN 1
+                     ELSE 2
+                   END,
+                   CASE WHEN j.search_status='pending'
+                              AND j.search_attempt_count=0
+                        THEN datetime(j.event_received_at) END ASC,
+                   CASE WHEN j.search_status='complete'
+                        THEN datetime(j.event_received_at) END DESC,
+                   CASE WHEN j.search_status='pending'
+                             AND j.search_last_error IS NOT NULL
+                        THEN datetime(j.updated_at) END,
+                   datetime(j.event_received_at),j.event_id
                LIMIT ?""",
             (
                 now.isoformat(), now.isoformat(), now.isoformat(),
@@ -705,318 +1005,453 @@ class SolanaTrackerCollectionWorker:
 
         # No snapshot recovery, candidate polling, or callout outcome sampling
         # can add a token to this request list.
-        return sorted(
-            event_tokens,
-            key=lambda item: (
-                not bool(item.get("search_pending")),
-                item.get("migration_event_at") or "",
-                item["mint"],
-            ),
-        )[:self.pool_limit]
+        return event_tokens
 
-    def _eligible_premigration_tokens(self, connection, now):
-        connection.row_factory = sqlite3.Row
-        cutoff = (now - timedelta(minutes=60)).isoformat()
-        rows = connection.execute(
-            """SELECT j.event_id,j.mint,j.pool,j.search_status,
-                      j.search_attempt_count,j.search_fee_total,
-                      j.fee_status,j.dex_status,j.fee_attempt_count,
-                      j.dex_attempt_count,j.dex_last_error,
-                      j.event_received_at AS migration_event_at,
-                      e.event_id AS creation_event_id,
-                      e.event_json AS creation_event_json,
-                      (SELECT s.id FROM snapshots s WHERE s.mint=j.mint
-                       ORDER BY datetime(s.ts) DESC,s.id DESC LIMIT 1) AS snapshot_id,
-                      (SELECT s.market_cap_usd FROM snapshots s WHERE s.mint=j.mint
-                       ORDER BY datetime(s.ts) DESC,s.id DESC LIMIT 1) AS market_cap_usd
-               FROM migration_enrichment_jobs j
-               JOIN pumpportal_token_creation_event_inbox e
-                 ON j.event_id='pre:'||e.event_id
-                AND e.mint=j.mint
-                AND e.processing_status='candidate_saved'
-                AND json_valid(e.event_json)
-                AND json_extract(e.event_json,'$.txType')='create'
-                AND json_extract(e.event_json,'$.mint')=e.mint
-                AND json_extract(e.event_json,'$.signature')=e.event_id
-               JOIN pumpportal_curve_tracking curve ON curve.mint=j.mint
-               WHERE curve.migration_seen=0
-                 AND datetime(e.received_at)>datetime(?)
-                 AND datetime(e.received_at)<=datetime(?)
-                 AND (
-                     (j.search_status='pending'
-                      AND (j.search_next_attempt_at IS NULL
-                           OR datetime(j.search_next_attempt_at)<=datetime(?)))
-                     OR (j.search_status='complete' AND (
-                         (j.fee_status='pending'
-                          AND (j.fee_next_attempt_at IS NULL
-                               OR datetime(j.fee_next_attempt_at)<=datetime(?)))
-                         OR (j.dex_status='pending'
-                             AND (j.dex_next_attempt_at IS NULL
-                                  OR datetime(j.dex_next_attempt_at)<=datetime(?)))
-                     ))
-                 )
-               ORDER BY datetime(j.updated_at),
-                        datetime(j.event_received_at),j.event_id
-               LIMIT ?""",
-            (
-                cutoff, now.isoformat(), now.isoformat(), now.isoformat(),
-                now.isoformat(), self.pool_limit,
-            ),
-        ).fetchall()
-        tokens = []
-        for row in rows:
-            item = dict(row)
-            item["premigration_pending"] = int(
-                item["search_status"] == "complete"
-                and (
-                    item.get("fee_status") == "pending"
-                    or item.get("dex_status") == "pending"
-                )
+    @staticmethod
+    def _expire_migration_fee_search_waits(connection, now):
+        """Stop retrying migrations whose exact-mint fee data never indexed.
+
+        The search fee check remains mandatory for callout eligibility. A
+        provider indexing delay must not leave a migration eligible for a
+        callout many minutes after the event, so unresolved searches expire
+        one minute after their first request and become terminal failures.
+        """
+        now_text = now.isoformat()
+        cutoff = (
+            now - timedelta(seconds=MIGRATION_FEE_SEARCH_MAX_WAIT_SECONDS)
+        ).isoformat()
+
+        def expire():
+            rows = connection.execute(
+                """SELECT event_id,mint FROM migration_enrichment_jobs
+                WHERE search_status='pending'
+                  AND search_first_request_at IS NOT NULL
+                  AND datetime(search_first_request_at)<=datetime(?)""",
+                (cutoff,),
+            ).fetchall()
+            if not rows:
+                return 0
+            event_ids = [row["event_id"] for row in rows]
+            connection.executemany(
+                """UPDATE migration_enrichment_jobs
+                SET search_status='failed',search_next_attempt_at=NULL,
+                    search_last_error=?,
+                    fee_status=CASE WHEN fee_status='pending'
+                        THEN 'failed' ELSE fee_status END,
+                    fee_next_attempt_at=CASE WHEN fee_status='pending'
+                        THEN NULL ELSE fee_next_attempt_at END,
+                    fee_last_error=CASE WHEN fee_status='pending'
+                        THEN ? ELSE fee_last_error END,
+                    dex_status=CASE WHEN dex_status='pending'
+                        THEN 'failed' ELSE dex_status END,
+                    dex_next_attempt_at=CASE WHEN dex_status='pending'
+                        THEN NULL ELSE dex_next_attempt_at END,
+                    dex_last_error=CASE WHEN dex_status='pending'
+                        THEN ? ELSE dex_last_error END,
+                    updated_at=?
+                WHERE event_id=? AND search_status='pending'""",
+                [
+                    (
+                        "Solana Tracker exact-mint fee data unavailable "
+                        f"after {MIGRATION_FEE_SEARCH_MAX_WAIT_SECONDS}-second "
+                        "migration search window",
+                        "Solana Tracker exact-mint fee data unavailable "
+                        f"after {MIGRATION_FEE_SEARCH_MAX_WAIT_SECONDS}-second "
+                        "migration search window",
+                        "Solana Tracker exact-mint fee data unavailable "
+                        f"after {MIGRATION_FEE_SEARCH_MAX_WAIT_SECONDS}-second "
+                        "migration search window",
+                        now_text,
+                        event_id,
+                    )
+                    for event_id in event_ids
+                ],
             )
-            item["search_pending"] = int(item["search_status"] == "pending")
-            tokens.append(item)
-        return tokens
+            connection.executemany(
+                """UPDATE pumpportal_migration_event_inbox
+                SET processing_status='failed_fee_data_unavailable',
+                    processed_at=?,processing_error=?,next_discovery_at=NULL,
+                    last_discovery_error=NULL
+                WHERE event_id=?
+                  AND processing_status IN ('pending','associated')""",
+                [
+                    (
+                        now_text,
+                        "Solana Tracker exact-mint fee data unavailable "
+                        f"after {MIGRATION_FEE_SEARCH_MAX_WAIT_SECONDS}-second "
+                        "migration search window",
+                        event_id,
+                    )
+                    for event_id in event_ids
+                ],
+            )
+            return len(event_ids)
 
-    def _terminalize_premigration_job(self, event_id, reason, now):
-        connection = self._connect_db()
-        try:
-            reason = str(reason)[:500]
+        expired, _ = run_write_transaction(
+            connection,
+            "expire_migration_fee_search_waits",
+            expire,
+            component="solana_tracker_collection",
+        )
+        if expired:
+            LOGGER.warning(
+                "Expired migration fee searches after bounded indexing wait "
+                "count=%s max_wait_seconds=%s",
+                expired,
+                MIGRATION_FEE_SEARCH_MAX_WAIT_SECONDS,
+            )
+        return expired
 
-            def persist_terminal_status():
+
+    @staticmethod
+    def _reactivate_creator_history_rugcheck_rejections(connection, now):
+        now_text = now.isoformat()
+
+        def reactivate():
+            rows = connection.execute(
+                """SELECT event.event_id,event.mint,event.received_at,
+                          job.search_status
+                FROM pumpportal_migration_event_inbox event
+                JOIN migration_enrichment_jobs job
+                  ON job.event_id=event.event_id
+                WHERE event.processing_status='rejected_rugcheck'
+                  AND event.processing_error LIKE
+                      '%rugcheck_reports_danger_level_risks%'"""
+            ).fetchall()
+            reactivated = 0
+            for event_id, mint, received_at, search_status in rows:
+                check_row = connection.execute(
+                    """SELECT risks_json,creator
+                    FROM token_checks
+                    WHERE mint=? ORDER BY checked_at DESC,id DESC LIMIT 1""",
+                    (mint,),
+                ).fetchone()
+                if check_row is None:
+                    continue
+                try:
+                    risks_json = (
+                        check_row["risks_json"]
+                        if hasattr(check_row, "keys")
+                        else check_row[0]
+                    )
+                    risks = json.loads(risks_json or "[]")
+                except json.JSONDecodeError:
+                    continue
+                creator = str(
+                    check_row["creator"]
+                    if hasattr(check_row, "keys")
+                    else check_row[1]
+                    or ""
+                ).strip()
+                try:
+                    from app.callouts import RESPECTED_RUGCHECK_CREATOR_EXCEPTIONS
+                    creator_exception = (
+                        creator in RESPECTED_RUGCHECK_CREATOR_EXCEPTIONS
+                    )
+                except (ImportError, AttributeError):
+                    creator_exception = False
+                if not creator_exception:
+                    continue
+                danger_names = [
+                    str(item.get("name") or "").strip().casefold()
+                    for item in risks
+                    if isinstance(item, dict)
+                    and str(item.get("level") or "").strip().casefold()
+                    == "danger"
+                ]
+                if not danger_names or any(
+                    "creator history" not in name
+                    or "rugged" not in name
+                    for name in danger_names
+                ):
+                    continue
                 connection.execute(
                     """UPDATE migration_enrichment_jobs
-                    SET search_status=CASE WHEN search_status='pending'
-                            THEN 'rejected' ELSE search_status END,
+                    SET search_status='pending',
                         search_next_attempt_at=NULL,
-                        search_last_error=CASE WHEN search_status='pending'
-                            THEN ? ELSE search_last_error END,
-                        fee_status=CASE WHEN fee_status='pending'
-                            THEN 'skipped_eligibility' ELSE fee_status END,
+                        search_last_error=NULL,
+                        fee_status='pending',
                         fee_next_attempt_at=NULL,
-                        fee_last_error=CASE WHEN fee_status='pending'
-                            THEN ? ELSE fee_last_error END,
-                        dex_status=CASE WHEN dex_status='pending'
-                            THEN 'skipped_eligibility' ELSE dex_status END,
+                        fee_last_error=NULL,
+                        dex_status='pending',
                         dex_next_attempt_at=NULL,
-                        dex_last_error=CASE WHEN dex_status='pending'
-                            THEN ? ELSE dex_last_error END,
-                        holder_status=CASE WHEN holder_status='pending'
-                            THEN 'skipped_eligibility' ELSE holder_status END,
-                        holder_next_attempt_at=NULL,
-                        holder_last_error=CASE WHEN holder_status='pending'
-                            THEN ? ELSE holder_last_error END,
+                        dex_last_error=NULL,
                         updated_at=?
                     WHERE event_id=?""",
-                    (
-                        reason, reason, reason, reason,
-                        now.isoformat(), event_id,
-                    ),
+                    (now_text, event_id),
                 )
-
-            run_write_transaction(
-                connection,
-                "terminalize_premigration_job",
-                persist_terminal_status,
-                component="solana_tracker_collection",
-            )
-        finally:
-            connection.close()
-
-    def _defer_premigration_job(self, event_id, reason, now):
-        connection = self._connect_db()
-        try:
-            retry_at = (
-                now + timedelta(seconds=PREMIGRATION_EVIDENCE_RETRY_SECONDS)
-            ).isoformat()
-            reason = str(reason)[:500]
-
-            def persist_deferred_status():
-                return connection.execute(
-                    """UPDATE migration_enrichment_jobs
-                    SET search_next_attempt_at=?,search_last_error=?,
-                        updated_at=?
-                    WHERE event_id=? AND search_status='pending'""",
-                    (retry_at, reason, now.isoformat(), event_id),
-                ).rowcount
-
-            changed, _ = run_write_transaction(
-                connection,
-                "defer_premigration_job",
-                persist_deferred_status,
-                component="solana_tracker_collection",
-            )
-            return changed
-        finally:
-            connection.close()
-
-    def _restore_verified_premigration_jobs(self, now):
-        connection = self._connect_db()
-        try:
-            cutoff = (now - timedelta(minutes=60)).isoformat()
-            now_value = now.isoformat()
-
-            def restore():
-                return connection.execute(
-                    """UPDATE migration_enrichment_jobs
-                    SET search_status='pending',search_next_attempt_at=?,
-                        search_fee_total=NULL,search_data_received_at=NULL,
-                        search_last_error=NULL,
-                        fee_status=CASE WHEN fee_status='skipped_eligibility'
-                            THEN 'pending' ELSE fee_status END,
-                        fee_next_attempt_at=CASE
-                            WHEN fee_status='skipped_eligibility' THEN ?
-                            ELSE fee_next_attempt_at END,
-                        fee_last_error=CASE
-                            WHEN fee_status='skipped_eligibility' THEN NULL
-                            ELSE fee_last_error END,
-                        dex_status=CASE WHEN dex_status='skipped_eligibility'
-                            THEN 'pending' ELSE dex_status END,
-                        dex_next_attempt_at=CASE
-                            WHEN dex_status='skipped_eligibility' THEN ?
-                            ELSE dex_next_attempt_at END,
-                        dex_last_error=CASE
-                            WHEN dex_status='skipped_eligibility' THEN NULL
-                            ELSE dex_last_error END,
-                        holder_status=CASE
-                            WHEN holder_status='skipped_eligibility'
-                            THEN 'pending' ELSE holder_status END,
-                        holder_next_attempt_at=CASE
-                            WHEN holder_status='skipped_eligibility' THEN ?
-                            ELSE holder_next_attempt_at END,
-                        holder_last_error=CASE
-                            WHEN holder_status='skipped_eligibility' THEN NULL
-                            ELSE holder_last_error END,
-                        updated_at=?
-                    WHERE event_id LIKE 'pre:%'
-                      AND search_status='rejected'
-                      AND search_attempt_count=0
-                      AND search_first_request_at IS NULL
-                      AND search_last_error LIKE
-                          'premigration_rugcheck_unsupported:%'
-                      AND EXISTS (
-                          SELECT 1 FROM pumpportal_token_creation_event_inbox
-                              creation
-                          WHERE creation.event_id=
-                                    substr(migration_enrichment_jobs.event_id,5)
-                            AND creation.mint=migration_enrichment_jobs.mint
-                            AND creation.processing_status='candidate_saved'
-                            AND datetime(creation.received_at)>datetime(?)
-                            AND datetime(creation.received_at)<=datetime(?)
-                      )
-                      AND EXISTS (
-                          SELECT 1 FROM mint_creation_observations verified
-                          WHERE verified.mint=migration_enrichment_jobs.mint
-                            AND verified.verification_status='verified'
-                            AND verified.block_time IS NOT NULL
-                            AND datetime(verified.block_time)>=datetime(?)
-                            AND datetime(verified.block_time)<=datetime(?)
-                            AND datetime(verified.observed_at)<=datetime(?)
-                      )
-                      AND NOT EXISTS (
-                          SELECT 1 FROM pumpportal_curve_tracking curve
-                          WHERE curve.mint=migration_enrichment_jobs.mint
-                            AND curve.migration_seen=1
-                      )
-                      AND NOT EXISTS (
-                          SELECT 1 FROM pumpportal_migration_event_inbox event
-                          WHERE event.mint=migration_enrichment_jobs.mint
-                            AND event.processing_status NOT LIKE 'rejected%'
-                      )""",
-                    (
-                        now_value, now_value, now_value, now_value, now_value,
-                        cutoff, now_value, cutoff, now_value, now_value,
-                    ),
-                ).rowcount
-
-            restored, _ = run_write_transaction(
-                connection,
-                "restore_verified_premigration_jobs",
-                restore,
-                component="solana_tracker_collection",
-            )
-            return restored
-        finally:
-            connection.close()
-
-    def _expire_premigration_jobs(self, now):
-        cutoff = (now - timedelta(minutes=60)).isoformat()
-        connection = self._connect_db()
-        try:
-            def terminalize_expired():
-                cursor = connection.execute(
-                    """UPDATE migration_enrichment_jobs
-                    SET search_status=CASE WHEN search_status='pending'
-                            THEN 'rejected' ELSE search_status END,
-                        search_next_attempt_at=NULL,
-                        search_last_error=CASE
-                            WHEN search_status='pending'
-                             AND EXISTS (
-                                SELECT 1 FROM pumpportal_curve_tracking curve
-                                WHERE curve.mint=migration_enrichment_jobs.mint
-                                  AND curve.migration_seen=1
-                             )
-                            THEN 'premigration_superseded_by_migration'
-                            WHEN search_status='pending'
-                            THEN 'premigration_age_window_expired'
-                            ELSE search_last_error END,
-                        fee_status=CASE WHEN fee_status='pending'
-                            THEN 'skipped_eligibility' ELSE fee_status END,
-                        fee_next_attempt_at=NULL,
-                        fee_last_error=CASE WHEN fee_status='pending'
-                            THEN 'premigration eligibility window closed'
-                            ELSE fee_last_error END,
-                        dex_status=CASE WHEN dex_status='pending'
-                            THEN 'skipped_eligibility' ELSE dex_status END,
-                        dex_next_attempt_at=NULL,
-                        dex_last_error=CASE WHEN dex_status='pending'
-                            THEN 'premigration eligibility window closed'
-                            ELSE dex_last_error END,
-                        holder_status=CASE WHEN holder_status='pending'
-                            THEN 'skipped_eligibility' ELSE holder_status END,
-                        holder_next_attempt_at=NULL,
-                        holder_last_error=CASE WHEN holder_status='pending'
-                            THEN 'premigration eligibility window closed'
-                            ELSE holder_last_error END,
-                        updated_at=?
-                    WHERE event_id LIKE 'pre:%'
-                      AND (
-                        EXISTS (
-                            SELECT 1 FROM pumpportal_curve_tracking curve
-                            WHERE curve.mint=migration_enrichment_jobs.mint
-                              AND curve.migration_seen=1
-                        )
-                        OR EXISTS (
-                            SELECT 1 FROM pumpportal_migration_event_inbox event
-                            WHERE event.mint=migration_enrichment_jobs.mint
-                              AND event.processing_status NOT LIKE 'rejected%'
-                        )
-                        OR EXISTS (
-                            SELECT 1 FROM pumpportal_token_creation_event_inbox
-                                creation
-                            WHERE creation.event_id=
-                                      substr(migration_enrichment_jobs.event_id,5)
-                              AND datetime(creation.received_at)<=datetime(?)
-                        )
-                      )
-                      AND (
-                        search_status='pending'
-                        OR fee_status='pending'
-                        OR dex_status='pending'
-                        OR holder_status='pending'
-                      )""",
-                    (now.isoformat(), cutoff),
+                connection.execute(
+                    """UPDATE pumpportal_migration_event_inbox
+                    SET processing_status='pending',processed_at=NULL,
+                        processing_error='waiting_for_market_snapshot',
+                        next_discovery_at=?,
+                        last_discovery_error=NULL
+                    WHERE event_id=? AND processing_status='rejected_rugcheck'""",
+                    (now_text, event_id),
                 )
-                return cursor.rowcount
+                reactivated += 1
+            return reactivated
 
-            result, _ = run_write_transaction(
-                connection,
-                "expire_premigration_jobs",
-                terminalize_expired,
-                component="solana_tracker_collection",
+        reactivated, _ = run_write_transaction(
+            connection,
+            "reactivate_creator_history_rugcheck_rejections",
+            reactivate,
+            component="solana_tracker_collection",
+        )
+        if reactivated:
+            LOGGER.info(
+                "Reactivated %d migration(s) rejected only for creator-history "
+                "RugCheck danger",
+                reactivated,
             )
-            return result
-        finally:
-            connection.close()
+        return reactivated
+
+
+    @staticmethod
+    def _reactivate_holder_coverage_blocked_migrations(connection, now):
+        failure_reason = (
+            "RugCheck did not pass; no retry scheduled: "
+            "holder_concentration_coverage_incomplete"
+        )
+        now_text = now.isoformat()
+        has_blocked_migration = connection.execute(
+            """SELECT 1 FROM migration_enrichment_jobs
+            WHERE search_status='failed'
+              AND holder_status='complete'
+              AND search_last_error=?
+            LIMIT 1""",
+            (failure_reason,),
+        ).fetchone()
+        if has_blocked_migration is None:
+            return 0
+
+        def reactivate():
+            cursor = connection.execute(
+                """UPDATE migration_enrichment_jobs
+                SET search_status='pending',search_next_attempt_at=?,
+                    search_last_error=NULL,
+                    fee_status=CASE
+                        WHEN fee_status='skipped_rugcheck_unavailable'
+                        THEN 'pending' ELSE fee_status END,
+                    fee_next_attempt_at=CASE
+                        WHEN fee_status='skipped_rugcheck_unavailable'
+                        THEN NULL ELSE fee_next_attempt_at END,
+                    fee_last_error=CASE
+                        WHEN fee_status='skipped_rugcheck_unavailable'
+                        THEN NULL ELSE fee_last_error END,
+                    dex_status=CASE
+                        WHEN dex_status='skipped_rugcheck_unavailable'
+                        THEN 'pending' ELSE dex_status END,
+                    dex_next_attempt_at=CASE
+                        WHEN dex_status='skipped_rugcheck_unavailable'
+                        THEN NULL ELSE dex_next_attempt_at END,
+                    dex_last_error=CASE
+                        WHEN dex_status='skipped_rugcheck_unavailable'
+                        THEN NULL ELSE dex_last_error END,
+                    updated_at=?
+                WHERE search_status='failed'
+                  AND holder_status='complete'
+                  AND search_last_error=?""",
+                (now_text, now_text, failure_reason),
+            )
+            reactivated_count = cursor.rowcount
+            if reactivated_count:
+                connection.execute(
+                    """UPDATE pumpportal_migration_event_inbox
+                    SET processing_status='pending',processed_at=NULL,
+                        processing_error=NULL,next_discovery_at=?,
+                        last_discovery_error=NULL
+                    WHERE processing_status='failed_rugcheck_unavailable'
+                      AND processing_error=?
+                      AND event_id IN (
+                          SELECT event_id FROM migration_enrichment_jobs
+                          WHERE search_status='pending'
+                            AND search_last_error IS NULL
+                            AND updated_at=?
+                      )""",
+                    (now_text, failure_reason, now_text),
+                )
+            return reactivated_count
+
+        reactivated_count = run_write_transaction(
+            connection,
+            "reactivate_holder_coverage_blocked_migrations",
+            reactivate,
+            component="solana_tracker_collection",
+        )
+        if reactivated_count:
+            LOGGER.info(
+                "Reactivated migration jobs blocked only by incomplete "
+                "holder concentration coverage count=%s",
+                reactivated_count,
+            )
+        return reactivated_count
+
+    @staticmethod
+    def _reactivate_market_index_waiting_migrations(connection, now):
+        """Reopen only RugCheck-blocked jobs awaiting their first pool lookup."""
+        now_text = now.isoformat()
+
+        def reactivate():
+            cursor = connection.execute(
+                """UPDATE pumpportal_migration_event_inbox
+                SET processing_status='pending',processed_at=NULL,
+                    processing_error='waiting_for_market_snapshot',
+                    next_discovery_at=?,last_discovery_error=NULL
+                WHERE processing_status='failed_rugcheck_unavailable'
+                  AND processing_error='RugCheck report unavailable or incomplete; no retry scheduled.'
+                  AND event_id IN (
+                      SELECT event_id FROM migration_enrichment_jobs
+                      WHERE search_status='failed'
+                        AND fee_status='skipped_rugcheck_unavailable'
+                        AND dex_status='skipped_rugcheck_unavailable'
+                        AND search_last_error=
+                          'RugCheck report unavailable or incomplete; no retry scheduled.'
+                  )""",
+                (now_text,),
+            )
+            return cursor.rowcount
+
+        count, _ = run_write_transaction(
+            connection,
+            "reactivate_market_index_waiting_migrations",
+            reactivate,
+            component="solana_tracker_collection",
+        )
+        if count:
+            LOGGER.info(
+                "Reactivated migration jobs waiting on a market pool after "
+                "RugCheck refresh count=%s", count,
+            )
+        return count
+
+    @staticmethod
+    def _reconcile_exhausted_market_index_migrations(connection, now):
+        """Keep the enrichment job terminal when its inbox is terminal."""
+        now_text = now.isoformat()
+
+        def reconcile():
+            cursor = connection.execute(
+                """UPDATE migration_enrichment_jobs
+                SET dex_status='failed',dex_next_attempt_at=NULL,
+                    dex_last_error=COALESCE(dex_last_error,?),updated_at=?
+                WHERE dex_status='pending'
+                  AND event_id IN (
+                      SELECT event_id FROM pumpportal_migration_event_inbox
+                      WHERE processing_status='failed_market_data_unavailable'
+                  )""",
+                (
+                    "Solana Tracker did not index the exact migration pool "
+                    "after the bounded lookup budget.",
+                    now_text,
+                ),
+            )
+            return cursor.rowcount
+
+        count, _ = run_write_transaction(
+            connection,
+            "reconcile_exhausted_market_index_migrations",
+            reconcile,
+            component="solana_tracker_collection",
+        )
+        if count:
+            LOGGER.info(
+                "Reconciled terminal exact-pool migration rows count=%s", count
+            )
+        return count
+
+    @staticmethod
+    def _reactivate_stale_rugcheck_blocked_migrations(connection, now):
+        """Retry historical jobs closed while their RugCheck evidence was stale."""
+        now_text = now.isoformat()
+        reasons = (
+            "RugCheck did not pass; no retry scheduled: "
+            "rugcheck_observation_invalid_or_stale",
+            "RugCheck did not pass; no retry scheduled: "
+            "no_exact_mint_rugcheck_observation_as_of_decision",
+        )
+
+        def reactivate():
+            cursor = connection.execute(
+                """UPDATE migration_enrichment_jobs
+                SET search_status='pending',search_next_attempt_at=?,
+                    search_last_error=NULL,
+                    fee_status=CASE
+                        WHEN fee_status='skipped_rugcheck_unavailable'
+                        THEN 'pending' ELSE fee_status END,
+                    fee_next_attempt_at=CASE
+                        WHEN fee_status='skipped_rugcheck_unavailable'
+                        THEN NULL ELSE fee_next_attempt_at END,
+                    fee_last_error=CASE
+                        WHEN fee_status='skipped_rugcheck_unavailable'
+                        THEN NULL ELSE fee_last_error END,
+                    dex_status=CASE
+                        WHEN dex_status='skipped_rugcheck_unavailable'
+                        THEN 'pending' ELSE dex_status END,
+                    dex_next_attempt_at=CASE
+                        WHEN dex_status='skipped_rugcheck_unavailable'
+                        THEN NULL ELSE dex_next_attempt_at END,
+                    dex_last_error=CASE
+                        WHEN dex_status='skipped_rugcheck_unavailable'
+                        THEN NULL ELSE dex_last_error END,
+                    updated_at=?
+                WHERE search_status='failed' AND holder_status='complete'
+                  AND search_last_error IN (?,?)""",
+                (now_text, now_text, *reasons),
+            )
+            count = cursor.rowcount
+            if count:
+                connection.execute(
+                    """UPDATE pumpportal_migration_event_inbox
+                    SET processing_status=CASE WHEN matched_snapshot_id IS NULL
+                            THEN 'pending' ELSE 'associated' END,
+                        processed_at=NULL,processing_error=NULL,
+                        next_discovery_at=?,last_discovery_error=NULL
+                    WHERE processing_status='failed_rugcheck_unavailable'
+                      AND processing_error IN (?,?)
+                      AND event_id IN (
+                          SELECT event_id FROM migration_enrichment_jobs
+                          WHERE search_status='pending' AND updated_at=?
+                      )""",
+                    (now_text, *reasons, now_text),
+                )
+            return count
+
+        count, _retry_count = run_write_transaction(
+            connection,
+            "reactivate_stale_rugcheck_blocked_migrations",
+            reactivate,
+            component="solana_tracker_collection",
+        )
+        if count:
+            LOGGER.info(
+                "Reactivated migration jobs blocked by stale or missing "
+                "RugCheck evidence count=%s", count,
+            )
+        return count
+
+
+
+    @staticmethod
+    def _migration_rug_snapshot(connection, token, as_of):
+        snapshot = {"mint": token["mint"], "ts": as_of.isoformat()}
+        event_id = token.get("event_id")
+        if not isinstance(event_id, str):
+            return snapshot
+        row = connection.execute(
+            """SELECT snapshot.pair_address
+            FROM pumpportal_migration_event_inbox event
+            JOIN snapshots snapshot
+              ON snapshot.id=event.matched_snapshot_id
+             AND snapshot.mint=event.mint
+            WHERE event.event_id=? AND event.mint=?
+              AND event.processing_status='associated'
+              AND snapshot.found=1""",
+            (event_id, token["mint"]),
+        ).fetchone()
+        if row is not None and isinstance(row["pair_address"], str):
+            snapshot["pair_address"] = row["pair_address"]
+        return snapshot
 
     def _request_migration_search(self, tokens, now):
         token = next(
@@ -1030,8 +1465,9 @@ class SolanaTrackerCollectionWorker:
             from app.callouts import _rug_risk_gate
 
             rugcheck = _rug_risk_gate(
-                connection,
-                {"mint": token["mint"], "ts": now.isoformat()},
+                connection, self._migration_rug_snapshot(
+                    connection, token, now
+                ),
             )
             rug_status = rugcheck.get("status")
             if rug_status == "FAIL":
@@ -1088,47 +1524,39 @@ class SolanaTrackerCollectionWorker:
                 reason = rugcheck.get(
                     "reason", "rugcheck_not_passed"
                 )
+                updated_at = datetime.now(timezone.utc).isoformat()
                 retry_at = (
-                    now + timedelta(seconds=RUGCHECK_RECHECK_SECONDS)
+                    datetime.now(timezone.utc)
+                    + timedelta(seconds=RUGCHECK_UNAVAILABLE_RETRY_SECONDS)
                 ).isoformat()
-                requested_at = datetime.now(timezone.utc).isoformat()
 
-                def defer_for_rugcheck():
+                def defer_for_unavailable_rugcheck():
                     connection.execute(
                         """UPDATE migration_enrichment_jobs
-                        SET search_next_attempt_at=?,
+                        SET search_status='pending',search_next_attempt_at=?,
                             search_last_error=?,
-                            holder_status=CASE
-                              WHEN holder_status IN ('complete','failed')
-                                THEN 'pending' ELSE holder_status END,
-                            holder_next_attempt_at=CASE
-                              WHEN holder_status IN ('complete','failed')
-                                THEN ?
-                              WHEN holder_status='pending'
-                                THEN COALESCE(holder_next_attempt_at,?)
-                              ELSE holder_next_attempt_at END,
-                            holder_last_error=CASE
-                              WHEN holder_status IN ('complete','failed')
-                                THEN 'fresh_rugcheck_required_for_migration_search'
-                              ELSE holder_last_error END,
                             updated_at=?
                         WHERE event_id=? AND search_status='pending'""",
                         (
                             retry_at,
-                            f"RugCheck must pass before Solana Tracker search: {reason}"[:500],
-                            requested_at,
-                            requested_at,
-                            requested_at,
+                            f"RugCheck evidence unavailable; retry scheduled: {reason}"[:500],
+                            updated_at,
                             token["event_id"],
                         ),
                     )
 
                 run_write_transaction(
                     connection,
-                    "defer_migration_for_fresh_rugcheck",
-                    defer_for_rugcheck,
+                    "defer_migration_for_rugcheck_unavailable",
+                    defer_for_unavailable_rugcheck,
                     component="solana_tracker_collection",
                 )
+                LOGGER.info(
+                    "Solana Tracker search deferred until RugCheck evidence "
+                    "is available mint=%s event_id=%s retry_at=%s reason=%s",
+                    token["mint"], token["event_id"], retry_at, reason,
+                )
+                return 0
                 LOGGER.info(
                     "Solana Tracker /search deferred until fresh RugCheck "
                     "evidence is available mint=%s event_id=%s retry_at=%s "
@@ -1137,10 +1565,33 @@ class SolanaTrackerCollectionWorker:
                     retry_at, reason,
                 )
                 return 0
+            # Reserve the mint's single fee lookup before the provider call.
+            # If the process crashes or result persistence fails, this durable
+            # reservation prevents spending another request for the same mint.
+            request_started_at = datetime.now(timezone.utc)
+
+            def reserve_fee_lookup():
+                return connection.execute(
+                    """UPDATE migration_enrichment_jobs
+                    SET search_attempt_count=search_attempt_count+1,
+                        search_first_request_at=COALESCE(
+                            search_first_request_at,?),
+                        search_next_attempt_at=NULL,updated_at=?
+                    WHERE event_id=? AND search_status='pending'
+                      AND search_attempt_count=0""",
+                    (request_started_at.isoformat(), request_started_at.isoformat(),
+                     token["event_id"]),
+                ).rowcount
+
+            reserved, _ = run_write_transaction(
+                connection, "reserve_migration_fee_lookup",
+                reserve_fee_lookup, component="solana_tracker_collection",
+            )
+            if not reserved:
+                return 0
         finally:
             connection.close()
 
-        request_started_at = datetime.now(timezone.utc)
         try:
             search_result = self.api_client.search_tokens(
                 token["mint"], limit=100,
@@ -1149,8 +1600,30 @@ class SolanaTrackerCollectionWorker:
                 search_result, token["mint"]
             )
         except SolanaTrackerError as error:
-            status, total, reason = (
-                "pending", None, f"solana_tracker_search_error:{error}"
+            status = (
+                "rejected" if error.key_failover_exhausted else "pending"
+            )
+            total = None
+            failure_kind = (
+                "credit_exhausted" if error.key_quota_exhausted
+                else "key_rejected"
+            )
+            reason = f"solana_tracker_key_failover_{failure_kind}:{error}"
+        except Exception as error:
+            # A reserved search must always get a durable outcome. Previously
+            # an unexpected client/API programming error escaped here and
+            # left search_status='pending' until the unrelated 60-second
+            # expiry worker mislabeled it as provider data unavailable.
+            status = "pending"
+            total = None
+            reason = (
+                "solana_tracker_search_internal_error:"
+                f"{type(error).__name__}: {str(error)[:300]}"
+            )
+            LOGGER.exception(
+                "Solana Tracker migration fee search failed internally "
+                "mint=%s event_id=%s",
+                token["mint"], token["event_id"],
             )
         received_at = datetime.now(timezone.utc)
         connection = self._connect_db()
@@ -1163,54 +1636,98 @@ class SolanaTrackerCollectionWorker:
                 ).fetchone()
                 if row is None:
                     return
-                attempt = _safe_attempt_count(row["search_attempt_count"]) + 1
-                retry_at = (
-                    None if status in {"passed", "rejected"}
-                    else stage_retry_at(attempt)
-                )
                 connection.execute(
                     """UPDATE migration_enrichment_jobs
                     SET search_status=?,
-                        search_attempt_count=search_attempt_count+1,
-                        search_first_request_at=COALESCE(
-                            search_first_request_at,?
-                        ),
+                        search_first_request_at=COALESCE(search_first_request_at,?),
                         search_data_received_at=CASE WHEN ? IN
                             ('passed','rejected') THEN ? ELSE
                             search_data_received_at END,
-                        search_next_attempt_at=?,search_fee_total=?,
+                        search_next_attempt_at=NULL,search_fee_total=?,
                         search_last_error=?,updated_at=?
                     WHERE event_id=? AND search_status='pending'""",
                     (
                         "complete" if status == "passed" else status,
                         request_started_at.isoformat(),
-                        status, received_at.isoformat(), retry_at, total,
+                        status, received_at.isoformat(),
+                        total,
                         None if status == "passed" else reason,
                         received_at.isoformat(), token["event_id"],
                     ),
                 )
-                if status == "rejected":
+                if status == "pending":
+                    # One fee lookup is the entire per-mint budget. Missing or
+                    # temporarily unavailable data is terminal; never repeat
+                    # a paid request for this mint.
                     connection.execute(
                         """UPDATE migration_enrichment_jobs
-                        SET fee_status=CASE WHEN fee_status='pending'
-                                THEN 'skipped_fee_minimum' ELSE fee_status END,
+                        SET search_status='failed',search_next_attempt_at=NULL,
+                            fee_status=CASE WHEN fee_status='pending'
+                                THEN 'failed' ELSE fee_status END,
                             fee_next_attempt_at=NULL,
                             dex_status=CASE WHEN dex_status='pending'
-                                THEN 'skipped_fee_minimum' ELSE dex_status END,
-                            dex_next_attempt_at=NULL
+                                THEN 'failed' ELSE dex_status END,
+                            dex_next_attempt_at=NULL,
+                            search_last_error=?,updated_at=?
                         WHERE event_id=?""",
-                        (token["event_id"],),
+                        (reason, received_at.isoformat(), token["event_id"]),
                     )
                     connection.execute(
                         """UPDATE pumpportal_migration_event_inbox
-                        SET processing_status='rejected_eligibility',
+                        SET processing_status='failed_fee_data_unavailable',
+                            processed_at=?,processing_error=?,
+                            next_discovery_at=NULL,last_discovery_error=NULL
+                        WHERE event_id=?
+                          AND processing_status IN ('pending','associated')""",
+                        (received_at.isoformat(), str(reason)[:500],
+                         token["event_id"]),
+                    )
+                if status == "rejected":
+                    key_failover_rejected = reason.startswith(
+                        "solana_tracker_key_failover_"
+                    )
+                    rejected_event_status = (
+                        "rejected_provider_quota_exhausted"
+                        if reason.startswith(
+                            "solana_tracker_key_failover_credit_exhausted:"
+                        )
+                        else "rejected_provider_keys_exhausted"
+                        if key_failover_rejected
+                        else "rejected_eligibility"
+                    )
+                    skipped_stage_status = (
+                        "scrapped_provider_key_failover_exhausted"
+                        if key_failover_rejected
+                        else "skipped_fee_minimum"
+                    )
+                    connection.execute(
+                        """UPDATE migration_enrichment_jobs
+                        SET fee_status=CASE WHEN fee_status='pending'
+                                THEN ? ELSE fee_status END,
+                            fee_next_attempt_at=NULL,
+                            dex_status=CASE WHEN dex_status='pending'
+                                THEN ? ELSE dex_status END,
+                            dex_next_attempt_at=NULL
+                        WHERE event_id=?""",
+                        (skipped_stage_status, skipped_stage_status,
+                         token["event_id"]),
+                    )
+                    connection.execute(
+                        """UPDATE pumpportal_migration_event_inbox
+                        SET processing_status=?,
                             processed_at=?,processing_error=?,
                             next_discovery_at=NULL,last_discovery_error=NULL
                         WHERE event_id=?
                           AND processing_status IN ('pending','associated')""",
                         (
+                            rejected_event_status,
                             received_at.isoformat(),
-                            f"Migration fee eligibility rejected: {reason}"[:500],
+                            (
+                                "Migration scrapped after Solana Tracker key "
+                                "failover exhaustion: "
+                                if key_failover_rejected else
+                                "Migration fee eligibility rejected: "
+                            ) + reason[:400],
                             token["event_id"],
                         ),
                     )
@@ -1230,190 +1747,37 @@ class SolanaTrackerCollectionWorker:
         )
         return 1
 
-    def _request_premigration_search(self, tokens, now):
-        from app.callouts import (
-            _premigration_rug_gate,
-            _premigration_token_age_gate,
-        )
-
-        token = None
-        for candidate in tokens:
-            if not candidate.get("search_pending"):
-                continue
-            gate_connection = self._connect_db()
-            try:
-                gate_snapshot = {
-                    "mint": candidate["mint"],
-                    "ts": now.isoformat(),
-                }
-                gate = _premigration_rug_gate(
-                    gate_connection, gate_snapshot,
-                )
-                age_gate = _premigration_token_age_gate(
-                    gate_connection, gate_snapshot
-                )
-            finally:
-                gate_connection.close()
-            if gate.get("status") == "PASS" and age_gate.get("status") == "PASS":
-                token = candidate
-                break
-
-            if (
-                gate.get("status") == "FAIL"
-                or age_gate.get("status") == "FAIL"
-            ):
-                if gate.get("status") == "FAIL":
-                    detail = ",".join(gate.get("reasons") or [])
-                    detail = detail or gate.get("reason")
-                    prefix = "premigration_rugcheck_fail"
-                else:
-                    detail = age_gate.get("reason")
-                    prefix = "premigration_token_age_fail"
-                reason = f"{prefix}:{detail or 'eligibility_failed'}"
-                self._terminalize_premigration_job(
-                    candidate["event_id"], reason, now
-                )
-                LOGGER.info(
-                    "Pre-migration candidate rejected before Solana Tracker "
-                    "search mint=%s event_id=%s reason=%s",
-                    candidate["mint"], candidate["event_id"], reason,
-                )
-                continue
-
-            if (
-                gate.get("status") == "UNSUPPORTED"
-                or age_gate.get("status") == "UNSUPPORTED"
-            ):
-                reason = (
-                    "premigration_evidence_pending:"
-                    f"rugcheck={gate.get('reason') or gate.get('status')};"
-                    f"age={age_gate.get('reason') or age_gate.get('status')}"
-                )
-                self._defer_premigration_job(
-                    candidate["event_id"], reason, now
-                )
-                LOGGER.info(
-                    "Pre-migration candidate deferred until required "
-                    "evidence is available mint=%s event_id=%s reason=%s",
-                    candidate["mint"], candidate["event_id"], reason,
-                )
-                continue
-
-            reason = "premigration_gate_returned_invalid_status"
-            self._terminalize_premigration_job(
-                candidate["event_id"], reason, now
-            )
-            LOGGER.error(
-                "Pre-migration candidate rejected after invalid gate status "
-                "mint=%s event_id=%s rugcheck_status=%s age_status=%s",
-                candidate["mint"], candidate["event_id"],
-                gate.get("status"), age_gate.get("status"),
-            )
-
-        if token is None:
-            return 0
-
-        request_started_at = datetime.now(timezone.utc)
-        try:
-            search_result = self.api_client.search_tokens(
-                token["mint"], limit=100,
-            )
-            status, total, reason = _search_fee_result(
-                search_result,
-                token["mint"],
-                minimum_fees_sol=PREMIGRATION_MIN_FEES_PAID_SOL,
-            )
-        except SolanaTrackerError as error:
-            status, total, reason = (
-                "pending", None, f"solana_tracker_search_error:{error}"
-            )
-        received_at = datetime.now(timezone.utc)
-        connection = self._connect_db()
-        try:
-            def persist_search_result():
-                row = connection.execute(
-                    """SELECT search_attempt_count FROM
-                    migration_enrichment_jobs WHERE event_id=?""",
-                    (token["event_id"],),
-                ).fetchone()
-                if row is None:
-                    return
-                attempt = _safe_attempt_count(row["search_attempt_count"]) + 1
-                retry_at = (
-                    None if status in {"passed", "rejected"}
-                    else stage_retry_at(attempt)
-                )
-                connection.execute(
-                    """UPDATE migration_enrichment_jobs
-                    SET search_status=?,
-                        search_attempt_count=search_attempt_count+1,
-                        search_first_request_at=COALESCE(
-                            search_first_request_at,?
-                        ),
-                        search_data_received_at=CASE WHEN ? IN
-                            ('passed','rejected') THEN ? ELSE
-                            search_data_received_at END,
-                        search_next_attempt_at=?,search_fee_total=?,
-                        search_last_error=?,updated_at=?
-                    WHERE event_id=? AND search_status='pending'""",
-                    (
-                        "complete" if status == "passed" else status,
-                        request_started_at.isoformat(),
-                        status, received_at.isoformat(), retry_at, total,
-                        None if status == "passed" else reason,
-                        received_at.isoformat(), token["event_id"],
-                    ),
-                )
-                if status == "rejected":
-                    connection.execute(
-                        """UPDATE migration_enrichment_jobs
-                        SET fee_status='skipped_fee_minimum',
-                            fee_next_attempt_at=NULL,
-                            dex_status='skipped_fee_minimum',
-                            dex_next_attempt_at=NULL,
-                            holder_status=CASE WHEN holder_status='pending'
-                                THEN 'skipped_eligibility' ELSE holder_status END,
-                            holder_next_attempt_at=NULL,
-                            holder_last_error=CASE WHEN holder_status='pending'
-                                THEN 'premigration_total_fees_below_minimum'
-                                ELSE holder_last_error END
-                        WHERE event_id=?""",
-                        (token["event_id"],),
-                    )
-
-            run_write_transaction(
-                connection,
-                "persist_premigration_search_result",
-                persist_search_result,
-                component="solana_tracker_collection",
-            )
-        finally:
-            connection.close()
-        LOGGER.info(
-            "Pre-migration total-fees search mint=%s event_id=%s "
-            "status=%s total_fees_sol=%s minimum=%s reason=%s",
-            token["mint"], token["event_id"], status, total,
-            PREMIGRATION_MIN_FEES_PAID_SOL, reason,
-        )
-        return 1
 
     def _request_token_info(self, tokens, now):
         tokens = [
             dict(token) if hasattr(token, "keys") else token
             for token in tokens
         ]
+        # Multiple migration events can point at the same mint. One provider
+        # response is sufficient for that token, so only the first due event
+        # in queue order may initiate /tokens and /stats requests this pass.
+        unique_tokens = []
+        seen_mints = set()
+        for token in tokens:
+            mint = token.get("mint")
+            if not isinstance(mint, str) or mint in seen_mints:
+                continue
+            seen_mints.add(mint)
+            unique_tokens.append(token)
+        tokens = unique_tokens
         # Enforce the API boundary here as well: no candidate, recovered
         # snapshot, or post-callout token may trigger a Solana Tracker request.
         tokens = [
             token for token in tokens
             if token.get("event_id") and token.get("migration_pending")
         ]
-        # Keep one request in flight per collection tick. This lets newly
-        # arrived PumpPortal migration events be handled promptly.
-        tokens = tokens[:1]
+        # Check candidates in queue order until a request is actually
+        # reservable. Truncating here lets one stale/unsupported RugCheck
+        # result permanently starve every later migration in the due queue.
         connection = self._connect_db()
         try:
             due = []
+            rugcheck_deferred = []
             now_text = now.isoformat()
             lease_until = (
                 now + timedelta(seconds=TOKEN_INFO_REQUEST_LEASE_SECONDS)
@@ -1430,18 +1794,42 @@ class SolanaTrackerCollectionWorker:
                         from app.callouts import _rug_risk_gate
 
                         rugcheck = _rug_risk_gate(
-                            connection, {"mint": mint, "ts": now_text}
+                            connection,
+                            self._migration_rug_snapshot(
+                                connection, token, now
+                            ),
                         )
                         rug_status = rugcheck.get("status")
                         if rug_status != "PASS":
                             if rug_status != "FAIL":
-                                LOGGER.info(
-                                    "Solana Tracker migration requests deferred "
-                                    "until RugCheck passes mint=%s event_id=%s "
-                                    "reason=%s",
-                                    mint, token.get("event_id"),
-                                    rugcheck.get("reason", "rugcheck_not_passed"),
+                                rug_reason = rugcheck.get(
+                                    "reason", "rugcheck_not_passed"
                                 )
+                                rugcheck_deferred.append((
+                                    mint, rug_reason,
+                                ))
+                                if rug_reason in {
+                                    "rugcheck_observation_invalid_or_stale",
+                                    "no_exact_mint_rugcheck_observation_as_of_decision",
+                                    "holder_concentration_coverage_incomplete",
+                                }:
+                                    # Put a stale RugCheck report back at the
+                                    # head of its provider queue. Otherwise a
+                                    # completed-but-stale observation can hold
+                                    # this migration behind unrelated backlog.
+                                    connection.execute(
+                                        """UPDATE migration_enrichment_jobs
+                                        SET holder_status='pending',
+                                            holder_next_attempt_at=?,
+                                            holder_last_error=?,updated_at=?
+                                        WHERE event_id=? AND mint=?
+                                          AND holder_status='complete'""",
+                                        (
+                                            now.isoformat(),
+                                            "fresh_rugcheck_required_for_migration_market_data",
+                                            now.isoformat(), token.get("event_id"), mint,
+                                        ),
+                                    )
                                 continue
                             reasons = rugcheck.get("reasons") or [
                                 "rugcheck_hard_rejection"
@@ -1485,6 +1873,20 @@ class SolanaTrackerCollectionWorker:
                         if token.get("callout_watch")
                         else token.get("migration_event_at")
                     )
+                    schedule = connection.execute(
+                        """SELECT last_attempt_at,next_attempt_at
+                        FROM solana_tracker_token_info_schedule WHERE mint=?""",
+                        (mint,),
+                    ).fetchone()
+                    # The schedule is also the cross-process request lease.
+                    # Check it before attempt counters so a second worker
+                    # cannot mark an in-flight request exhausted or duplicate it.
+                    if (
+                        not token.get("callout_watch")
+                        and schedule is not None
+                        and _utc_datetime(schedule[1]) > now
+                    ):
+                        continue
                     prior_attempts = connection.execute(
                         """SELECT COUNT(*) FROM solana_tracker_token_info_observations
                         WHERE mint=?
@@ -1511,8 +1913,15 @@ class SolanaTrackerCollectionWorker:
                                 int(event_budget[0] or 0),
                                 int(event_budget[1] or 0),
                             )
+                    waiting_for_index = (
+                        token.get("migration_pending")
+                        and "not indexed an exact-mint pool"
+                        in str(token.get("dex_last_error") or "")
+                    )
                     attempt_limit = (
-                        None if token.get("migration_pending")
+                        MAX_MIGRATION_POOL_INDEX_ATTEMPTS_PER_MINT
+                        if waiting_for_index
+                        else 1 if token.get("migration_pending")
                         else MAX_CALLOUT_WATCH_TOKEN_INFO_ATTEMPTS_PER_MINT
                         if token.get("callout_watch")
                         else MAX_CANDIDATE_TOKEN_INFO_ATTEMPTS_PER_MINT
@@ -1569,39 +1978,6 @@ class SolanaTrackerCollectionWorker:
                                 (TOKEN_INFO_TERMINAL_SCHEDULE_AT, now_text, mint),
                             )
                         continue
-                    schedule = connection.execute(
-                        """SELECT last_attempt_at,next_attempt_at
-                        FROM solana_tracker_token_info_schedule WHERE mint=?""",
-                        (mint,),
-                    ).fetchone()
-                    migration_at = token.get("migration_event_at")
-                    migration_is_new = False
-                    if migration_at is not None:
-                        try:
-                            migration_time = _utc_datetime(migration_at)
-                            last_attempt = (
-                                _utc_datetime(schedule[0])
-                                if schedule is not None and schedule[0]
-                                else None
-                            )
-                            migration_is_new = (
-                                last_attempt is None or migration_time > last_attempt
-                            )
-                        except (TypeError, ValueError):
-                            migration_is_new = False
-                    # Outcome watches have their own per-mint schedule in
-                    # callout_observation_watch_state. The shared token-info
-                    # schedule belongs to migration/candidate enrichment and
-                    # may still carry its 24-hour lease from the migration
-                    # scan; applying it here silently starves outcome updates.
-                    if (
-                        not token.get("migration_pending")
-                        and not token.get("callout_watch")
-                        and schedule is not None
-                        and _utc_datetime(schedule[1]) > now
-                        and not migration_is_new
-                    ):
-                        continue
                     due.append(token)
                     connection.execute(
                         """INSERT INTO solana_tracker_token_info_schedule
@@ -1620,6 +1996,9 @@ class SolanaTrackerCollectionWorker:
                                 updated_at=? WHERE mint=?""",
                             (now_text, lease_until, now_text, mint),
                         )
+                    # Keep the established one-request-per-tick budget while
+                    # allowing deferred or rejected items to be skipped.
+                    break
 
             run_write_transaction(
                 connection, "reserve_token_info_requests",
@@ -1629,6 +2008,24 @@ class SolanaTrackerCollectionWorker:
         finally:
             connection.close()
 
+        if rugcheck_deferred:
+            current_log_time = time.monotonic()
+            last_log_time = getattr(
+                self, "_rugcheck_deferred_log_at", 0.0
+            )
+            if current_log_time - last_log_time >= 30.0:
+                self._rugcheck_deferred_log_at = current_log_time
+                samples = ",".join(
+                    f"{mint}:{reason}"
+                    for mint, reason in rugcheck_deferred[:3]
+                )
+                LOGGER.info(
+                    "Skipped deferred migrations while selecting a stats "
+                    "request candidates=%s selected=%s samples=%s",
+                    len(rugcheck_deferred), due[0]["mint"] if due else "none",
+                    samples,
+                )
+
         # Dispatch in priority order. SolanaTrackerClient has a cross-process
         # throttle and per-request round-robin key selection; serial dispatch
         # prevents workers from reserving slots out of order and sending later
@@ -1636,27 +2033,28 @@ class SolanaTrackerCollectionWorker:
         results = []
         for token in due:
             request_started_at = datetime.now(timezone.utc).isoformat()
+            market_stats_error = None
+            stats_attempts = 0
             if token.get("event_id"):
                 connection = self._connect_db()
                 try:
-                    if (
-                        token.get("fee_status") == "pending"
-                        or token.get("dex_status") == "pending"
-                    ):
+                    if token.get("fee_status") == "pending":
                         record_stage_request(
                             connection, token["mint"], "fee", request_started_at,
                             event_id=token["event_id"],
                         )
-                        # /tokens/{mint} is a single shared provider request
-                        # for fee and pool discovery. Increment each pending
-                        # stage exactly once, then start both enrichment tracks.
-                        if (
-                            token.get("dex_status") == "pending"
-                        ):
-                            record_stage_request(
-                                connection, token["mint"], "dex", request_started_at,
-                                event_id=token["event_id"],
-                            )
+                    # /tokens/{mint} is one shared request for fee and pool
+                    # discovery. Start only stages that are still pending; a
+                    # stats retry must not reset an already completed fee gate.
+                    if token.get("dex_status") == "pending":
+                        record_stage_request(
+                            connection, token["mint"], "dex", request_started_at,
+                            event_id=token["event_id"],
+                        )
+                    if (
+                        token.get("fee_status") == "pending"
+                        or token.get("dex_status") == "pending"
+                    ):
                         if int(token.get("fee_attempt_count") or 0) == 0 and token.get(
                             "fee_status"
                         ) == "pending":
@@ -1817,8 +2215,8 @@ class SolanaTrackerCollectionWorker:
                 nonlocal failures
                 failures = 0
                 for (token, payload, error, request_started_at, observed_at,
-                     market_stats, market_stats_status, market_stats_error,
-                     stats_attempts) in results:
+                     market_stats, market_stats_status,
+                     market_stats_error, stats_attempts) in results:
                     observed_time = _utc_datetime(observed_at)
                     dex_prior_attempts = _safe_attempt_count(
                         token.get("dex_attempt_count")
@@ -1836,16 +2234,77 @@ class SolanaTrackerCollectionWorker:
                             )
                         )
                     )
+                    key_failover_exhausted = bool(
+                        error is not None
+                        and getattr(error, "key_failover_exhausted", False)
+                    )
                     status = (
                         "deferred" if quota_deferred
                         else "failed" if error else "invalid_response"
                     )
                     error_text = str(error) if error else None
+                    if key_failover_exhausted and token.get("event_id"):
+                        terminal_status = (
+                            "scrapped_provider_quota_exhausted"
+                            if getattr(error, "key_quota_exhausted", False)
+                            else "scrapped_provider_keys_exhausted"
+                        )
+                        connection.execute(
+                            """UPDATE migration_enrichment_jobs
+                            SET search_status='rejected',
+                                search_next_attempt_at=NULL,
+                                search_last_error=?,
+                                fee_status=CASE WHEN fee_status='pending'
+                                  THEN ? ELSE fee_status END,
+                                fee_next_attempt_at=NULL,fee_last_error=?,
+                                dex_status=CASE WHEN dex_status='pending'
+                                  THEN ? ELSE dex_status END,
+                                dex_next_attempt_at=NULL,dex_last_error=?,
+                                updated_at=? WHERE event_id=?""",
+                            (
+                                error_text[:500], terminal_status,
+                                error_text[:500], terminal_status,
+                                error_text[:500], observed_at,
+                                token["event_id"],
+                            ),
+                        )
+                        connection.execute(
+                            """UPDATE pumpportal_migration_event_inbox
+                            SET processing_status=?,processed_at=?,
+                                processing_error=?,next_discovery_at=NULL,
+                                last_discovery_error=NULL
+                            WHERE event_id=?""",
+                            (
+                                "rejected_provider_quota_exhausted"
+                                if getattr(error, "key_quota_exhausted", False)
+                                else "rejected_provider_keys_exhausted",
+                                observed_at,
+                                "Migration scrapped after Solana Tracker "
+                                "key failover exhaustion: "
+                                + error_text[:400],
+                                token["event_id"],
+                            ),
+                        )
+                        connection.execute(
+                            """UPDATE solana_tracker_token_info_schedule
+                            SET next_attempt_at=?,updated_at=? WHERE mint=?""",
+                            (
+                                TOKEN_INFO_TERMINAL_SCHEDULE_AT,
+                                observed_at, token["mint"],
+                            ),
+                        )
+                        failures += 1
+                        LOGGER.error(
+                            "Migration scrapped after Solana Tracker key "
+                            "failover exhaustion mint=%s event_id=%s "
+                            "reason=%s",
+                            token["mint"], token["event_id"],
+                            terminal_status,
+                        )
+                        continue
                     if quota_deferred:
-                        # A local safety budget prevented the HTTP request.
-                        # Keep the token eligible for the next monthly reset,
-                        # but do not persist a fake provider observation or
-                        # consume this mint's bounded provider-attempt budget.
+                        # Local budget blocks are deferred without storing an
+                        # empty observation or consuming provider attempts.
                         retry_delay = max(
                             1.0, float(error.retry_after_seconds or 3600)
                         )
@@ -1894,9 +2353,10 @@ class SolanaTrackerCollectionWorker:
                                     observed_at, token["event_id"],
                                 ),
                             )
-                        LOGGER.warning(
+                        LOGGER.info(
                             "Solana Tracker request deferred by quota or key "
-                            "availability without consuming provider attempts "
+                            "availability without consuming "
+                            "provider attempts "
                             "mint=%s retry_at=%s.",
                             token["mint"], retry_at,
                         )
@@ -1921,6 +2381,7 @@ class SolanaTrackerCollectionWorker:
                     bundler_total_balance = None
                     bundler_total_percentage = None
                     bundlers = None
+                    risk_activity = None
                     token_profile = {
                         "status": "unavailable",
                         "mint": token["mint"],
@@ -1946,6 +2407,7 @@ class SolanaTrackerCollectionWorker:
                         else:
                             risk = payload.get("risk")
                             fees = risk.get("fees") if isinstance(risk, dict) else None
+                            risk_activity = _token_activity_risk_summary(risk)
                             raw_bundlers = risk.get("bundlers") if isinstance(risk, dict) else None
                             if isinstance(raw_bundlers, dict):
                                 bundlers = raw_bundlers
@@ -1986,6 +2448,62 @@ class SolanaTrackerCollectionWorker:
                     market_pair = _solana_tracker_market_pair(
                         payload, token["mint"], token.get("pool"), market_stats
                     )
+                    market_pair = _apply_authoritative_h24_stats(
+                        market_pair, market_stats
+                    )
+                    missing_dex_price_windows = []
+                    if market_pair is not None:
+                        price_changes = market_pair.setdefault("priceChange", {})
+                        provider_changes = {
+                            window: _finite_number(price_changes.get(window))
+                            for window in ("m5", "h1")
+                        }
+                        # Price changes are optional for callout dispatch. Do
+                        # not make a synchronous DexScreener request here;
+                        # queue bounded exact-pool enrichment after snapshot
+                        # persistence so provider latency cannot delay the
+                        # migration callout.
+                        dex_changes = {"m5": None, "h1": None}
+                        dex_error = None
+                        dex_attempts = 0
+                        for window in ("m5", "h1"):
+                            if provider_changes[window] is not None:
+                                price_changes[window] = provider_changes[window]
+                            # The active eligibility rule accepts only
+                            # DexScreener exact-pool observations. Even if
+                            # Solana Tracker supplied a display value, fetch
+                            # DexScreener independently for a later edit.
+                            missing_dex_price_windows.append(window)
+                        used_dexscreener = False
+                        market_pair["_hunter_price_change_source"] = (
+                            "dexscreener_exact_pool_price_change"
+                            if used_dexscreener
+                            else "solana_tracker_provider_price_change"
+                        )
+                        market_pair["_hunter_price_change_window_sources"] = {
+                            window: (
+                                "dexscreener"
+                                if dex_changes[window] is not None
+                                else "solana_tracker"
+                                if provider_changes[window] is not None
+                                else "unavailable"
+                            )
+                            for window in ("m5", "h1")
+                        }
+                        market_pair["_hunter_price_change_observed_at"] = (
+                            observed_at
+                        )
+                        if dex_error:
+                            market_pair["_hunter_price_change_error"] = dex_error
+                        LOGGER.info(
+                            "Migration optional price changes observed "
+                            "mint=%s source=%s m5=%s h1=%s attempts=%s error=%s",
+                            token["mint"],
+                            market_pair["_hunter_price_change_source"],
+                            price_changes.get("m5"), price_changes.get("h1"),
+                            dex_attempts,
+                            dex_error or "none",
+                        )
                     if (
                         token.get("event_id")
                         and market_pair is not None
@@ -2004,7 +2522,9 @@ class SolanaTrackerCollectionWorker:
                     if market_pair is not None:
                         market_pair["_provider_stats_status"] = market_stats_status
                         market_pair["_provider_stats_error"] = market_error_text
-                        market_pair["_provider_response_received_at"] = observed_at
+                        market_pair["_provider_response_received_at"] = (
+                            observed_at
+                        )
                         market_pair["_fdv_method"] = "price_usd_times_token_supply"
                     observation_cursor = connection.execute(
                         """INSERT INTO solana_tracker_token_info_observations
@@ -2012,9 +2532,10 @@ class SolanaTrackerCollectionWorker:
                          risk_fees_json,authority_status,
                          authority_evidence_json,bundler_status,bundler_count,
                          bundler_total_balance,bundler_total_percentage,
-                         risk_bundlers_json,token_profile_json,error,
+                         risk_bundlers_json,risk_activity_json,
+                         token_profile_json,error,
                          market_stats_status,market_stats_json,market_stats_error)
-                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (
                             token["mint"],
                             token.get("snapshot_id"),
@@ -2029,6 +2550,8 @@ class SolanaTrackerCollectionWorker:
                             bundler_total_balance,
                             bundler_total_percentage,
                             _json(bundlers) if isinstance(bundlers, dict) else None,
+                            _json(risk_activity)
+                            if isinstance(risk_activity, dict) else None,
                             _json(token_profile),
                             error_text,
                             market_stats_status,
@@ -2073,6 +2596,28 @@ class SolanaTrackerCollectionWorker:
                             SET snapshot_id=? WHERE id=?""",
                             (snapshot_id, observation_cursor.lastrowid),
                         )
+                        if missing_dex_price_windows and isinstance(
+                            market_pair.get("pairAddress"), str
+                        ):
+                            connection.execute(
+                                """INSERT OR IGNORE INTO callout_price_change_jobs
+                                (snapshot_id,mint,pair_address,created_at,
+                                 attempts,next_attempt_at,last_error,status,
+                                 pair_created_at_ms)
+                                VALUES (?,?,?,?,0,?,NULL,'queued',?)""",
+                                (
+                                    snapshot_id, token["mint"],
+                                    market_pair["pairAddress"], observed_at,
+                                    observed_at,
+                                    market_pair.get("pairCreatedAt"),
+                                ),
+                            )
+                            LOGGER.info(
+                                "Queued optional DexScreener price changes "
+                                "mint=%s snapshot_id=%s windows=%s",
+                                token["mint"], snapshot_id,
+                                ",".join(missing_dex_price_windows),
+                            )
                         if token.get("event_id"):
                             from app.pumpportal import PumpPortalMigrationWorker
 
@@ -2118,103 +2663,83 @@ class SolanaTrackerCollectionWorker:
                                 request_started_at, observed_at, token["event_id"],
                             ),
                         )
-                        if market_pair is not None and market_stats_status in {
-                            "success", "reused"
-                        }:
+                        if market_pair is not None:
+                            stats_complete = market_stats_status in {
+                                "success", "reused"
+                            }
+                            if market_stats_status == "skipped_preeligibility":
+                                terminal_status = "skipped_ineligible"
+                                terminal_error = market_error_text
+                            elif stats_complete:
+                                terminal_status = "complete"
+                                terminal_error = None
+                            else:
+                                # Exact-pool market data was obtained, but the
+                                # original /stats endpoint did not return the
+                                # required H24 transaction counts.
+                                terminal_status = "failed"
+                                terminal_error = market_error_text or (
+                                    "H24 stats unavailable after /tokens and /stats."
+                                )
                             connection.execute(
                                 """UPDATE migration_enrichment_jobs
-                                SET dex_status='complete',
+                                SET dex_status=?,
                                     dex_pair_available_at=COALESCE(
                                         dex_pair_available_at,?
                                     ),dex_next_attempt_at=NULL,
-                                    dex_last_error=NULL,updated_at=?
+                                    dex_last_error=?,updated_at=?
                                 WHERE event_id=?""",
-                                (observed_at, observed_at, token["event_id"]),
+                                (
+                                    terminal_status, observed_at, terminal_error,
+                                    observed_at, token["event_id"],
+                                ),
                             )
                         elif (
-                            market_pair is not None
-                            and market_stats_status == "skipped_preeligibility"
+                            market_stats_status == "pending_index"
+                            and dex_attempt_number
+                            >= MAX_MIGRATION_POOL_INDEX_ATTEMPTS_PER_MINT
                         ):
+                            terminal_error = (
+                                "Solana Tracker did not index the exact "
+                                "migration pool after "
+                                f"{MAX_MIGRATION_POOL_INDEX_ATTEMPTS_PER_MINT} "
+                                "lookups."
+                            )
                             connection.execute(
                                 """UPDATE migration_enrichment_jobs
-                                SET dex_status='skipped_ineligible',
-                                    dex_pair_available_at=COALESCE(
-                                        dex_pair_available_at,?
-                                    ),dex_next_attempt_at=NULL,
+                                SET dex_status='failed',dex_next_attempt_at=NULL,
                                     dex_last_error=?,updated_at=?
                                 WHERE event_id=?""",
-                                (
-                                    observed_at, market_error_text, observed_at,
-                                    token["event_id"],
-                                ),
-                            )
-                        elif market_pair is not None:
-                            connection.execute(
-                                """UPDATE migration_enrichment_jobs
-                                SET dex_status='pending',dex_next_attempt_at=?,
-                                    dex_pair_available_at=COALESCE(
-                                        dex_pair_available_at,?
-                                    ),dex_last_error=?,updated_at=?
-                                WHERE event_id=?""",
-                                (
-                                    (observed_time + timedelta(seconds=5)).isoformat(),
-                                    observed_at, market_error_text, observed_at,
-                                    token["event_id"],
-                                ),
-                            )
-                        stats_complete = (
-                            market_pair is not None
-                            and market_stats_status in {"success", "reused"}
-                        )
-                        if stats_complete or market_stats_status == "skipped_preeligibility":
-                            terminal_error = (
-                                None if stats_complete else
-                                market_error_text or
-                                "Solana Tracker market data failed a required precheck."
+                                (terminal_error, observed_at, token["event_id"]),
                             )
                             connection.execute(
-                                """UPDATE migration_enrichment_jobs
-                                SET dex_status=?,dex_pair_available_at=
-                                    CASE WHEN ?='complete'
-                                      THEN COALESCE(dex_pair_available_at,?)
-                                      ELSE dex_pair_available_at END,
-                                    dex_next_attempt_at=NULL,dex_last_error=?,
-                                    updated_at=? WHERE event_id=?""",
-                                (
-                                    "complete" if stats_complete else "skipped_ineligible",
-                                    "complete" if stats_complete else "skipped_ineligible",
-                                    observed_at,
-                                    terminal_error,
-                                    observed_at,
-                                    token["event_id"],
-                                ),
+                                """UPDATE pumpportal_migration_event_inbox
+                                SET processing_status='failed_market_data_unavailable',
+                                    processed_at=?,processing_error=?,
+                                    next_discovery_at=NULL,last_discovery_error=NULL
+                                WHERE event_id=? AND processing_status IN
+                                    ('pending','associated')""",
+                                (observed_at, terminal_error, token["event_id"]),
+                            )
+                            LOGGER.warning(
+                                "Migration exact-pool lookup budget exhausted "
+                                "mint=%s event_id=%s attempts=%s",
+                                token["mint"], token["event_id"],
+                                dex_attempt_number,
                             )
                         else:
+                            retry_at = stage_retry_at(dex_attempt_number)
                             connection.execute(
                                 """UPDATE migration_enrichment_jobs
                                 SET dex_status='pending',dex_next_attempt_at=?,
                                     dex_last_error=?,updated_at=?
                                 WHERE event_id=?""",
                                 (
-                                    stage_retry_at(dex_attempt_number),
+                                    retry_at,
                                     market_error_text or
                                     "Solana Tracker exact migration market data is not complete.",
-                                    observed_at,
-                                    token["event_id"],
+                                    observed_at, token["event_id"],
                                 ),
-                            )
-                        if market_pair is not None and market_stats_status in {
-                            "success", "reused"
-                        }:
-                            connection.execute(
-                                """UPDATE migration_enrichment_jobs
-                                SET dex_status='complete',
-                                    dex_pair_available_at=COALESCE(
-                                        dex_pair_available_at,?
-                                    ),dex_next_attempt_at=NULL,
-                                    dex_last_error=NULL,updated_at=?
-                                WHERE event_id=?""",
-                                (observed_at, observed_at, token["event_id"]),
                             )
                     if status == "success" and (
                         token.get("event_id")
@@ -2226,9 +2751,9 @@ class SolanaTrackerCollectionWorker:
                             observed_at,
                             reason="solana_tracker_eligibility_evidence",
                         )
-                    # Migration/candidate data gets one provider attempt.
-                    # Callout-watch samples are scheduled hourly for outcome
-                    # coverage only.
+                    # Ordinary candidate and callout-watch requests keep their
+                    # existing budgets. A migration whose exact pool is not
+                    # indexed uses the same bounded backoff as its dex stage.
                     next_attempt = (
                         observed_time + timedelta(
                             seconds=_callout_watch_interval_seconds(
@@ -2238,6 +2763,13 @@ class SolanaTrackerCollectionWorker:
                         if token.get("callout_watch")
                         else datetime.fromisoformat(TOKEN_INFO_TERMINAL_SCHEDULE_AT)
                     )
+                    if (
+                        token.get("migration_pending")
+                        and market_stats_status == "pending_index"
+                        and dex_attempt_number
+                        < MAX_MIGRATION_POOL_INDEX_ATTEMPTS_PER_MINT
+                    ):
+                        next_attempt = datetime.fromisoformat(retry_at)
                     connection.execute(
                         """UPDATE solana_tracker_token_info_schedule
                         SET next_attempt_at=?,updated_at=? WHERE mint=?""",
@@ -2304,361 +2836,18 @@ class SolanaTrackerCollectionWorker:
             connection.close()
         return failures, len(results)
 
-    def _request_premigration_token_info(self, tokens, now):
-        from app.callouts import (
-            _premigration_rug_gate,
-            _premigration_token_age_gate,
-        )
 
-        token = None
-        for candidate in tokens:
-            if not candidate.get("premigration_pending"):
-                continue
-            gate_connection = self._connect_db()
-            try:
-                gate_snapshot = {
-                    "mint": candidate["mint"],
-                    "ts": now.isoformat(),
-                }
-                rug_gate = _premigration_rug_gate(
-                    gate_connection, gate_snapshot
-                )
-                age_gate = _premigration_token_age_gate(
-                    gate_connection, gate_snapshot
-                )
-            finally:
-                gate_connection.close()
-            if (
-                rug_gate.get("status") == "PASS"
-                and age_gate.get("status") == "PASS"
-            ):
-                token = candidate
-                break
 
-            reason = (
-                rug_gate.get("reason")
-                or rug_gate.get("single_cluster_concentration_gate", {}).get(
-                    "reason"
-                )
-                or age_gate.get("reason")
-                or "premigration_evidence_not_ready"
-            )
-            reason = (
-                f"premigration_token_info_eligibility:"
-                f"{reason}"
-            )
-            self._terminalize_premigration_job(
-                candidate["event_id"], reason, now
-            )
-            LOGGER.info(
-                "Pre-migration candidate discarded before token-info "
-                "mint=%s event_id=%s reason=%s",
-                candidate["mint"], candidate["event_id"], reason,
-            )
 
-        if token is None:
-            return 0, 0
 
-        request_started_at = datetime.now(timezone.utc)
-        try:
-            payload = self.api_client.get_token_info(token["mint"])
-        except SolanaTrackerError as error:
-            payload = None
-            request_error = str(error)
-        else:
-            request_error = None
-        observed_at = datetime.now(timezone.utc)
-        terminal_status = None
-        exact_token = (
-            payload.get("token")
-            if isinstance(payload, dict) else None
-        )
-        if request_error is None and (
-            not isinstance(exact_token, dict)
-            or exact_token.get("mint") != token["mint"]
-        ):
-            request_error = request_error or (
-                "Solana Tracker token-info token mint was missing or "
-                "did not match the requested mint."
-            )
-            terminal_status = "rejected"
-        market_pair = (
-            _solana_tracker_market_pair(payload, token["mint"], None, {})
-            if request_error is None else None
-        )
-        if request_error is None and market_pair is None:
-            request_error = (
-                "Solana Tracker token-info response did not contain a "
-                "normalizable exact-mint pool."
-            )
-            terminal_status = "rejected"
 
-        risk = payload.get("risk") if isinstance(payload, dict) else None
-        risk = risk if isinstance(risk, dict) else {}
-        fees = risk.get("fees")
-        fee_total = _finite_number(
-            fees.get("total") if isinstance(fees, dict) else None
-        )
-        token_profile = _token_profile_metadata(payload, token["mint"])
-        authority_evidence = _token_authority_evidence(payload, token["mint"])
-        if request_error is None and (
-            fee_total is None or fee_total < 1
-        ):
-            request_error = (
-                "Solana Tracker token-info risk.fees.total was missing "
-                "or below the pre-migration profile minimum of 1 SOL."
-            )
-            terminal_status = "rejected"
-        if request_error is None and not token_profile.get("social_links"):
-            request_error = (
-                "Solana Tracker exact-mint token profile has no social "
-                "links required by the pre-migration profile."
-            )
-            terminal_status = "rejected"
 
-        market_cap = (
-            _finite_number(market_pair.get("marketCap"))
-            if market_pair is not None else None
-        )
-        liquidity = (
-            _finite_number(market_pair.get("liquidity", {}).get("usd"))
-            if market_pair is not None
-            and isinstance(market_pair.get("liquidity"), dict) else None
-        )
-        if request_error is None and (
-            market_cap is None or liquidity is None
-        ):
-            request_error = (
-                "Solana Tracker token-info did not provide exact-mint "
-                "market cap and liquidity."
-            )
-            terminal_status = "rejected"
-        if request_error is None and market_cap < 8_000:
-            request_error = "market_cap_below_8000_usd"
-            terminal_status = "rejected"
-        elif request_error is None and liquidity < 9_000:
-            request_error = "liquidity_below_9000_usd"
-            terminal_status = "rejected"
-
-        stats = None
-        stats_error = None
-        if request_error is None and market_pair is not None:
-            try:
-                stats = self.api_client.get_pool_stats(
-                    token["mint"], market_pair["pairAddress"]
-                )
-            except SolanaTrackerError as error:
-                stats_error = str(error)
-                request_error = f"Solana Tracker pool stats request failed: {error}"
-            else:
-                if not isinstance(stats, dict):
-                    stats_error = "Solana Tracker pool stats response was invalid."
-                    request_error = stats_error
-                else:
-                    market_pair = _solana_tracker_market_pair(
-                        payload, token["mint"], None, stats
-                    )
-
-        connection = self._connect_db()
-        try:
-            def persist_result():
-                connection.execute(
-                    """UPDATE migration_enrichment_jobs
-                    SET fee_attempt_count=fee_attempt_count+1,
-                        fee_first_request_at=COALESCE(fee_first_request_at,?),
-                        fee_data_received_at=CASE WHEN ? IS NULL THEN ?
-                            ELSE fee_data_received_at END,
-                        fee_status=?,fee_next_attempt_at=?,fee_last_error=?,
-                        dex_attempt_count=dex_attempt_count+1,
-                        dex_first_request_at=COALESCE(dex_first_request_at,?),
-                        dex_pair_available_at=CASE WHEN ? IS NULL THEN ?
-                            ELSE dex_pair_available_at END,
-                        dex_status=?,dex_next_attempt_at=?,dex_last_error=?,
-                        market_provider='solana_tracker',
-                        market_pool_id=COALESCE(?,market_pool_id),
-                        updated_at=?
-                    WHERE event_id=?""",
-                    (
-                        request_started_at.isoformat(),
-                        request_error, observed_at.isoformat(),
-                        "complete" if request_error is None else
-                        terminal_status or "pending",
-                        None if request_error is None or terminal_status
-                        else (observed_at + timedelta(seconds=RUGCHECK_RECHECK_SECONDS))
-                        .isoformat(),
-                        request_error,
-                        request_started_at.isoformat(),
-                        request_error, observed_at.isoformat(),
-                        "complete" if request_error is None else
-                        terminal_status or "pending",
-                        None if request_error is None or terminal_status
-                        else (observed_at + timedelta(seconds=RUGCHECK_RECHECK_SECONDS))
-                        .isoformat(),
-                        request_error,
-                        market_pair.get("pairAddress")
-                        if market_pair is not None else None,
-                        observed_at.isoformat(), token["event_id"],
-                    ),
-                )
-                if request_error is not None or market_pair is None:
-                    if terminal_status == "rejected":
-                        return None
-                    return None
-
-                market_pair["_provider_stats_status"] = "success"
-                market_pair["_provider_response_received_at"] = (
-                    observed_at.isoformat()
-                )
-                market_pair["_fdv_method"] = "price_usd_times_token_supply"
-                risk_bundlers = risk.get("bundlers")
-                bundler_count = (
-                    risk_bundlers.get("count")
-                    if isinstance(risk_bundlers, dict) else None
-                )
-                bundler_balance = (
-                    _finite_number(risk_bundlers.get("totalBalance"))
-                    if isinstance(risk_bundlers, dict) else None
-                )
-                bundler_percentage = (
-                    _finite_number(risk_bundlers.get("totalPercentage"))
-                    if isinstance(risk_bundlers, dict) else None
-                )
-                observation_cursor = connection.execute(
-                    """INSERT INTO solana_tracker_token_info_observations
-                    (mint,observed_at,status,risk_fee_total,risk_fees_json,
-                     authority_status,authority_evidence_json,bundler_count,
-                     bundler_total_balance,bundler_total_percentage,
-                     risk_bundlers_json,token_profile_json,market_stats_status,
-                     market_stats_json,market_stats_error,error)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)""",
-                    (
-                        token["mint"], observed_at.isoformat(), "success",
-                        fee_total, _json(fees) if isinstance(fees, dict) else None,
-                        authority_evidence.get("status", "unknown"),
-                        _json(authority_evidence), bundler_count,
-                        bundler_balance, bundler_percentage,
-                        _json(risk_bundlers)
-                        if isinstance(risk_bundlers, dict) else None,
-                        _json(token_profile), "success", _json(stats),
-                        stats_error,
-                    ),
-                )
-                from app.collector import load_market_feature_config, write_snapshot
-
-                provider_pool = _solana_tracker_pool(
-                    payload, token["mint"], None
-                )
-                snapshot_id, _pair_address, _has_liquidity = write_snapshot(
-                    connection,
-                    token["mint"],
-                    observed_at.isoformat(),
-                    [market_pair],
-                    load_market_feature_config(),
-                    source_details={
-                        "provider": "solana_tracker",
-                        "market_stats_status": "success",
-                        "fdv_method": "price_usd_times_token_supply",
-                        "fdv_price_usd": market_pair.get("priceUsd"),
-                        "fdv_token_supply": (
-                            provider_pool.get("tokenSupply")
-                            if provider_pool is not None else None
-                        ),
-                    },
-                    market_provider="solana_tracker",
-                )
-                connection.execute(
-                    """UPDATE solana_tracker_token_info_observations
-                    SET snapshot_id=? WHERE id=?""",
-                    (snapshot_id, observation_cursor.lastrowid),
-                )
-                creation = connection.execute(
-                    """SELECT event_id,mint,received_at,event_json
-                    FROM pumpportal_token_creation_event_inbox
-                    WHERE event_id=? AND mint=?
-                      AND processing_status='candidate_saved'""",
-                    (token["creation_event_id"], token["mint"]),
-                ).fetchone()
-                if creation is None:
-                    raise RuntimeError(
-                        "Pre-migration token creation evidence disappeared "
-                        "before snapshot association."
-                    )
-                evidence = {
-                    "pumpportal_token_creation_event": True,
-                    "event_id": token["event_id"],
-                    "received_at": creation["received_at"],
-                    "event": json.loads(creation["event_json"]),
-                }
-                connection.execute(
-                    """INSERT OR REPLACE INTO token_lifecycle_observations
-                    (snapshot_id,mint,launchpad,status,observed_at,source,
-                     evidence_json)
-                    VALUES (?,?,'pump.fun','PRE_MIGRATION_CONFIRMED',?,
-                            'pumpportal',?)""",
-                    (
-                        snapshot_id,
-                        token["mint"],
-                        creation["received_at"],
-                        _json(evidence),
-                    ),
-                )
-                enqueue_latest_callout_recheck(
-                    connection,
-                    token["mint"],
-                    observed_at.isoformat(),
-                    reason="solana_tracker_premigration_market_data",
-                )
-                return snapshot_id
-
-            snapshot_id, _ = run_write_transaction(
-                connection,
-                "persist_premigration_token_info",
-                persist_result,
-                component="solana_tracker_collection",
-            )
-        finally:
-            connection.close()
-        if terminal_status == "rejected":
-            self._terminalize_premigration_job(
-                token["event_id"],
-                f"premigration_eligibility:{request_error}",
-                observed_at,
-            )
-        if request_error is not None:
-            LOGGER.info(
-                "Pre-migration token-info deferred or rejected mint=%s "
-                "event_id=%s reason=%s",
-                token["mint"], token["event_id"], request_error,
-            )
-            return 1, 0
-        LOGGER.info(
-            "Pre-migration Solana Tracker snapshot stored mint=%s "
-            "event_id=%s snapshot_id=%s",
-            token["mint"], token["event_id"], snapshot_id,
-        )
-        return 0, 1
 
     def collect_once(self, *, now=None):
         now = now or datetime.now(timezone.utc)
         if now.tzinfo is None:
             now = now.replace(tzinfo=timezone.utc)
         now = now.astimezone(timezone.utc)
-        terminalized = self._expire_premigration_jobs(now)
-        if terminalized:
-            LOGGER.info(
-                "Closed stale or migrated pre-migration jobs count=%s",
-                terminalized,
-            )
-        restored = self._restore_verified_premigration_jobs(now)
-        if restored:
-            LOGGER.info(
-                "Reopened pre-migration jobs after late verified "
-                "creation-time evidence count=%s",
-                restored,
-            )
-        # PumpPortal is Hunter's configured discovery source. Do not spend a
-        # second Solana Tracker request scanning its independent latest-token
-        # feed; enrich only PumpPortal candidates and recorded migrations.
         discovery = {
             "status": "disabled",
             "requests": 0,
@@ -2671,16 +2860,8 @@ class SolanaTrackerCollectionWorker:
             tokens = self._eligible_tokens(connection, now)
         finally:
             connection.close()
-        connection = self._connect_db()
-        try:
-            premigration_tokens = self._eligible_premigration_tokens(
-                connection, now
-            )
-        finally:
-            connection.close()
         counts = {
             "eligible_tokens": len(tokens),
-            "premigration_eligible_tokens": len(premigration_tokens),
             "discovery_requests": discovery["requests"],
             "discovery_status": discovery["status"],
             "discovery_records": discovery["records_returned"],
@@ -2688,9 +2869,6 @@ class SolanaTrackerCollectionWorker:
             "token_info_requests": 0,
             "token_info_failures": 0,
             "search_requests": 0,
-            "premigration_search_requests": 0,
-            "premigration_token_info_requests": 0,
-            "premigration_token_info_failures": 0,
         }
         counts["search_requests"] = self._request_migration_search(tokens, now)
         if counts["search_requests"]:
@@ -2713,29 +2891,6 @@ class SolanaTrackerCollectionWorker:
         failures, requested = self._request_token_info(tokens, now)
         counts["token_info_requests"] = requested
         counts["token_info_failures"] = failures
-        counts["premigration_search_requests"] = (
-            self._request_premigration_search(premigration_tokens, now)
-        )
-        if counts["premigration_search_requests"]:
-            connection = self._connect_db()
-            try:
-                premigration_tokens = self._eligible_premigration_tokens(
-                    connection, now
-                )
-            finally:
-                connection.close()
-        premigration_tokens = [
-            token for token in premigration_tokens
-            if token.get("search_status") == "complete"
-            and token.get("premigration_pending")
-        ]
-        premigration_failures, premigration_requested = (
-            self._request_premigration_token_info(
-                premigration_tokens, now
-            )
-        )
-        counts["premigration_token_info_requests"] = premigration_requested
-        counts["premigration_token_info_failures"] = premigration_failures
         return counts
 
     def _run(self):

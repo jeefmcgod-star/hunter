@@ -260,7 +260,6 @@ class DexScreenerPairMatchingTests(unittest.TestCase):
                     "narrative_analysis": {},
                 },
             ),
-            patch("app.callouts._stage", return_value="pre-migration"),
             patch("app.callouts._read_rule", return_value={}),
         ):
             features, assessment = _snapshot_features(self.connection, snapshot)
