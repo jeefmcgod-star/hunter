@@ -1583,12 +1583,6 @@ def _solana_tracker_activity_risk_gate(connection, snapshot):
             "suspicious trading", "wash trading", "wash trade", "spam trading",
         )):
             categories.append("provider_flagged_suspicious_volume")
-        if any(term in text for term in (
-            "developer sells", "developer selling", "dev sells", "dev selling",
-            "developer buys", "developer buying", "dev buys", "dev buying",
-            "developer trading", "dev trading", "developer activity", "dev activity",
-        )):
-            categories.append("provider_flagged_developer_trade_activity")
         if "sniper" in text:
             categories.append("provider_flagged_sniper_activity")
         flags.extend({
