@@ -896,6 +896,9 @@ class SolanaTrackerCollectionWorker:
         ).fetchone() is not None
         if enrichment_ready:
             self._expire_migration_fee_search_waits(connection, now)
+            self._reactivate_creator_history_rugcheck_rejections(
+                connection, now
+            )
             self._reactivate_holder_coverage_blocked_migrations(
                 connection, now
             )
@@ -1170,6 +1173,9 @@ class SolanaTrackerCollectionWorker:
                     SET search_status='pending',
                         search_next_attempt_at=NULL,
                         search_last_error=NULL,
+                        holder_status='pending',
+                        holder_next_attempt_at=?,
+                        holder_last_error='fresh_rugcheck_required_for_creator_exception',
                         fee_status='pending',
                         fee_next_attempt_at=NULL,
                         fee_last_error=NULL,
@@ -1178,7 +1184,7 @@ class SolanaTrackerCollectionWorker:
                         dex_last_error=NULL,
                         updated_at=?
                     WHERE event_id=?""",
-                    (now_text, event_id),
+                    (now_text, now_text, event_id),
                 )
                 connection.execute(
                     """UPDATE pumpportal_migration_event_inbox
