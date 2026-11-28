@@ -1601,7 +1601,7 @@ def _solana_tracker_activity_risk_gate(connection, snapshot):
     for key, threshold, signal in (
         ("snipers", 20.0, "high_sniper_supply_share"),
         ("insiders", 20.0, "high_insider_supply_share"),
-        ("bundlers", 5.0, "high_bundler_supply_share"),
+        ("bundlers", 10.0, "high_bundler_supply_share"),
     ):
         group = activity.get(key)
         percentage = _number(
@@ -3066,7 +3066,7 @@ def _directional_assessment(metrics, security=None, kol=None, bundler=None):
     elif percentage <= 10:
         bundler_direction = 1
         bundler_label = "safe"
-    elif 11 <= percentage <= 29:
+    elif percentage <= 30:
         bundler_direction = -1
         bundler_label = "moderate"
     elif percentage > 30:
