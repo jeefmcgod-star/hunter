@@ -80,6 +80,7 @@ CALLOUT_SECURITY_MAX_AGE = timedelta(minutes=2)
 FINAL_RUGCHECK_RETRY_FLOOR_USD = 9000.0
 FINAL_RUGCHECK_RETRY_PASS_USD = 10500.0
 FINAL_RUGCHECK_RETRY_DELAY_SECONDS = 15
+FINAL_RUGCHECK_CONFIRMATION_MAX_ATTEMPTS = 3
 FINAL_RUGCHECK_INSTANT_PASS_USD = 20000.0
 SOLANA_TRACKER_MIN_LIQUIDITY_USD = 11000.0
 FINAL_RUGCHECK_REQUEST_LOCK = threading.Lock()
@@ -1725,7 +1726,7 @@ def _holder_concentration_gate_allows_callout(gate):
     )
 
 
-def _fetch_final_rugcheck_report(mint):
+def _fetch_final_rugcheck_report(mint, *, immediate=False):
     global FINAL_RUGCHECK_LAST_REQUEST_AT
 
     from app import rugcheck_logger
@@ -1733,7 +1734,9 @@ def _fetch_final_rugcheck_report(mint):
     with FINAL_RUGCHECK_REQUEST_LOCK:
         with httpx.Client(timeout=20.0, follow_redirects=False) as client:
             result = rugcheck_logger.fetch_report(
-                client, mint, FINAL_RUGCHECK_LAST_REQUEST_AT
+                client,
+                mint,
+                None if immediate else FINAL_RUGCHECK_LAST_REQUEST_AT,
             )
         (
             status, _values, succeeded, _rate_limits, last_request_at,
@@ -1757,38 +1760,87 @@ def _final_rugcheck_liquidity_check(mint, *, retry_attempt=False):
             else FINAL_RUGCHECK_RETRY_FLOOR_USD
         ),
     }
-    try:
-        result = _fetch_final_rugcheck_report(mint)
-    except httpx.HTTPError as error:
-        return {
-            "status": "FAIL",
-            "action": "block",
-            "reason": "final_rugcheck_request_failed",
-            "error_type": type(error).__name__,
-            "required": required_liquidity,
-        }
+    # The initial gate schedules this confirmation 15 seconds later. If the
+    # provider still cannot return usable liquidity, make at most three total
+    # confirmation requests immediately, without normal inter-request pacing.
+    max_attempts = (
+        FINAL_RUGCHECK_CONFIRMATION_MAX_ATTEMPTS if retry_attempt else 1
+    )
+    result = None
+    error = None
+    total_liquidity = None
+    last_exception = None
+    for attempt in range(max_attempts):
+        try:
+            result = _fetch_final_rugcheck_report(
+                mint, immediate=(retry_attempt and attempt > 0)
+            )
+        except httpx.HTTPError as request_error:
+            last_exception = request_error
+            error = None
+            if attempt + 1 < max_attempts:
+                LOGGER.warning(
+                    "Final RugCheck confirmation request failed; retrying "
+                    "immediately mint=%s attempt=%s/%s error_type=%s",
+                    mint, attempt + 1, max_attempts,
+                    type(request_error).__name__,
+                )
+                continue
+            return {
+                "status": "FAIL",
+                "action": "block",
+                "reason": "final_rugcheck_request_failed",
+                "error_type": type(request_error).__name__,
+                "attempts": attempt + 1,
+                "required": required_liquidity,
+            }
 
-    report = result.get("report")
-    if not result.get("succeeded") or not isinstance(report, dict):
+        report = result.get("report")
         error = result.get("error")
-        return {
-            "status": "FAIL",
-            "action": "block",
-            "reason": "final_rugcheck_report_unavailable",
-            "http_status": result.get("http_status"),
-            "error_category": (
-                error.get("category") if isinstance(error, dict) else None
-            ),
-            "required": required_liquidity,
-        }
+        if result.get("succeeded") and isinstance(report, dict):
+            total_liquidity = _number(report.get("totalMarketLiquidity"))
+            if total_liquidity is not None and total_liquidity >= 0:
+                break
+        if attempt + 1 < max_attempts:
+            LOGGER.warning(
+                "Final RugCheck confirmation returned no usable liquidity; "
+                "retrying immediately mint=%s attempt=%s/%s http_status=%s "
+                "error_category=%s",
+                mint, attempt + 1, max_attempts, result.get("http_status"),
+                error.get("category") if isinstance(error, dict) else None,
+            )
+            continue
 
-    total_liquidity = _number(report.get("totalMarketLiquidity"))
-    if total_liquidity is None or total_liquidity < 0:
+        if not result.get("succeeded") or not isinstance(report, dict):
+            return {
+                "status": "FAIL",
+                "action": "block",
+                "reason": "final_rugcheck_report_unavailable",
+                "http_status": result.get("http_status"),
+                "error_category": (
+                    error.get("category") if isinstance(error, dict) else None
+                ),
+                "attempts": attempt + 1,
+                "required": required_liquidity,
+            }
         return {
             "status": "FAIL",
             "action": "block",
             "reason": "final_rugcheck_liquidity_unavailable",
             "http_status": result.get("http_status"),
+            "attempts": attempt + 1,
+            "required": required_liquidity,
+        }
+
+    if total_liquidity is None or result is None:
+        return {
+            "status": "FAIL",
+            "action": "block",
+            "reason": "final_rugcheck_report_unavailable",
+            "error_type": (
+                type(last_exception).__name__ if last_exception else None
+            ),
+            "attempts": max_attempts,
             "required": required_liquidity,
         }
 
@@ -1799,6 +1851,7 @@ def _final_rugcheck_liquidity_check(mint, *, retry_attempt=False):
             "reason": "final_rugcheck_liquidity_below_retry_floor",
             "http_status": result.get("http_status"),
             "observed_value_usd": total_liquidity,
+            "attempts": attempt + 1,
             "source": "totalMarketLiquidity",
             "required": required_liquidity,
         }
@@ -1810,6 +1863,7 @@ def _final_rugcheck_liquidity_check(mint, *, retry_attempt=False):
             "reason": "initial_rugcheck_liquidity_above_instant_threshold",
             "http_status": result.get("http_status"),
             "observed_value_usd": total_liquidity,
+            "attempts": attempt + 1,
             "source": "totalMarketLiquidity",
             "required": {
                 "operator": ">",
@@ -1824,6 +1878,7 @@ def _final_rugcheck_liquidity_check(mint, *, retry_attempt=False):
             "reason": "final_rugcheck_confirmation_retry_required",
             "http_status": result.get("http_status"),
             "observed_value_usd": total_liquidity,
+            "attempts": attempt + 1,
             "source": "totalMarketLiquidity",
             "retry_after_seconds": FINAL_RUGCHECK_RETRY_DELAY_SECONDS,
             "required_on_retry": {
@@ -1842,6 +1897,7 @@ def _final_rugcheck_liquidity_check(mint, *, retry_attempt=False):
         ),
         "http_status": result.get("http_status"),
         "observed_value_usd": total_liquidity,
+        "attempts": attempt + 1,
         "source": "totalMarketLiquidity",
         "required": {
             "operator": ">",
@@ -2551,7 +2607,7 @@ def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
                 },
             }
         if previous_final_status == "RETRY" and not confirmation_recheck_due:
-            # Wait for the one scheduled 10-second confirmation instead of
+            # Wait for the scheduled confirmation instead of
             # making extra RugCheck requests on unrelated scans.
             checks["final_rugcheck_liquidity"] = previous_final_liquidity
             _persist_eligibility_decision(
