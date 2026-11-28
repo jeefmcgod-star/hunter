@@ -1595,7 +1595,6 @@ def _solana_tracker_activity_risk_gate(connection, snapshot):
     for key, threshold, signal in (
         ("snipers", 20.0, "high_sniper_supply_share"),
         ("insiders", 20.0, "high_insider_supply_share"),
-        ("bundlers", 10.0, "high_bundler_supply_share"),
     ):
         group = activity.get(key)
         percentage = _number(
@@ -1624,8 +1623,9 @@ def _solana_tracker_activity_risk_gate(connection, snapshot):
         "flags": flags,
         "reason": "provider_activity_risk_flagged" if flags else "no_configured_activity_risk_flags",
         "scope_note": (
-            "Provider risk signals screen suspicious volume and dev/sniper/insider/"
-            "bundler concentration; they are not a complete per-wallet trade replay."
+            "Provider risk signals screen suspicious volume and sniper activity; "
+            "developer, sniper, and insider ownership cutoffs are applied when "
+            "reported. This is not a complete per-wallet trade replay."
         ),
     }
 
@@ -3057,7 +3057,7 @@ def _directional_assessment(metrics, security=None, kol=None, bundler=None):
     elif percentage == 0:
         bundler_direction = 0
         bundler_label = "none"
-    elif percentage <= 10:
+    elif percentage <= 20:
         bundler_direction = 1
         bundler_label = "safe"
     elif percentage <= 30:
