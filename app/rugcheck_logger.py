@@ -1376,6 +1376,31 @@ def fetch_report(client, mint, last_request_at):
         last_request_at = pace_request(last_request_at)
         try:
             response = client.get(RUGCHECK_URL.format(mint), headers=HEADERS)
+            # RugCheck can leave a failed report in its default/cached path
+            # while an explicit regeneration returns the report successfully.
+            # Attempt one forced refresh only for its specific generation
+            # error; other 400s keep their normal handling. The refresh result
+            # goes through the same identity, shape, and callout gates below.
+            if (
+                response.status_code == 400
+                and _response_error_message(response) == "unable to generate report"
+            ):
+                LOGGER.warning(
+                    "RugCheck report generation failed; trying one refresh="
+                    "true fallback mint=%s",
+                    mint,
+                )
+                last_request_at = pace_request(last_request_at)
+                response = client.get(
+                    RUGCHECK_URL.format(mint),
+                    params={"refresh": "true"},
+                    headers=HEADERS,
+                )
+                LOGGER.info(
+                    "RugCheck report refresh fallback completed mint=%s status=%s",
+                    mint,
+                    response.status_code,
+                )
             _reset_dns_backoff()
         except Exception as error:
             resolver_error = _find_gaierror(error)
