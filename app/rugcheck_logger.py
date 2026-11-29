@@ -1,6 +1,7 @@
 import json
 import logging
 import math
+import os
 import re
 import sqlite3
 import socket
@@ -13,6 +14,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
+from dotenv import load_dotenv
 from app.mint_authority import rugcheck_authority_evidence
 from app.rugcheck_evidence import (
     classify_source_timestamp,
@@ -40,6 +42,7 @@ from app.migration_enrichment import (
 
 
 ROOT = Path(__file__).resolve().parents[1]
+load_dotenv(ROOT / ".env", override=False)
 RULE_PATH = ROOT / "config" / "frozen_rule_b.json"
 COLLECTION_CONFIG_PATH = ROOT / "config" / "collection.json"
 ERROR_LOG_PATH = ROOT / "logs" / "rugcheck_errors.log"
@@ -69,6 +72,14 @@ LOGGER = logging.getLogger(__name__)
 _DNS_BACKOFF_LOCK = threading.Lock()
 _DNS_BACKOFF_FAILURES = 0
 _DNS_BACKOFF_UNTIL = 0.0
+
+
+def _request_headers():
+    headers = dict(HEADERS)
+    api_key = os.getenv("RUGCHECK_API_KEY", "").strip()
+    if api_key:
+        headers["X-API-KEY"] = api_key
+    return headers
 TOKEN_CHECKS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS token_checks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1375,7 +1386,7 @@ def fetch_report(client, mint, last_request_at):
     for attempt in range(RUGCHECK_DNS_MAX_ATTEMPTS):
         last_request_at = pace_request(last_request_at)
         try:
-            response = client.get(RUGCHECK_URL.format(mint), headers=HEADERS)
+            response = client.get(RUGCHECK_URL.format(mint), headers=_request_headers())
             # RugCheck can leave a failed report in its default/cached path
             # while an explicit regeneration returns the report successfully.
             # Attempt one forced refresh only for its specific generation
@@ -1394,7 +1405,7 @@ def fetch_report(client, mint, last_request_at):
                 response = client.get(
                     RUGCHECK_URL.format(mint),
                     params={"refresh": "true"},
-                    headers=HEADERS,
+                    headers=_request_headers(),
                 )
                 LOGGER.info(
                     "RugCheck report refresh fallback completed mint=%s status=%s",
