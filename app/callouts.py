@@ -77,7 +77,7 @@ CALLOUT_OUTCOME_MAX_GAP_MINUTES = 75
 CALLOUT_HIGH_VOLUME_TO_MARKET_CAP_PREFERENCE = 1.7
 CALLOUT_FEE_MAX_AGE = timedelta(hours=25)
 CALLOUT_SECURITY_MAX_AGE = timedelta(minutes=2)
-FINAL_RUGCHECK_RETRY_FLOOR_USD = 8000.0
+FINAL_RUGCHECK_RETRY_FLOOR_USD = 7000.0
 FINAL_RUGCHECK_RETRY_PASS_USD = 6000.0
 FINAL_RUGCHECK_RETRY_DELAY_SECONDS = 15
 FINAL_RUGCHECK_CONFIRMATION_MAX_ATTEMPTS = 3
@@ -1757,9 +1757,8 @@ def _final_rugcheck_liquidity_check(mint, *, retry_attempt=False):
     }
     # The initial gate schedules this confirmation 15 seconds later. If the
     # Both initial and 15-second confirmation gates get at most three total
-    # requests when RugCheck cannot return a usable report. Retries are
-    # immediate; fetch_report retains its bounded DNS retries and refresh=true
-    # fallback for report-generation errors.
+    # requests when RugCheck cannot return a usable report. Gate retries are
+    # immediate, with one HTTP request per attempt.
     max_attempts = FINAL_RUGCHECK_CONFIRMATION_MAX_ATTEMPTS
     result = None
     error = None

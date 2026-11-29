@@ -4,14 +4,12 @@ import math
 import os
 import re
 import sqlite3
-import socket
 import threading
 import time
 import traceback
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from pathlib import Path
-from urllib.parse import urlsplit
 
 import httpx
 from dotenv import load_dotenv
@@ -47,11 +45,6 @@ RULE_PATH = ROOT / "config" / "frozen_rule_b.json"
 COLLECTION_CONFIG_PATH = ROOT / "config" / "collection.json"
 ERROR_LOG_PATH = ROOT / "logs" / "rugcheck_errors.log"
 RUGCHECK_URL = "https://api.rugcheck.xyz/v1/tokens/{}/report"
-RUGCHECK_DNS_MAX_ATTEMPTS = 3
-RUGCHECK_DNS_RETRY_BASE_SECONDS = 0.5
-RUGCHECK_DNS_RETRY_MAX_SECONDS = 2.0
-RUGCHECK_DNS_BACKOFF_BASE_SECONDS = 30.0
-RUGCHECK_DNS_BACKOFF_MAX_SECONDS = 300.0
 # The shared request pacer below still enforces the provider's three-second
 # minimum. Poll the durable queue more frequently so a newly received
 # migration can start as soon as that pacer allows it.
@@ -69,9 +62,6 @@ RECENT_SNAPSHOT_WINDOW = timedelta(minutes=3)
 HEADERS = {"Accept": "application/json"}
 _SCHEMA_READY_PATHS = set()
 LOGGER = logging.getLogger(__name__)
-_DNS_BACKOFF_LOCK = threading.Lock()
-_DNS_BACKOFF_FAILURES = 0
-_DNS_BACKOFF_UNTIL = 0.0
 
 
 def _request_headers():
@@ -269,7 +259,7 @@ def _persistable_error(error_info):
     allowed = {
         "http_status", "reason_phrase", "exception_type", "content_type",
         "semantic_status", "validation_reason", "hostname", "attempt",
-        "retry_after_seconds", "dns_errno", "provider_error",
+        "provider_error",
     }
     safe = {}
     for key, value in details.items():
@@ -288,17 +278,9 @@ def _persistable_error(error_info):
                 else r"[A-Za-z0-9_./+ -]*", value
             ):
                 safe[key] = value
-        elif key in {"attempt", "dns_errno"}:
+        elif key == "attempt":
             if isinstance(value, int) and not isinstance(value, bool):
                 safe[key] = value
-        elif key == "retry_after_seconds":
-            if (
-                isinstance(value, (int, float))
-                and not isinstance(value, bool)
-                and math.isfinite(value)
-                and 0 <= value <= RUGCHECK_DNS_BACKOFF_MAX_SECONDS
-            ):
-                safe[key] = round(float(value), 3)
     encoded = json.dumps(safe, ensure_ascii=True, separators=(",", ":"))
     return category, encoded[:512]
 
@@ -1287,259 +1269,109 @@ def pace_request(last_request_at):
     return time.monotonic()
 
 
-def _find_gaierror(error):
-    """Find the OS resolver error wrapped inside an HTTPX exception."""
-    pending = [error]
-    seen = set()
-    while pending:
-        current = pending.pop()
-        if id(current) in seen:
-            continue
-        seen.add(id(current))
-        if isinstance(current, socket.gaierror):
-            return current
-        for nested in (getattr(current, "__cause__", None),
-                       getattr(current, "__context__", None)):
-            if isinstance(nested, BaseException):
-                pending.append(nested)
-        for argument in getattr(current, "args", ()):
-            if isinstance(argument, BaseException):
-                pending.append(argument)
-    return None
-
-
-def _dns_error_is_temporary(error):
-    temporary_codes = {getattr(socket, "EAI_AGAIN", object())}
-    # Windows WSA_TRY_AGAIN; EAI_AGAIN may be platform-specific.
-    temporary_codes.add(11002)
-    return error.errno in temporary_codes
-
-
-def _dns_backoff_remaining(now=None):
-    with _DNS_BACKOFF_LOCK:
-        remaining = _DNS_BACKOFF_UNTIL - (time.monotonic() if now is None else now)
-        return max(0.0, remaining)
-
-
-def _record_dns_failure():
-    global _DNS_BACKOFF_FAILURES, _DNS_BACKOFF_UNTIL
-    with _DNS_BACKOFF_LOCK:
-        _DNS_BACKOFF_FAILURES += 1
-        delay = min(
-            RUGCHECK_DNS_BACKOFF_BASE_SECONDS * (2 ** (_DNS_BACKOFF_FAILURES - 1)),
-            RUGCHECK_DNS_BACKOFF_MAX_SECONDS,
-        )
-        _DNS_BACKOFF_UNTIL = time.monotonic() + delay
-        return delay
-
-
-def _reset_dns_backoff():
-    global _DNS_BACKOFF_FAILURES, _DNS_BACKOFF_UNTIL
-    with _DNS_BACKOFF_LOCK:
-        _DNS_BACKOFF_FAILURES = 0
-        _DNS_BACKOFF_UNTIL = 0.0
-
-
-def _dns_failure_result(last_request_at, *, attempt, hostname, error=None):
-    retry_after = _record_dns_failure()
-    dns_errno = error.errno if error is not None else None
-    details = {
-        "hostname": hostname,
-        "attempt": attempt,
-        "retry_after_seconds": retry_after,
-    }
-    if isinstance(dns_errno, int):
-        details["dns_errno"] = dns_errno
-    category = "dns_resolution_failed"
-    error_info = _error_observation(category, exception=error)
-    error_info["details"].update(details)
-    LOGGER.error(
-        "rugcheck_dns_final hostname=%s attempt=%s max_attempts=%s "
-        "dns_errno=%s retry_after_seconds=%.3f outcome=unknown_observation",
-        hostname, attempt, RUGCHECK_DNS_MAX_ATTEMPTS,
-        dns_errno if dns_errno is not None else "unknown", retry_after,
-    )
-    return (
-        0, None, False, 0, last_request_at, None, "not_received", error_info,
-    )
-
-
 def fetch_report(client, mint, last_request_at, *, immediate=False):
-    hostname = urlsplit(RUGCHECK_URL).hostname or "unknown"
-    cooldown_remaining = _dns_backoff_remaining()
-    if cooldown_remaining:
-        error_info = _error_observation("dns_unavailable")
-        error_info["details"].update({
-            "hostname": hostname,
-            "attempt": 0,
-            "retry_after_seconds": cooldown_remaining,
-        })
-        LOGGER.warning(
-            "rugcheck_dns_final hostname=%s attempt=0 max_attempts=%s "
-            "retry_after_seconds=%.3f outcome=deferred_unknown",
-            hostname, RUGCHECK_DNS_MAX_ATTEMPTS, cooldown_remaining,
+    rate_limits = 0
+    last_request_at = (
+        time.monotonic() if immediate else pace_request(last_request_at)
+    )
+    try:
+        response = client.get(
+            RUGCHECK_URL.format(mint), headers=_request_headers()
         )
+    except Exception as error:
+        append_error()
+        if isinstance(error, httpx.TimeoutException):
+            category = "timeout"
+        elif isinstance(error, httpx.ConnectError):
+            category = "connection_error"
+        elif isinstance(error, httpx.RequestError):
+            category = "transport_error"
+        else:
+            category = "request_exception"
+        error_info = _error_observation(category, exception=error)
         return (
-            0, None, False, 0, last_request_at, None,
+            0, None, False, rate_limits, last_request_at, None,
             "not_received", error_info,
         )
-    rate_limits = 0
-    for attempt in range(RUGCHECK_DNS_MAX_ATTEMPTS):
-        last_request_at = (
-            time.monotonic() if immediate else pace_request(last_request_at)
-        )
-        try:
-            response = client.get(RUGCHECK_URL.format(mint), headers=_request_headers())
-            # RugCheck can leave a failed report in its default/cached path
-            # while an explicit regeneration returns the report successfully.
-            # Attempt one forced refresh only for its specific generation
-            # error; other 400s keep their normal handling. The refresh result
-            # goes through the same identity, shape, and callout gates below.
-            if (
-                response.status_code == 400
-                and _response_error_message(response) == "unable to generate report"
-            ):
-                LOGGER.warning(
-                    "RugCheck report generation failed; trying one refresh="
-                    "true fallback mint=%s",
-                    mint,
-                )
-                last_request_at = (
-                    time.monotonic() if immediate
-                    else pace_request(last_request_at)
-                )
-                response = client.get(
-                    RUGCHECK_URL.format(mint),
-                    params={"refresh": "true"},
-                    headers=_request_headers(),
-                )
-                LOGGER.info(
-                    "RugCheck report refresh fallback completed mint=%s status=%s",
-                    mint,
-                    response.status_code,
-                )
-            _reset_dns_backoff()
-        except Exception as error:
-            resolver_error = _find_gaierror(error)
-            if resolver_error is not None:
-                temporary = _dns_error_is_temporary(resolver_error)
-                if temporary and attempt + 1 < RUGCHECK_DNS_MAX_ATTEMPTS:
-                    delay = min(
-                        RUGCHECK_DNS_RETRY_BASE_SECONDS * (2 ** attempt),
-                        RUGCHECK_DNS_RETRY_MAX_SECONDS,
-                    )
-                    LOGGER.warning(
-                        "rugcheck_dns_retry hostname=%s attempt=%s/%s "
-                        "dns_errno=%s retry_delay_seconds=%.3f outcome=retrying",
-                        hostname, attempt + 1, RUGCHECK_DNS_MAX_ATTEMPTS,
-                        resolver_error.errno, delay,
-                    )
-                    time.sleep(delay)
-                    continue
-                return _dns_failure_result(
-                    last_request_at,
-                    attempt=attempt + 1,
-                    hostname=hostname,
-                    error=resolver_error,
-                )
-            append_error()
-            if isinstance(error, httpx.TimeoutException):
-                category = "timeout"
-            elif isinstance(error, httpx.ConnectError):
-                category = "connection_error"
-            elif isinstance(error, httpx.RequestError):
-                category = "transport_error"
-            else:
-                category = "request_exception"
-            error_info = _error_observation(category, exception=error)
-            return (
-                0, None, False, rate_limits, last_request_at, None,
-                "not_received", error_info,
-            )
 
-        status = response.status_code
-        content_type = _response_content_type(response)
-        if status == 429:
-            rate_limits += 1
-            error_info = _error_observation(
-                "rate_limited", status=status, content_type=content_type
-            )
-            return (
-                status, None, False, rate_limits, last_request_at, None,
-                "not_attempted", error_info,
-            )
-        if not response.is_success:
-            error_info = _error_observation(
-                "http_error", status=status, content_type=content_type,
-                provider_error=_response_error_message(response),
-            )
-            LOGGER.warning(
-                "RugCheck report HTTP error mint=%s status=%s provider_error=%s",
-                mint,
-                status,
-                error_info["details"].get("provider_error", "unreported"),
-            )
-            return (
-                status, None, False, rate_limits, last_request_at, None,
-                "not_attempted", error_info,
-            )
-        try:
-            report = response.json()
-        except (ValueError, TypeError) as error:
-            error_info = _error_observation(
-                "invalid_json", status=status, exception=error,
-                content_type=content_type,
-            )
-            return (
-                status, None, False, rate_limits, last_request_at, None,
-                "invalid_json", error_info,
-            )
-        semantic_status, validation = validate_report_identity(report, mint)
-        if semantic_status in {"invalid_payload", "incomplete"}:
-            error_info = _error_observation(
-                "invalid_payload", status=status,
-                content_type=content_type,
-            )
-            error_info["details"].update({
-                "semantic_status": semantic_status,
-                "validation_reason": validation.get("reason", "")
-                if isinstance(validation, dict) else "",
-            })
-            return (
-                status, None, False, rate_limits, last_request_at, report,
-                "invalid_payload", error_info,
-            )
-        if semantic_status not in {"valid", "partial"}:
-            error_info = _error_observation(
-                "identity_invalid", status=status,
-                content_type=content_type,
-            )
-            error_info["details"].update({
-                "semantic_status": semantic_status,
-                "validation_reason": validation.get("reason", "")
-                if isinstance(validation, dict) else "",
-            })
-            return (
-                status, None, False, rate_limits, last_request_at, report,
-                "valid", error_info,
-            )
-        try:
-            values = report_values(report)
-        except (ValueError, TypeError, KeyError, ZeroDivisionError) as error:
-            error_info = _error_observation(
-                "normalization_error", status=status, exception=error,
-                content_type=content_type,
-            )
-            return (
-                status, None, False, rate_limits, last_request_at, report,
-                "valid", error_info,
-            )
-        return status, values, True, rate_limits, last_request_at, report, "valid", None
-    error_info = _error_observation("rate_limited", status=429)
-    return (
-        429, None, False, rate_limits, last_request_at, None,
-        "not_attempted", error_info,
-    )
+    status = response.status_code
+    content_type = _response_content_type(response)
+    if status == 429:
+        rate_limits += 1
+        error_info = _error_observation(
+            "rate_limited", status=status, content_type=content_type
+        )
+        return (
+            status, None, False, rate_limits, last_request_at, None,
+            "not_attempted", error_info,
+        )
+    if not response.is_success:
+        error_info = _error_observation(
+            "http_error", status=status, content_type=content_type,
+            provider_error=_response_error_message(response),
+        )
+        LOGGER.warning(
+            "RugCheck report HTTP error mint=%s status=%s provider_error=%s",
+            mint,
+            status,
+            error_info["details"].get("provider_error", "unreported"),
+        )
+        return (
+            status, None, False, rate_limits, last_request_at, None,
+            "not_attempted", error_info,
+        )
+    try:
+        report = response.json()
+    except (ValueError, TypeError) as error:
+        error_info = _error_observation(
+            "invalid_json", status=status, exception=error,
+            content_type=content_type,
+        )
+        return (
+            status, None, False, rate_limits, last_request_at, None,
+            "invalid_json", error_info,
+        )
+    semantic_status, validation = validate_report_identity(report, mint)
+    if semantic_status in {"invalid_payload", "incomplete"}:
+        error_info = _error_observation(
+            "invalid_payload", status=status,
+            content_type=content_type,
+        )
+        error_info["details"].update({
+            "semantic_status": semantic_status,
+            "validation_reason": validation.get("reason", "")
+            if isinstance(validation, dict) else "",
+        })
+        return (
+            status, None, False, rate_limits, last_request_at, report,
+            "invalid_payload", error_info,
+        )
+    if semantic_status not in {"valid", "partial"}:
+        error_info = _error_observation(
+            "identity_invalid", status=status,
+            content_type=content_type,
+        )
+        error_info["details"].update({
+            "semantic_status": semantic_status,
+            "validation_reason": validation.get("reason", "")
+            if isinstance(validation, dict) else "",
+        })
+        return (
+            status, None, False, rate_limits, last_request_at, report,
+            "valid", error_info,
+        )
+    try:
+        values = report_values(report)
+    except (ValueError, TypeError, KeyError, ZeroDivisionError) as error:
+        error_info = _error_observation(
+            "normalization_error", status=status, exception=error,
+            content_type=content_type,
+        )
+        return (
+            status, None, False, rate_limits, last_request_at, report,
+            "valid", error_info,
+        )
+    return status, values, True, rate_limits, last_request_at, report, "valid", None
 
 
 def _migration_holder_retry(
@@ -1557,8 +1389,7 @@ def _migration_holder_retry(
         or status is None
         or isinstance(status, int) and status >= 500
         or category in {"timeout", "connection_error", "transport_error",
-                        "request_exception", "dns_resolution_failed",
-                        "dns_unavailable", "rate_limited"}
+                        "request_exception", "rate_limited"}
         or report_parse_status in {"invalid_json", "not_received"}
         # RugCheck can return a valid report before holder indexing completes.
         or status == 200 and report_parse_status == "valid"
