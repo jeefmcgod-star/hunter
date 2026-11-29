@@ -77,8 +77,8 @@ CALLOUT_OUTCOME_MAX_GAP_MINUTES = 75
 CALLOUT_HIGH_VOLUME_TO_MARKET_CAP_PREFERENCE = 1.7
 CALLOUT_FEE_MAX_AGE = timedelta(hours=25)
 CALLOUT_SECURITY_MAX_AGE = timedelta(minutes=2)
-FINAL_RUGCHECK_RETRY_FLOOR_USD = 9000.0
-FINAL_RUGCHECK_RETRY_PASS_USD = 10500.0
+FINAL_RUGCHECK_RETRY_FLOOR_USD = 8000.0
+FINAL_RUGCHECK_RETRY_PASS_USD = 6000.0
 FINAL_RUGCHECK_RETRY_DELAY_SECONDS = 15
 FINAL_RUGCHECK_CONFIRMATION_MAX_ATTEMPTS = 3
 FINAL_RUGCHECK_INSTANT_PASS_USD = 20000.0
@@ -1731,6 +1731,7 @@ def _fetch_final_rugcheck_report(mint, *, immediate=False):
                 client,
                 mint,
                 None if immediate else FINAL_RUGCHECK_LAST_REQUEST_AT,
+                immediate=immediate,
             )
         (
             status, _values, succeeded, _rate_limits, last_request_at,
@@ -1755,11 +1756,11 @@ def _final_rugcheck_liquidity_check(mint, *, retry_attempt=False):
         ),
     }
     # The initial gate schedules this confirmation 15 seconds later. If the
-    # provider still cannot return usable liquidity, make at most three total
-    # confirmation requests immediately, without normal inter-request pacing.
-    max_attempts = (
-        FINAL_RUGCHECK_CONFIRMATION_MAX_ATTEMPTS if retry_attempt else 1
-    )
+    # Both initial and 15-second confirmation gates get at most three total
+    # requests when RugCheck cannot return a usable report. Retries are
+    # immediate; fetch_report retains its bounded DNS retries and refresh=true
+    # fallback for report-generation errors.
+    max_attempts = FINAL_RUGCHECK_CONFIRMATION_MAX_ATTEMPTS
     result = None
     error = None
     total_liquidity = None
@@ -1767,7 +1768,7 @@ def _final_rugcheck_liquidity_check(mint, *, retry_attempt=False):
     for attempt in range(max_attempts):
         try:
             result = _fetch_final_rugcheck_report(
-                mint, immediate=(retry_attempt and attempt > 0)
+                mint, immediate=(attempt > 0)
             )
         except httpx.HTTPError as request_error:
             last_exception = request_error
@@ -2742,7 +2743,11 @@ def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
         in {"PASS", "NOT_CONFIGURED"}
         and checks["frozen_rule"]["status"] == "PASS"
         and checks["solana_tracker_exact_pool_liquidity_gate"]["status"] == "PASS"
-        and checks["solana_tracker_activity_risk_gate"]["status"] == "PASS"
+        # Activity-risk flags are useful when Solana Tracker returns a valid
+        # observation, but missing, malformed, or stale activity data is
+        # non-blocking; continue evaluating the configured metric gates.
+        and checks["solana_tracker_activity_risk_gate"]["status"]
+        in {"PASS", "UNSUPPORTED"}
         and checks["rug_risk_gate"]["status"] == "PASS"
         and _holder_concentration_gate_allows_callout(holder_gate)
     )
@@ -3600,7 +3605,7 @@ def _snapshot_features(connection, row):
             "minimum_total_fees_paid_sol": MIN_TOTAL_FEES_PAID_SOL,
             "minimum_total_fees_paid_source":
                 "Solana Tracker exact-mint GET /search fees.total",
-            "at_least_one_social_link_required": True,
+            "at_least_one_social_link_required": False,
             "social_links_source": "Solana Tracker exact-mint token.strictSocials",
             "mint_authority_must_be_verified_absent": True,
             "freeze_authority_must_be_verified_absent": True,

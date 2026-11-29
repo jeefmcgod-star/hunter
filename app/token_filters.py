@@ -117,7 +117,6 @@ def _common_settings(*, social_required: bool, tab: str) -> dict[str, Any]:
 
 
 _POST_BOND = _common_settings(social_required=False, tab="migrated")
-_POST_BOND["atLeastOneSocial"] = True
 _POST_BOND["bounds"]["marketCap"]["min"] = None
 _POST_BOND["bounds"]["marketCap"]["max"] = None
 _POST_BOND["bounds"]["fees"]["min"] = MIN_TOTAL_FEES_PAID_SOL

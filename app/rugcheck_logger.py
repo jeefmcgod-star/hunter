@@ -60,11 +60,11 @@ REQUEST_INTERVAL_SECONDS = 3
 MAX_MINTS_PER_PASS = 6
 MAX_MIGRATIONS_PER_PASS = 1
 MIGRATION_HTTP_400_MAX_ATTEMPTS = 3
-MIGRATION_HTTP_400_RETRY_BASE_SECONDS = 60
-MIGRATION_HTTP_400_RETRY_MAX_SECONDS = 300
+MIGRATION_HTTP_400_RETRY_BASE_SECONDS = 0
+MIGRATION_HTTP_400_RETRY_MAX_SECONDS = 0
 MIGRATION_REPORT_MAX_ATTEMPTS = 3
-MIGRATION_REPORT_RETRY_BASE_SECONDS = 15
-MIGRATION_REPORT_RETRY_MAX_SECONDS = 120
+MIGRATION_REPORT_RETRY_BASE_SECONDS = 0
+MIGRATION_REPORT_RETRY_MAX_SECONDS = 0
 RECENT_SNAPSHOT_WINDOW = timedelta(minutes=3)
 HEADERS = {"Accept": "application/json"}
 _SCHEMA_READY_PATHS = set()
@@ -672,7 +672,8 @@ def select_migration_candidates(connection, now=None, limit=MAX_MINTS_PER_PASS):
                      AND s.found=1 ORDER BY datetime(s.ts) DESC,s.id DESC LIMIT 1)
                      AS sells_h24
            FROM migration_enrichment_jobs j
-           WHERE j.holder_status IN ('pending','complete')
+           WHERE j.search_status IN ('pending','complete')
+             AND j.holder_status IN ('pending','complete')
              AND j.event_id NOT LIKE 'pre:%'
              -- Do not let migrations without their initial snapshot consume
              -- the bounded batch. They cannot be checked yet and otherwise
@@ -1363,7 +1364,7 @@ def _dns_failure_result(last_request_at, *, attempt, hostname, error=None):
     )
 
 
-def fetch_report(client, mint, last_request_at):
+def fetch_report(client, mint, last_request_at, *, immediate=False):
     hostname = urlsplit(RUGCHECK_URL).hostname or "unknown"
     cooldown_remaining = _dns_backoff_remaining()
     if cooldown_remaining:
@@ -1384,7 +1385,9 @@ def fetch_report(client, mint, last_request_at):
         )
     rate_limits = 0
     for attempt in range(RUGCHECK_DNS_MAX_ATTEMPTS):
-        last_request_at = pace_request(last_request_at)
+        last_request_at = (
+            time.monotonic() if immediate else pace_request(last_request_at)
+        )
         try:
             response = client.get(RUGCHECK_URL.format(mint), headers=_request_headers())
             # RugCheck can leave a failed report in its default/cached path
@@ -1401,7 +1404,10 @@ def fetch_report(client, mint, last_request_at):
                     "true fallback mint=%s",
                     mint,
                 )
-                last_request_at = pace_request(last_request_at)
+                last_request_at = (
+                    time.monotonic() if immediate
+                    else pace_request(last_request_at)
+                )
                 response = client.get(
                     RUGCHECK_URL.format(mint),
                     params={"refresh": "true"},
@@ -1963,54 +1969,96 @@ def run_forever():
                             client, candidate["mint"], last_request_at
                         )
                         rate_limits += mint_429s
-                        if not succeeded:
-                            failed += 1
-                        check_row = make_check_row(
-                            candidate,
-                            status,
-                            values,
-                            report,
-                            report_parse_status,
-                            error_info,
-                        )
+                        check_row = None
                         if migration_event_id:
-                            check_row["migration_enrichment_event_id"] = (
-                                migration_event_id
-                            )
-                            check_row["migration_holder_request_started_at"] = (
-                                request_started_at
-                            )
-                            check_row["migration_holder_success"] = int(
-                                check_row.get("total_holders") is not None
-                                and check_row.get("report_semantic_status")
-                                in {"valid", "partial"}
-                                and check_row.get("report_freshness_status")
-                                not in {"invalid", "future"}
-                            )
                             attempt_count = int(
                                 candidate.get("holder_attempt_count") or 0
                             ) + 1
-                            (
-                                check_row["migration_holder_attempts_exhausted"],
-                                check_row["migration_holder_next_attempt_at"],
-                            ) = _migration_holder_retry(
-                                status,
-                                bool(check_row["migration_holder_success"]),
-                                attempt_count,
-                                report_parse_status=report_parse_status,
-                                error_info=error_info,
-                            )
-                            if check_row["migration_holder_next_attempt_at"]:
+                            while True:
+                                check_row = make_check_row(
+                                    candidate,
+                                    status,
+                                    values,
+                                    report,
+                                    report_parse_status,
+                                    error_info,
+                                )
+                                check_row["migration_enrichment_event_id"] = (
+                                    migration_event_id
+                                )
+                                check_row[
+                                    "migration_holder_request_started_at"
+                                ] = request_started_at
+                                check_row["migration_holder_success"] = int(
+                                    check_row.get("total_holders") is not None
+                                    and check_row.get("report_semantic_status")
+                                    in {"valid", "partial"}
+                                    and check_row.get("report_freshness_status")
+                                    not in {"invalid", "future"}
+                                )
+                                (
+                                    attempts_exhausted,
+                                    retry_at,
+                                ) = _migration_holder_retry(
+                                    status,
+                                    bool(check_row["migration_holder_success"]),
+                                    attempt_count,
+                                    report_parse_status=report_parse_status,
+                                    error_info=error_info,
+                                )
+                                check_row[
+                                    "migration_holder_attempts_exhausted"
+                                ] = int(attempts_exhausted)
+                                check_row[
+                                    "migration_holder_next_attempt_at"
+                                ] = retry_at
+                                if attempts_exhausted or not retry_at:
+                                    break
                                 LOGGER.warning(
-                                    "RugCheck migration report returned HTTP 400; "
-                                    "retry scheduled mint=%s event_id=%s "
-                                    "attempt=%s/%s retry_at=%s",
+                                    "RugCheck migration report unavailable; "
+                                    "retrying immediately mint=%s event_id=%s "
+                                    "attempt=%s/%s status=%s",
                                     candidate["mint"],
                                     migration_event_id,
                                     attempt_count,
                                     MIGRATION_HTTP_400_MAX_ATTEMPTS,
-                                    check_row["migration_holder_next_attempt_at"],
+                                    status,
                                 )
+                                record_stage_request(
+                                    connection,
+                                    candidate["mint"],
+                                    "holder",
+                                    event_id=migration_event_id,
+                                )
+                                attempt_count += 1
+                                request_started_at = utc_now().isoformat()
+                                (
+                                    status,
+                                    values,
+                                    succeeded,
+                                    mint_429s,
+                                    last_request_at,
+                                    report,
+                                    report_parse_status,
+                                    error_info,
+                                ) = fetch_report(
+                                    client,
+                                    candidate["mint"],
+                                    None,
+                                    immediate=True,
+                                )
+                                rate_limits += mint_429s
+                        else:
+                            check_row = make_check_row(
+                                candidate,
+                                status,
+                                values,
+                                report,
+                                report_parse_status,
+                                error_info,
+                            )
+                        if not succeeded:
+                            failed += 1
                         persist_rugcheck_observation(connection, check_row)
                         checked += 1
 
