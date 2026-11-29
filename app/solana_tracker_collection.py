@@ -1715,6 +1715,8 @@ class SolanaTrackerCollectionWorker:
             failure_kind = (
                 "credit_exhausted" if error.key_quota_exhausted
                 else "key_rejected"
+                if error.http_status in {401, 403}
+                else "request_failed"
             )
             reason = f"solana_tracker_key_failover_{failure_kind}:{error}"
         except Exception as error:

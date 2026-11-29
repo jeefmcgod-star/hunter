@@ -29,10 +29,8 @@ DEFAULT_MONTHLY_REQUEST_BUDGET_PER_KEY = 2_500
 DEFAULT_REQUEST_INTERVAL_SECONDS = 1.0
 DEFAULT_429_COOLDOWN_SECONDS = 1.0
 MAX_RETRY_AFTER_SECONDS = 24 * 60 * 60
-MAX_KEY_FAILOVERS_PER_REQUEST = 3
-# Successful logical requests still use one HTTP attempt. Key-specific
-# authentication/credit failures can fail over to distinct keys, at most three
-# times, before Hunter receives a terminal key-exhaustion error.
+# A request may try each distinct configured key once. It ends on the first
+# usable response or after every configured key has failed.
 FORBIDDEN_KEY_QUARANTINE_SECONDS = 24 * 60 * 60
 _USAGE_SCHEMA_READY = set()
 LOGGER = logging.getLogger(__name__)
@@ -657,6 +655,7 @@ class SolanaTrackerClient:
         self, path, *, params=None, _key_failovers=0,
         _credit_failure_seen=False, _tried_key_fingerprints=(),
         _allow_key_failover=True, _fixed_api_key=None, _timeout=None,
+        _response_is_usable=None,
     ):
         if not isinstance(path, str) or not path.startswith("/"):
             raise ValueError("Solana Tracker API path must start with '/'.")
@@ -737,6 +736,36 @@ class SolanaTrackerClient:
                 ),
             ) from (budget_errors[-1] if budget_errors else None)
         endpoint = _endpoint_name(path)
+
+        def retry_with_next_key(reason, *, credit_failure_seen=None):
+            if (
+                not _allow_key_failover
+                or _fixed_api_key is not None
+                or len(tried_key_fingerprints) >= len(self.api_keys)
+            ):
+                return False, None
+            LOGGER.warning(
+                "Solana Tracker request failed; trying next configured key "
+                "endpoint=%s key_fingerprint=%s tried=%s/%s reason=%s",
+                endpoint,
+                hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16],
+                len(tried_key_fingerprints), len(self.api_keys), reason,
+            )
+            return True, self.get_json(
+                path,
+                params=params,
+                _key_failovers=_key_failovers + 1,
+                _credit_failure_seen=(
+                    _credit_failure_seen
+                    if credit_failure_seen is None else credit_failure_seen
+                ),
+                _tried_key_fingerprints=tuple(tried_key_fingerprints),
+                _allow_key_failover=_allow_key_failover,
+                _fixed_api_key=_fixed_api_key,
+                _timeout=_timeout,
+                _response_is_usable=_response_is_usable,
+            )
+
         self._wait_for_request_slot()
         try:
             request_kwargs = {
@@ -753,9 +782,15 @@ class SolanaTrackerClient:
                 endpoint, attempt_number=0, http_status=None,
             )
             self._record_endpoint_outcome(endpoint)
+            retried, result = retry_with_next_key(type(error).__name__)
+            if retried:
+                return result
             raise SolanaTrackerError(
-                "Solana Tracker request failed "
-                f"({type(error).__name__})."
+                "Solana Tracker request failed across configured API keys "
+                f"({type(error).__name__}).",
+                key_failover_exhausted=(
+                    len(tried_key_fingerprints) >= len(self.api_keys)
+                ),
             ) from None
 
         self._record_endpoint_attempt(
@@ -765,16 +800,23 @@ class SolanaTrackerClient:
             retry_after = _parse_retry_after(
                 response.headers.get("Retry-After")
             )
+            self._record_endpoint_outcome(endpoint, failed_after_429=True)
+            retried, result = retry_with_next_key("HTTP 429")
+            if retried:
+                return result
             self._defer_provider_requests(
                 retry_after
                 if retry_after is not None
                 else DEFAULT_429_COOLDOWN_SECONDS
             )
-            self._record_endpoint_outcome(endpoint, failed_after_429=True)
             raise SolanaTrackerError(
-                "Solana Tracker request failed (HTTP 429); no retry was made.",
+                "Solana Tracker request failed with HTTP 429 after trying "
+                "the configured API keys.",
                 http_status=429,
                 retry_after_seconds=retry_after,
+                key_failover_exhausted=(
+                    len(tried_key_fingerprints) >= len(self.api_keys)
+                ),
             )
         if not 200 <= response.status_code < 300:
             blocked_until = None
@@ -798,26 +840,16 @@ class SolanaTrackerClient:
                         blocked_until, timezone.utc
                     ).isoformat(),
                 )
-                if (
-                    _allow_key_failover
-                    and _key_failovers < MAX_KEY_FAILOVERS_PER_REQUEST
-                    and len(tried_key_fingerprints) < len(self.api_keys)
-                ):
+                retried, result = retry_with_next_key(
+                    "provider credits exhausted", credit_failure_seen=True
+                )
+                if retried:
                     LOGGER.info(
                         "Solana Tracker key credits exhausted; switching to "
-                        "the next distinct configured key endpoint=%s "
-                        "switch=%s/%s",
-                        endpoint, _key_failovers + 1,
-                        MAX_KEY_FAILOVERS_PER_REQUEST,
+                        "the next distinct configured key endpoint=%s",
+                        endpoint,
                     )
-                    return self.get_json(
-                        path, params=params,
-                        _key_failovers=_key_failovers + 1,
-                        _credit_failure_seen=True,
-                        _tried_key_fingerprints=tuple(tried_key_fingerprints),
-                        _allow_key_failover=_allow_key_failover,
-                        _fixed_api_key=_fixed_api_key,
-                    )
+                    return result
                 raise SolanaTrackerError(
                     "Solana Tracker credits were exhausted across the "
                     "configured key failover attempts.",
@@ -846,25 +878,16 @@ class SolanaTrackerClient:
                     provider_message or "unavailable",
                 )
                 self._record_endpoint_outcome(endpoint)
-                if (
-                    _allow_key_failover
-                    and _key_failovers < MAX_KEY_FAILOVERS_PER_REQUEST
-                    and len(tried_key_fingerprints) < len(self.api_keys)
-                ):
+                retried, result = retry_with_next_key(
+                    f"HTTP {response.status_code}"
+                )
+                if retried:
                     LOGGER.info(
                         "Solana Tracker key rejected; switching to the next "
-                        "distinct configured key endpoint=%s switch=%s/%s",
-                        endpoint, _key_failovers + 1,
-                        MAX_KEY_FAILOVERS_PER_REQUEST,
+                        "distinct configured key endpoint=%s",
+                        endpoint,
                     )
-                    return self.get_json(
-                        path, params=params,
-                        _key_failovers=_key_failovers + 1,
-                        _credit_failure_seen=_credit_failure_seen,
-                        _tried_key_fingerprints=tuple(tried_key_fingerprints),
-                        _allow_key_failover=_allow_key_failover,
-                        _fixed_api_key=_fixed_api_key,
-                    )
+                    return result
                 raise SolanaTrackerError(
                     f"Solana Tracker API key rejected (HTTP {response.status_code}); "
                     "key failover attempts are exhausted.",
@@ -876,8 +899,13 @@ class SolanaTrackerClient:
                     key_quota_exhausted=_credit_failure_seen,
                 )
             self._record_endpoint_outcome(endpoint)
+            retried, result = retry_with_next_key(
+                f"HTTP {response.status_code}"
+            )
+            if retried:
+                return result
             raise SolanaTrackerError(
-                "Solana Tracker request failed "
+                "Solana Tracker request failed across configured API keys "
                 f"(HTTP {response.status_code}).",
                 http_status=response.status_code,
                 retry_after_seconds=(
@@ -886,21 +914,38 @@ class SolanaTrackerClient:
                 ),
                 provider_blocked=response.status_code == 403,
                 provider_message=provider_message,
+                key_failover_exhausted=(
+                    len(tried_key_fingerprints) >= len(self.api_keys)
+                ),
             )
         if len(response.content) > self.max_response_bytes:
             self._record_endpoint_outcome(endpoint)
+            retried, result = retry_with_next_key("response exceeded size limit")
+            if retried:
+                return result
             raise SolanaTrackerError(
                 "Solana Tracker response exceeded the configured "
-                f"{self.max_response_bytes}-byte limit.",
+                f"{self.max_response_bytes}-byte limit across configured "
+                "API keys.",
                 http_status=response.status_code,
+                key_failover_exhausted=(
+                    len(tried_key_fingerprints) >= len(self.api_keys)
+                ),
             )
         try:
             payload = response.json()
         except ValueError:
             self._record_endpoint_outcome(endpoint)
+            retried, result = retry_with_next_key("invalid JSON response")
+            if retried:
+                return result
             raise SolanaTrackerError(
-                "Solana Tracker returned invalid JSON.",
+                "Solana Tracker returned invalid JSON across configured "
+                "API keys.",
                 http_status=response.status_code,
+                key_failover_exhausted=(
+                    len(tried_key_fingerprints) >= len(self.api_keys)
+                ),
             ) from None
         if _credit_exhaustion_message(payload):
             provider_message = str(
@@ -917,26 +962,16 @@ class SolanaTrackerClient:
                 endpoint,
                 datetime.fromtimestamp(blocked_until, timezone.utc).isoformat(),
             )
-            if (
-                _allow_key_failover
-                and _key_failovers < MAX_KEY_FAILOVERS_PER_REQUEST
-                and len(tried_key_fingerprints) < len(self.api_keys)
-            ):
+            retried, result = retry_with_next_key(
+                "provider credits exhausted", credit_failure_seen=True
+            )
+            if retried:
                 LOGGER.info(
                     "Solana Tracker response reported exhausted credits; "
-                    "switching to next distinct configured key endpoint=%s "
-                    "switch=%s/%s",
-                    endpoint, _key_failovers + 1,
-                    MAX_KEY_FAILOVERS_PER_REQUEST,
+                    "switching to next distinct configured key endpoint=%s",
+                    endpoint,
                 )
-                return self.get_json(
-                    path, params=params,
-                    _key_failovers=_key_failovers + 1,
-                    _credit_failure_seen=True,
-                    _tried_key_fingerprints=tuple(tried_key_fingerprints),
-                    _allow_key_failover=_allow_key_failover,
-                    _fixed_api_key=_fixed_api_key,
-                )
+                return result
             raise SolanaTrackerError(
                 "Solana Tracker credits were exhausted across the "
                 "configured key failover attempts.",
@@ -948,13 +983,29 @@ class SolanaTrackerClient:
                 key_failover_exhausted=True,
                 key_quota_exhausted=True,
             )
+        if _response_is_usable is not None and not _response_is_usable(payload):
+            self._record_endpoint_outcome(endpoint)
+            retried, result = retry_with_next_key("response contained no usable data")
+            if retried:
+                return result
+            raise SolanaTrackerError(
+                "Solana Tracker returned no usable data after trying the "
+                "configured API keys.",
+                http_status=response.status_code,
+                key_failover_exhausted=(
+                    len(tried_key_fingerprints) >= len(self.api_keys)
+                ),
+            )
         self._record_endpoint_outcome(endpoint)
         return payload
 
     def get_latest_tokens(self, page=1):
         if isinstance(page, bool) or not isinstance(page, int) or not 1 <= page <= 10:
             raise ValueError("Solana Tracker latest-token page must be from 1 to 10.")
-        payload = self.get_json("/tokens/latest", params={"page": page})
+        payload = self.get_json(
+            "/tokens/latest", params={"page": page},
+            _response_is_usable=lambda value: isinstance(value, list),
+        )
         if not isinstance(payload, list):
             raise SolanaTrackerError(
                 "Solana Tracker latest-token response was not a list."
@@ -964,7 +1015,10 @@ class SolanaTrackerClient:
     def get_token_info(self, token):
         if not isinstance(token, str) or not token:
             raise ValueError("Solana Tracker token address must be a non-empty string.")
-        payload = self.get_json(f"/tokens/{token}")
+        payload = self.get_json(
+            f"/tokens/{token}",
+            _response_is_usable=lambda value: isinstance(value, dict),
+        )
         if not isinstance(payload, dict):
             raise SolanaTrackerError(
                 "Solana Tracker token-info response was not an object."
@@ -993,7 +1047,31 @@ class SolanaTrackerClient:
                     "max_fees_total must be finite and non-negative."
                 )
             params["maxFeesTotal"] = max_fees_total
-        payload = self.get_json("/search", params=params)
+        def has_exact_mint_fee_data(value):
+            data = value.get("data") if isinstance(value, dict) else None
+            if not isinstance(data, list):
+                return False
+            matches = [
+                item for item in data
+                if isinstance(item, dict) and item.get("mint") == query.strip()
+            ]
+            if not matches:
+                return False
+            for item in matches:
+                fees = item.get("fees")
+                total = fees.get("total") if isinstance(fees, dict) else None
+                try:
+                    total = float(total)
+                except (TypeError, ValueError, OverflowError):
+                    return False
+                if not math.isfinite(total) or total < 0:
+                    return False
+            return True
+
+        payload = self.get_json(
+            "/search", params=params,
+            _response_is_usable=has_exact_mint_fee_data,
+        )
         if not isinstance(payload, dict) or not isinstance(
             payload.get("data"), list
         ):
@@ -1008,7 +1086,10 @@ class SolanaTrackerClient:
             raise ValueError("Solana Tracker token address must be non-empty.")
         if not isinstance(pool, str) or not pool:
             raise ValueError("Solana Tracker pool address must be non-empty.")
-        payload = self.get_json(f"/stats/{token}/{pool}")
+        payload = self.get_json(
+            f"/stats/{token}/{pool}",
+            _response_is_usable=lambda value: isinstance(value, dict),
+        )
         if not isinstance(payload, dict):
             raise SolanaTrackerError(
                 "Solana Tracker pool-stats response was not an object."

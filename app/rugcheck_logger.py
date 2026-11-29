@@ -258,8 +258,7 @@ def _persistable_error(error_info):
         return None, None
     allowed = {
         "http_status", "reason_phrase", "exception_type", "content_type",
-        "semantic_status", "validation_reason", "hostname", "attempt",
-        "provider_error",
+        "semantic_status", "validation_reason", "provider_error",
     }
     safe = {}
     for key, value in details.items():
@@ -272,14 +271,10 @@ def _persistable_error(error_info):
             if isinstance(value, str) and len(value) <= 300:
                 safe[key] = value
         elif key in {"reason_phrase", "exception_type", "content_type",
-                     "semantic_status", "validation_reason", "hostname"}:
+                     "semantic_status", "validation_reason"}:
             if isinstance(value, str) and len(value) <= 120 and re.fullmatch(
-                r"[A-Za-z0-9_.-]*" if key == "hostname"
-                else r"[A-Za-z0-9_./+ -]*", value
+                r"[A-Za-z0-9_./+ -]*", value
             ):
-                safe[key] = value
-        elif key == "attempt":
-            if isinstance(value, int) and not isinstance(value, bool):
                 safe[key] = value
     encoded = json.dumps(safe, ensure_ascii=True, separators=(",", ":"))
     return category, encoded[:512]
@@ -1269,15 +1264,40 @@ def pace_request(last_request_at):
     return time.monotonic()
 
 
-def fetch_report(client, mint, last_request_at, *, immediate=False):
+def fetch_report(
+    client, mint, last_request_at, *, immediate=False, force_refresh=False,
+):
     rate_limits = 0
     last_request_at = (
         time.monotonic() if immediate else pace_request(last_request_at)
     )
     try:
-        response = client.get(
-            RUGCHECK_URL.format(mint), headers=_request_headers()
-        )
+        request_kwargs = {"headers": _request_headers()}
+        if force_refresh:
+            request_kwargs["params"] = {"refresh": "true"}
+        response = client.get(RUGCHECK_URL.format(mint), **request_kwargs)
+        if (
+            not force_refresh
+            and response.status_code == 400
+            and _response_error_message(response) == "unable to generate report"
+        ):
+            LOGGER.warning(
+                "RugCheck report generation failed; trying one "
+                "refresh=true fallback mint=%s", mint,
+            )
+            last_request_at = (
+                time.monotonic() if immediate
+                else pace_request(last_request_at)
+            )
+            response = client.get(
+                RUGCHECK_URL.format(mint),
+                params={"refresh": "true"},
+                headers=_request_headers(),
+            )
+            LOGGER.info(
+                "RugCheck report refresh fallback completed mint=%s status=%s",
+                mint, response.status_code,
+            )
     except Exception as error:
         append_error()
         if isinstance(error, httpx.TimeoutException):

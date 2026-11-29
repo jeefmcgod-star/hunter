@@ -1732,6 +1732,7 @@ def _fetch_final_rugcheck_report(mint, *, immediate=False):
                 mint,
                 None if immediate else FINAL_RUGCHECK_LAST_REQUEST_AT,
                 immediate=immediate,
+                force_refresh=True,
             )
         (
             status, _values, succeeded, _rate_limits, last_request_at,
@@ -1756,9 +1757,9 @@ def _final_rugcheck_liquidity_check(mint, *, retry_attempt=False):
         ),
     }
     # The initial gate schedules this confirmation 15 seconds later. If the
-    # Both initial and 15-second confirmation gates get at most three total
-    # requests when RugCheck cannot return a usable report. Gate retries are
-    # immediate, with one HTTP request per attempt.
+    # Both initial and 15-second confirmation gates get at most three report
+    # attempts when RugCheck cannot return usable liquidity. Every request
+    # uses fetch_report's refresh=true mode.
     max_attempts = FINAL_RUGCHECK_CONFIRMATION_MAX_ATTEMPTS
     result = None
     error = None
@@ -1900,9 +1901,92 @@ def _final_rugcheck_liquidity_check(mint, *, retry_attempt=False):
     }
 
 
+def _fetch_initial_rugcheck_observation(connection, snapshot):
+    """Fetch fresh risk evidence, retrying three times without delay."""
+    global FINAL_RUGCHECK_LAST_REQUEST_AT
+
+    from app import rugcheck_logger
+
+    mint = snapshot.get("mint")
+    snapshot_id = snapshot.get("id")
+    if not isinstance(mint, str) or snapshot_id is None:
+        return None, {"attempts": 0, "reason": "snapshot_identity_missing"}
+
+    candidate = {
+        "mint": mint,
+        "snapshot_id": snapshot_id,
+        "ts": datetime.now(UTC).isoformat(),
+        "liquidity_usd": snapshot.get("liquidity_usd"),
+        "mcap": snapshot.get("market_cap_usd", snapshot.get("mcap")),
+        "known_pool_addresses": rugcheck_logger.known_pool_addresses_for_mint(
+            connection, mint
+        ),
+    }
+    last_status = None
+    last_error = None
+    with FINAL_RUGCHECK_REQUEST_LOCK:
+        with httpx.Client(timeout=20.0, follow_redirects=False) as client:
+            for attempt in range(1, FINAL_RUGCHECK_CONFIRMATION_MAX_ATTEMPTS + 1):
+                result = rugcheck_logger.fetch_report(
+                    client,
+                    mint,
+                    FINAL_RUGCHECK_LAST_REQUEST_AT,
+                    immediate=True,
+                    force_refresh=True,
+                )
+                (
+                    status, values, succeeded, _rate_limits, last_request_at,
+                    report, parse_status, error_info,
+                ) = result
+                FINAL_RUGCHECK_LAST_REQUEST_AT = last_request_at
+                last_status = status
+                last_error = error_info
+                if succeeded and isinstance(report, dict):
+                    observation = rugcheck_logger.make_check_row(
+                        candidate,
+                        status,
+                        values,
+                        report=report,
+                        report_parse_status=parse_status,
+                        error_info=error_info,
+                    )
+                    if (
+                        observation.get("report_semantic_status")
+                        in {"valid", "partial"}
+                        and observation.get("report_freshness_status")
+                        not in {"invalid", "future"}
+                    ):
+                        observation["_initial_gate_attempts"] = attempt
+                        LOGGER.info(
+                            "Initial RugCheck risk request succeeded mint=%s "
+                            "attempt=%s/%s refresh=true",
+                            mint, attempt,
+                            FINAL_RUGCHECK_CONFIRMATION_MAX_ATTEMPTS,
+                        )
+                        return observation, None
+                if attempt < FINAL_RUGCHECK_CONFIRMATION_MAX_ATTEMPTS:
+                    LOGGER.warning(
+                        "Initial RugCheck risk request returned no usable "
+                        "report; retrying immediately mint=%s attempt=%s/%s "
+                        "http_status=%s error_category=%s",
+                        mint,
+                        attempt,
+                        FINAL_RUGCHECK_CONFIRMATION_MAX_ATTEMPTS,
+                        status,
+                        error_info.get("category")
+                        if isinstance(error_info, dict) else None,
+                    )
+    return None, {
+        "attempts": FINAL_RUGCHECK_CONFIRMATION_MAX_ATTEMPTS,
+        "http_status": last_status,
+        "error": last_error,
+        "reason": "fresh_rugcheck_report_unavailable",
+    }
+
+
 def _rug_risk_gate(
     connection, snapshot, *, check_holder_concentration=True,
-    check_market_risk_scope=True,
+    check_market_risk_scope=True, refresh_report=False,
 ):
     """Reject missing/stale RugCheck evidence and blocking risks.
 
@@ -1918,7 +2002,14 @@ def _rug_risk_gate(
     )
     mint = snapshot.get("mint")
     row = None
-    if connection is not None and isinstance(mint, str) and as_of is not None:
+    fresh_failure = None
+    if refresh_report:
+        row, fresh_failure = _fetch_initial_rugcheck_observation(
+            connection, snapshot
+        )
+        if row is not None and isinstance(row, dict):
+            as_of = _profile_time(row.get("observed_at"))
+    elif connection is not None and isinstance(mint, str) and as_of is not None:
         row = connection.execute(
             """SELECT observed_at,http_status,report_parse_status,
                       report_semantic_status,rugged,danger_risk_count,
@@ -1933,6 +2024,7 @@ def _rug_risk_gate(
     if row is None:
         return {
             "status": "UNSUPPORTED",
+            "report_refresh": fresh_failure,
             "holder_concentration_gate": {
                 "status": "UNSUPPORTED",
                 "reason": "no_exact_mint_rugcheck_observation_as_of_decision",
@@ -2722,7 +2814,9 @@ def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
     checks["solana_tracker_activity_risk_gate"] = (
         _solana_tracker_activity_risk_gate(connection, snapshot)
     )
-    checks["rug_risk_gate"] = _rug_risk_gate(connection, snapshot)
+    checks["rug_risk_gate"] = _rug_risk_gate(
+        connection, snapshot, refresh_report=True
+    )
     checks["holder_concentration_gate"] = checks["rug_risk_gate"].get(
         "holder_concentration_gate",
         {
