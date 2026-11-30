@@ -77,11 +77,11 @@ CALLOUT_OUTCOME_MAX_GAP_MINUTES = 75
 CALLOUT_HIGH_VOLUME_TO_MARKET_CAP_PREFERENCE = 1.7
 CALLOUT_FEE_MAX_AGE = timedelta(hours=25)
 CALLOUT_SECURITY_MAX_AGE = timedelta(minutes=2)
-FINAL_RUGCHECK_RETRY_FLOOR_USD = 8000.0
+FINAL_RUGCHECK_RETRY_FLOOR_USD = 6500.0
 FINAL_RUGCHECK_RETRY_PASS_USD = 12000.0
 FINAL_RUGCHECK_RETRY_DELAY_SECONDS = 15
 FINAL_RUGCHECK_CONFIRMATION_MAX_ATTEMPTS = 3
-SOLANA_TRACKER_MIN_LIQUIDITY_USD = 11000.0
+SOLANA_TRACKER_MIN_LIQUIDITY_USD = 10500.0
 FINAL_RUGCHECK_REQUEST_LOCK = threading.Lock()
 FINAL_RUGCHECK_LAST_REQUEST_AT = None
 CALLOUT_HOLDER_CONCENTRATION_LIMITS_PCT = {
@@ -2836,11 +2836,10 @@ def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
         in {"PASS", "NOT_CONFIGURED"}
         and checks["frozen_rule"]["status"] == "PASS"
         and checks["solana_tracker_exact_pool_liquidity_gate"]["status"] == "PASS"
-        # Activity-risk flags are useful when Solana Tracker returns a valid
-        # observation, but missing, malformed, or stale activity data is
-        # non-blocking; continue evaluating the configured metric gates.
+        # Activity-risk screening was removed as an eligibility rule; the
+        # retained NOT_CONFIGURED status must therefore remain non-blocking.
         and checks["solana_tracker_activity_risk_gate"]["status"]
-        in {"PASS", "UNSUPPORTED"}
+        in {"PASS", "UNSUPPORTED", "NOT_CONFIGURED"}
         and checks["rug_risk_gate"]["status"] == "PASS"
         and _holder_concentration_gate_allows_callout(holder_gate)
     )
