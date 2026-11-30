@@ -52,12 +52,8 @@ CHECK_INTERVAL_SECONDS = 1
 REQUEST_INTERVAL_SECONDS = 3
 MAX_MINTS_PER_PASS = 6
 MAX_MIGRATIONS_PER_PASS = 1
-MIGRATION_HTTP_400_MAX_ATTEMPTS = 3
-MIGRATION_HTTP_400_RETRY_BASE_SECONDS = 0
-MIGRATION_HTTP_400_RETRY_MAX_SECONDS = 0
-MIGRATION_REPORT_MAX_ATTEMPTS = 3
-MIGRATION_REPORT_RETRY_BASE_SECONDS = 0
-MIGRATION_REPORT_RETRY_MAX_SECONDS = 0
+# Maximum report requests for one migration mint and for each callout gate.
+MIGRATION_MAX_ATTEMPTS = 5
 RECENT_SNAPSHOT_WINDOW = timedelta(minutes=3)
 HEADERS = {"Accept": "application/json"}
 _SCHEMA_READY_PATHS = set()
@@ -1398,43 +1394,14 @@ def _migration_holder_retry(
     status, succeeded, attempt_count, *, report_parse_status=None,
     error_info=None,
 ):
-    """Retry transient or incomplete migration reports with a bounded backoff."""
+    """Retry a migration report up to the five-request limit."""
     if succeeded:
         return False, None
-    error_info = error_info if isinstance(error_info, dict) else {}
-    category = error_info.get("category")
-    retryable = (
-        status == 400
-        or status == 429
-        or status is None
-        or isinstance(status, int) and status >= 500
-        or category in {"timeout", "connection_error", "transport_error",
-                        "request_exception", "rate_limited"}
-        or report_parse_status in {"invalid_json", "not_received"}
-        # RugCheck can return a valid report before holder indexing completes.
-        or status == 200 and report_parse_status == "valid"
-        and category not in {"identity_invalid", "invalid_payload",
-                             "normalization_error"}
+    if int(attempt_count) >= MIGRATION_MAX_ATTEMPTS:
+        return True, None
+    return False, stage_retry_at(
+        attempt_count, base_seconds=0, maximum_seconds=0
     )
-    max_attempts = (
-        MIGRATION_HTTP_400_MAX_ATTEMPTS if status == 400
-        else MIGRATION_REPORT_MAX_ATTEMPTS
-    )
-    if retryable and attempt_count < max_attempts:
-        base = (
-            MIGRATION_HTTP_400_RETRY_BASE_SECONDS if status == 400
-            else MIGRATION_REPORT_RETRY_BASE_SECONDS
-        )
-        maximum = (
-            MIGRATION_HTTP_400_RETRY_MAX_SECONDS if status == 400
-            else MIGRATION_REPORT_RETRY_MAX_SECONDS
-        )
-        return False, stage_retry_at(
-            attempt_count,
-            base_seconds=base,
-            maximum_seconds=maximum,
-        )
-    return True, None
 
 
 def make_check_row(
@@ -1640,8 +1607,8 @@ def persist_rugcheck_observation(connection, check_row):
                     ) else
                     check_row["migration_holder_next_attempt_at"],
                     None if holder_data_available else (
-                        "RugCheck holder request budget exhausted; security data "
-                        "remains unknown."
+                        "RugCheck report unavailable or incomplete after five "
+                        "requests."
                         if check_row.get("migration_holder_attempts_exhausted")
                         else check_row.get("error_details")
                         or f"rugcheck_report_{check_row.get('report_parse_status', 'unavailable')}_or_no_holder_count"
@@ -1817,7 +1784,10 @@ def run_forever():
                             report_parse_status,
                             error_info,
                         ) = fetch_report(
-                            client, candidate["mint"], last_request_at
+                            client,
+                            candidate["mint"],
+                            last_request_at,
+                            force_refresh=bool(migration_event_id),
                         )
                         rate_limits += mint_429s
                         check_row = None
@@ -1863,7 +1833,10 @@ def run_forever():
                                 check_row[
                                     "migration_holder_next_attempt_at"
                                 ] = retry_at
-                                if attempts_exhausted or not retry_at:
+                                if (
+                                    attempts_exhausted or not retry_at
+                                    or attempt_count >= MIGRATION_MAX_ATTEMPTS
+                                ):
                                     break
                                 LOGGER.warning(
                                     "RugCheck migration report unavailable; "
@@ -1872,7 +1845,7 @@ def run_forever():
                                     candidate["mint"],
                                     migration_event_id,
                                     attempt_count,
-                                    MIGRATION_HTTP_400_MAX_ATTEMPTS,
+                                    MIGRATION_MAX_ATTEMPTS,
                                     status,
                                 )
                                 record_stage_request(

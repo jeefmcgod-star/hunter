@@ -29,8 +29,10 @@ DEFAULT_MONTHLY_REQUEST_BUDGET_PER_KEY = 2_500
 DEFAULT_REQUEST_INTERVAL_SECONDS = 1.0
 DEFAULT_429_COOLDOWN_SECONDS = 1.0
 MAX_RETRY_AFTER_SECONDS = 24 * 60 * 60
-# A request may try each distinct configured key once. It ends on the first
-# usable response or after every configured key has failed.
+MAX_KEY_FAILOVERS_PER_REQUEST = 1
+MAX_KEY_ATTEMPTS_PER_REQUEST = 1 + MAX_KEY_FAILOVERS_PER_REQUEST
+# A request may try one alternate configured key. It ends on the first usable
+# response or after its two-attempt limit.
 FORBIDDEN_KEY_QUARANTINE_SECONDS = 24 * 60 * 60
 _USAGE_SCHEMA_READY = set()
 LOGGER = logging.getLogger(__name__)
@@ -741,6 +743,7 @@ class SolanaTrackerClient:
             if (
                 not _allow_key_failover
                 or _fixed_api_key is not None
+                or _key_failovers >= MAX_KEY_FAILOVERS_PER_REQUEST
                 or len(tried_key_fingerprints) >= len(self.api_keys)
             ):
                 return False, None
@@ -749,7 +752,8 @@ class SolanaTrackerClient:
                 "endpoint=%s key_fingerprint=%s tried=%s/%s reason=%s",
                 endpoint,
                 hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16],
-                len(tried_key_fingerprints), len(self.api_keys), reason,
+                len(tried_key_fingerprints), MAX_KEY_ATTEMPTS_PER_REQUEST,
+                reason,
             )
             return True, self.get_json(
                 path,
@@ -789,7 +793,8 @@ class SolanaTrackerClient:
                 "Solana Tracker request failed across configured API keys "
                 f"({type(error).__name__}).",
                 key_failover_exhausted=(
-                    len(tried_key_fingerprints) >= len(self.api_keys)
+                    _key_failovers >= MAX_KEY_FAILOVERS_PER_REQUEST
+                    or len(tried_key_fingerprints) >= len(self.api_keys)
                 ),
             ) from None
 
@@ -815,7 +820,8 @@ class SolanaTrackerClient:
                 http_status=429,
                 retry_after_seconds=retry_after,
                 key_failover_exhausted=(
-                    len(tried_key_fingerprints) >= len(self.api_keys)
+                    _key_failovers >= MAX_KEY_FAILOVERS_PER_REQUEST
+                    or len(tried_key_fingerprints) >= len(self.api_keys)
                 ),
             )
         if not 200 <= response.status_code < 300:
@@ -915,7 +921,8 @@ class SolanaTrackerClient:
                 provider_blocked=response.status_code == 403,
                 provider_message=provider_message,
                 key_failover_exhausted=(
-                    len(tried_key_fingerprints) >= len(self.api_keys)
+                    _key_failovers >= MAX_KEY_FAILOVERS_PER_REQUEST
+                    or len(tried_key_fingerprints) >= len(self.api_keys)
                 ),
             )
         if len(response.content) > self.max_response_bytes:
@@ -929,7 +936,8 @@ class SolanaTrackerClient:
                 "API keys.",
                 http_status=response.status_code,
                 key_failover_exhausted=(
-                    len(tried_key_fingerprints) >= len(self.api_keys)
+                    _key_failovers >= MAX_KEY_FAILOVERS_PER_REQUEST
+                    or len(tried_key_fingerprints) >= len(self.api_keys)
                 ),
             )
         try:
@@ -944,7 +952,8 @@ class SolanaTrackerClient:
                 "API keys.",
                 http_status=response.status_code,
                 key_failover_exhausted=(
-                    len(tried_key_fingerprints) >= len(self.api_keys)
+                    _key_failovers >= MAX_KEY_FAILOVERS_PER_REQUEST
+                    or len(tried_key_fingerprints) >= len(self.api_keys)
                 ),
             ) from None
         if _credit_exhaustion_message(payload):
@@ -993,7 +1002,8 @@ class SolanaTrackerClient:
                 "configured API keys.",
                 http_status=response.status_code,
                 key_failover_exhausted=(
-                    len(tried_key_fingerprints) >= len(self.api_keys)
+                    _key_failovers >= MAX_KEY_FAILOVERS_PER_REQUEST
+                    or len(tried_key_fingerprints) >= len(self.api_keys)
                 ),
             )
         self._record_endpoint_outcome(endpoint)

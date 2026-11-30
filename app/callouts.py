@@ -77,11 +77,10 @@ CALLOUT_OUTCOME_MAX_GAP_MINUTES = 75
 CALLOUT_HIGH_VOLUME_TO_MARKET_CAP_PREFERENCE = 1.7
 CALLOUT_FEE_MAX_AGE = timedelta(hours=25)
 CALLOUT_SECURITY_MAX_AGE = timedelta(minutes=2)
-FINAL_RUGCHECK_RETRY_FLOOR_USD = 7000.0
-FINAL_RUGCHECK_RETRY_PASS_USD = 6000.0
+FINAL_RUGCHECK_RETRY_FLOOR_USD = 9000.0
+FINAL_RUGCHECK_RETRY_PASS_USD = 10500.0
 FINAL_RUGCHECK_RETRY_DELAY_SECONDS = 15
-FINAL_RUGCHECK_CONFIRMATION_MAX_ATTEMPTS = 3
-FINAL_RUGCHECK_INSTANT_PASS_USD = 20000.0
+FINAL_RUGCHECK_CONFIRMATION_MAX_ATTEMPTS = 5
 SOLANA_TRACKER_MIN_LIQUIDITY_USD = 11000.0
 FINAL_RUGCHECK_REQUEST_LOCK = threading.Lock()
 FINAL_RUGCHECK_LAST_REQUEST_AT = None
@@ -1750,7 +1749,7 @@ def _fetch_final_rugcheck_report(mint, *, immediate=False):
 
 def _final_rugcheck_liquidity_check(mint, *, retry_attempt=False):
     required_liquidity = {
-        "operator": ">" if retry_attempt else ">=",
+        "operator": ">=",
         "value_usd": (
             FINAL_RUGCHECK_RETRY_PASS_USD if retry_attempt
             else FINAL_RUGCHECK_RETRY_FLOOR_USD
@@ -1851,21 +1850,6 @@ def _final_rugcheck_liquidity_check(mint, *, retry_attempt=False):
             "required": required_liquidity,
         }
 
-    if not retry_attempt and total_liquidity > FINAL_RUGCHECK_INSTANT_PASS_USD:
-        return {
-            "status": "PASS",
-            "action": "allow",
-            "reason": "initial_rugcheck_liquidity_above_instant_threshold",
-            "http_status": result.get("http_status"),
-            "observed_value_usd": total_liquidity,
-            "attempts": attempt + 1,
-            "source": "totalMarketLiquidity",
-            "required": {
-                "operator": ">",
-                "value_usd": FINAL_RUGCHECK_INSTANT_PASS_USD,
-            },
-        }
-
     if not retry_attempt:
         return {
             "status": "RETRY",
@@ -1877,25 +1861,25 @@ def _final_rugcheck_liquidity_check(mint, *, retry_attempt=False):
             "source": "totalMarketLiquidity",
             "retry_after_seconds": FINAL_RUGCHECK_RETRY_DELAY_SECONDS,
             "required_on_retry": {
-                "operator": ">",
+                "operator": ">=",
                 "value_usd": FINAL_RUGCHECK_RETRY_PASS_USD,
             },
         }
 
-    passed = total_liquidity > FINAL_RUGCHECK_RETRY_PASS_USD
+    passed = total_liquidity >= FINAL_RUGCHECK_RETRY_PASS_USD
     return {
         "status": "PASS" if passed else "FAIL",
         "action": "allow" if passed else "block",
         "reason": (
-            "final_rugcheck_retry_liquidity_above_threshold"
-            if passed else "final_rugcheck_retry_liquidity_not_above_threshold"
+            "final_rugcheck_retry_liquidity_at_or_above_threshold"
+            if passed else "final_rugcheck_retry_liquidity_below_threshold"
         ),
         "http_status": result.get("http_status"),
         "observed_value_usd": total_liquidity,
         "attempts": attempt + 1,
         "source": "totalMarketLiquidity",
         "required": {
-            "operator": ">",
+            "operator": ">=",
             "value_usd": FINAL_RUGCHECK_RETRY_PASS_USD,
         },
     }
@@ -4265,6 +4249,11 @@ def scan_new_snapshots(*, historical_snapshot_id=None):
                     persist_timing_pass,
                     component="callout_scan",
                 )
+                # This is the final eligibility gate: exact-pair, fee,
+                # profile, frozen-rule, activity, RugCheck risk, and timing
+                # checks have all passed before the initial liquidity read.
+                # A passing initial read only schedules confirmation; neither
+                # read can create a callout until both liquidity checks pass.
                 final_rugcheck_check = _final_rugcheck_liquidity_check(
                     snapshot["mint"],
                     retry_attempt=(
@@ -4757,31 +4746,6 @@ def _callout_has_confirmed_rugcheck_liquidity(connection, callout):
         return False
     initial = checks.get("final_rugcheck_liquidity_initial")
     confirmation = checks.get("final_rugcheck_liquidity")
-    # A single observation above the instant-pass threshold is already a
-    # complete RugCheck liquidity confirmation; it does not need a second
-    # delayed sample. The historical callout path may persist this only in
-    # final_rugcheck_liquidity, without an initial/confirmation pair.
-    instant_value = (
-        _number(confirmation.get("observed_value_usd"))
-        if isinstance(confirmation, dict) else None
-    )
-    instant_required = (
-        confirmation.get("required")
-        if isinstance(confirmation, dict) else None
-    )
-    if (
-        isinstance(confirmation, dict)
-        and confirmation.get("status") == "PASS"
-        and confirmation.get("reason")
-        == "initial_rugcheck_liquidity_above_instant_threshold"
-        and instant_value is not None
-        and instant_value > FINAL_RUGCHECK_INSTANT_PASS_USD
-        and isinstance(instant_required, dict)
-        and instant_required.get("operator") == ">"
-        and _number(instant_required.get("value_usd"))
-        == FINAL_RUGCHECK_INSTANT_PASS_USD
-    ):
-        return True
     initial_liquidity = (
         _number(initial.get("observed_value_usd"))
         if isinstance(initial, dict) else None
@@ -4798,7 +4762,7 @@ def _callout_has_confirmed_rugcheck_liquidity(connection, callout):
         and isinstance(confirmation, dict)
         and confirmation.get("status") == "PASS"
         and confirmed_liquidity is not None
-        and confirmed_liquidity > FINAL_RUGCHECK_RETRY_PASS_USD
+        and confirmed_liquidity >= FINAL_RUGCHECK_RETRY_PASS_USD
     )
 
 
