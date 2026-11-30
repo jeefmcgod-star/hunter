@@ -53,7 +53,7 @@ REQUEST_INTERVAL_SECONDS = 3
 MAX_MINTS_PER_PASS = 6
 MAX_MIGRATIONS_PER_PASS = 1
 # Maximum report requests for one migration mint and for each callout gate.
-MIGRATION_MAX_ATTEMPTS = 5
+MIGRATION_MAX_ATTEMPTS = 3
 RECENT_SNAPSHOT_WINDOW = timedelta(minutes=3)
 HEADERS = {"Accept": "application/json"}
 _SCHEMA_READY_PATHS = set()
@@ -621,10 +621,6 @@ def select_migration_candidates(connection, now=None, limit=MAX_MINTS_PER_PASS):
     """Prioritize RugCheck on received migrations, independent of pool rules."""
     now = now or utc_now()
     now_text = now.isoformat()
-    # Keep a valid migration report reusable for the same two-minute window
-    # enforced by the callout RugCheck gate. This prevents the old 60-second
-    # refresh loop from issuing duplicate reports while enrichment is pending.
-    stale_before = (now - timedelta(minutes=2)).isoformat()
     rows = connection.execute(
         """SELECT j.event_id,j.mint,j.event_received_at,
                   j.holder_attempt_count,
@@ -657,17 +653,7 @@ def select_migration_candidates(connection, now=None, limit=MAX_MINTS_PER_PASS):
              )
              AND (j.holder_next_attempt_at IS NULL
                   OR datetime(j.holder_next_attempt_at)<=datetime(?))
-             AND (
-                 j.holder_status='pending'
-                 OR NOT EXISTS (
-                     SELECT 1
-                     FROM security_observations security
-                     WHERE security.mint=j.mint
-                       AND datetime(security.observed_at)>datetime(?)
-                       AND security.report_parse_status='valid'
-                       AND security.report_semantic_status IN ('valid','partial')
-                 )
-             )
+             AND j.holder_status='pending'
            -- Give migrations without a RugCheck attempt the next provider
            -- slot, newest first. The worker reselects after each request so
            -- fresh events do not wait behind a batch of older queue entries.
@@ -691,7 +677,7 @@ def select_migration_candidates(connection, now=None, limit=MAX_MINTS_PER_PASS):
                   THEN datetime(j.holder_next_attempt_at) END,
              datetime(j.event_received_at),j.event_id
            LIMIT ?""",
-        (now_text, stale_before, max(1, int(limit))),
+            (now_text, max(1, int(limit))),
     ).fetchall()
     candidates = []
     for row in rows:
@@ -1700,215 +1686,100 @@ def pending_count(connection, conditions, minimum_interval_minutes=10):
 
 
 def run_forever():
-    conditions = None
+    """Fetch one startup report per migration; callouts own later checks.
+
+    Ordinary scans and refreshes of already completed migration reports are
+    disabled. An unavailable startup report gets at most three immediate
+    requests, then the migration is marked failed without another retry.
+    """
     connection = None
     last_request_at = None
-    minimum_interval_minutes = load_security_observation_interval()
     try:
         with httpx.Client(timeout=20.0, follow_redirects=False) as client:
             while True:
                 pass_started = time.monotonic()
-                checked = 0
-                failed = 0
-                rate_limits = 0
                 try:
-                    # Refresh each pass so the volume threshold changes at
-                    # the configured IST window boundaries without restart.
-                    conditions = load_rule()["conditions"]
                     if connection is None:
                         connection = open_database()
-                    migration_candidates = select_migration_candidates(
+                    candidates = select_migration_candidates(
                         connection, utc_now(), MAX_MIGRATIONS_PER_PASS
                     )
-                    migration_mints = {
-                        candidate["mint"] for candidate in migration_candidates
-                    }
-                    now_text = utc_now().isoformat()
-                    migration_mints = {
-                        row[0] for row in connection.execute(
-                            """SELECT DISTINCT mint
-                            FROM migration_enrichment_jobs
-                            WHERE event_id NOT LIKE 'pre:%'"""
-                        )
-                    }
-                    ordinary_candidates = select_candidates(
-                        connection, conditions, minimum_interval_minutes
-                    )
-                    # Keep migration stages event-driven under load: while a
-                    # migration is due, spend this pass on it alone, then
-                    # reselect immediately so a newly received migration can
-                    # jump ahead of older queued work. Ordinary refreshes run
-                    # as soon as the migration queue is clear.
-                    candidates = migration_candidates or [
-                        candidate for candidate in ordinary_candidates
-                        if candidate["mint"] not in migration_mints
-                    ][:MAX_MINTS_PER_PASS]
                     for candidate in candidates:
+                        mint = candidate["mint"]
+                        event_id = candidate["migration_enrichment_event_id"]
+                        attempt_count = int(
+                            candidate.get("holder_attempt_count") or 0
+                        )
                         request_started_at = utc_now().isoformat()
-                        migration_event_id = candidate.get(
-                            "migration_enrichment_event_id"
-                        )
-                        if migration_event_id:
-                            record_stage_request(
-                                connection, candidate["mint"], "holder",
-                                request_started_at,
-                                event_id=migration_event_id,
-                            )
-                            try:
-                                event_received = datetime.fromisoformat(
-                                    candidate["event_received_at"].replace(
-                                        "Z", "+00:00"
-                                    )
-                                )
-                                queue_wait_seconds = max(
-                                    0.0,
-                                    (utc_now() - event_received).total_seconds(),
-                                )
-                            except (AttributeError, TypeError, ValueError):
-                                queue_wait_seconds = None
-                            LOGGER.info(
-                                "Migration holder request started provider=rugcheck "
-                                "mint=%s event_id=%s attempt=%s queue_wait_seconds=%s",
-                                candidate["mint"], migration_event_id,
-                                int(candidate.get("holder_attempt_count") or 0) + 1,
-                                (f"{queue_wait_seconds:.3f}"
-                                 if queue_wait_seconds is not None else "unknown"),
-                            )
-                        (
-                            status,
-                            values,
-                            succeeded,
-                            mint_429s,
-                            last_request_at,
-                            report,
-                            report_parse_status,
-                            error_info,
-                        ) = fetch_report(
-                            client,
-                            candidate["mint"],
-                            last_request_at,
-                            force_refresh=bool(migration_event_id),
-                        )
-                        rate_limits += mint_429s
                         check_row = None
-                        if migration_event_id:
-                            attempt_count = int(
-                                candidate.get("holder_attempt_count") or 0
-                            ) + 1
-                            while True:
-                                check_row = make_check_row(
-                                    candidate,
-                                    status,
-                                    values,
-                                    report,
-                                    report_parse_status,
-                                    error_info,
-                                )
-                                check_row["migration_enrichment_event_id"] = (
-                                    migration_event_id
-                                )
-                                check_row[
-                                    "migration_holder_request_started_at"
-                                ] = request_started_at
-                                check_row["migration_holder_success"] = int(
-                                    check_row.get("total_holders") is not None
-                                    and check_row.get("report_semantic_status")
-                                    in {"valid", "partial"}
-                                    and check_row.get("report_freshness_status")
-                                    not in {"invalid", "future"}
-                                )
-                                (
-                                    attempts_exhausted,
-                                    retry_at,
-                                ) = _migration_holder_retry(
-                                    status,
-                                    bool(check_row["migration_holder_success"]),
-                                    attempt_count,
-                                    report_parse_status=report_parse_status,
-                                    error_info=error_info,
-                                )
-                                check_row[
-                                    "migration_holder_attempts_exhausted"
-                                ] = int(attempts_exhausted)
-                                check_row[
-                                    "migration_holder_next_attempt_at"
-                                ] = retry_at
-                                if (
-                                    attempts_exhausted or not retry_at
-                                    or attempt_count >= MIGRATION_MAX_ATTEMPTS
-                                ):
-                                    break
-                                LOGGER.warning(
-                                    "RugCheck migration report unavailable; "
-                                    "retrying immediately mint=%s event_id=%s "
-                                    "attempt=%s/%s status=%s",
-                                    candidate["mint"],
-                                    migration_event_id,
-                                    attempt_count,
-                                    MIGRATION_MAX_ATTEMPTS,
-                                    status,
-                                )
-                                record_stage_request(
-                                    connection,
-                                    candidate["mint"],
-                                    "holder",
-                                    event_id=migration_event_id,
-                                )
-                                attempt_count += 1
-                                request_started_at = utc_now().isoformat()
-                                (
-                                    status,
-                                    values,
-                                    succeeded,
-                                    mint_429s,
-                                    last_request_at,
-                                    report,
-                                    report_parse_status,
-                                    error_info,
-                                ) = fetch_report(
-                                    client,
-                                    candidate["mint"],
-                                    None,
-                                    immediate=True,
-                                )
-                                rate_limits += mint_429s
-                        else:
-                            check_row = make_check_row(
-                                candidate,
-                                status,
-                                values,
-                                report,
-                                report_parse_status,
-                                error_info,
+                        for attempt in range(
+                            attempt_count + 1,
+                            MIGRATION_MAX_ATTEMPTS + 1,
+                        ):
+                            record_stage_request(
+                                connection, mint, "holder",
+                                request_started_at, event_id=event_id,
                             )
-                        if not succeeded:
-                            failed += 1
-                        persist_rugcheck_observation(connection, check_row)
-                        checked += 1
+                            LOGGER.info(
+                                "Migration startup RugCheck request mint=%s "
+                                "attempt=%s/%s",
+                                mint, attempt, MIGRATION_MAX_ATTEMPTS,
+                            )
+                            (
+                                status, values, succeeded, _rate_limits,
+                                last_request_at, report, parse_status,
+                                error_info,
+                            ) = fetch_report(
+                                client,
+                                mint,
+                                last_request_at,
+                                immediate=(attempt > 1),
+                                force_refresh=True,
+                            )
+                            check_row = make_check_row(
+                                candidate, status, values, report,
+                                parse_status, error_info,
+                            )
+                            holder_data_available = bool(
+                                check_row.get("total_holders") is not None
+                                and check_row.get("report_semantic_status")
+                                in {"valid", "partial"}
+                                and check_row.get("report_freshness_status")
+                                not in {"invalid", "future"}
+                            )
+                            if holder_data_available:
+                                break
+                            if attempt < MIGRATION_MAX_ATTEMPTS:
+                                LOGGER.warning(
+                                    "Startup RugCheck data unavailable; "
+                                    "retrying immediately mint=%s attempt=%s/%s",
+                                    mint, attempt, MIGRATION_MAX_ATTEMPTS,
+                                )
+                                request_started_at = utc_now().isoformat()
 
-                    pending = pending_count(
-                        connection,
-                        conditions,
-                        minimum_interval_minutes,
-                    )
-                    print(
-                        f"checked={checked}, failed={failed}, "
-                        f"429s={rate_limits}, pending={pending}",
-                        flush=True,
-                    )
-                    remaining = CHECK_INTERVAL_SECONDS - (
-                        time.monotonic() - pass_started
-                    )
-                    if remaining > 0:
-                        time.sleep(remaining)
+                        if check_row is None:
+                            continue
+                        check_row.update({
+                            "migration_enrichment_event_id": event_id,
+                            "migration_holder_request_started_at": request_started_at,
+                            "migration_holder_success": int(
+                                holder_data_available
+                            ),
+                            "migration_holder_attempts_exhausted": int(
+                                not holder_data_available
+                            ),
+                            "migration_holder_next_attempt_at": None,
+                        })
+                        persist_rugcheck_observation(connection, check_row)
+                    elapsed = time.monotonic() - pass_started
+                    if elapsed < CHECK_INTERVAL_SECONDS:
+                        time.sleep(CHECK_INTERVAL_SECONDS - elapsed)
                 except KeyboardInterrupt:
                     raise
                 except Exception:
                     append_error()
-                    print(
-                        f"checked={checked}, failed={failed}, "
-                        f"429s={rate_limits}, pending=n/a",
-                        flush=True,
+                    LOGGER.exception(
+                        "RugCheck startup migration worker pass failed."
                     )
                     if connection is not None:
                         try:

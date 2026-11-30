@@ -127,7 +127,7 @@ class RugCheckValidityTests(unittest.TestCase):
             ["migrated-mint"],
         )
 
-    def test_stale_complete_migration_holder_evidence_is_reselected(self):
+    def test_complete_migration_holder_evidence_is_not_refreshed(self):
         now = datetime.now(timezone.utc)
         mint = "stale-migration-mint"
         event_id = "stale-migration-event"
@@ -158,10 +158,7 @@ class RugCheckValidityTests(unittest.TestCase):
         candidates = rugcheck_logger.select_migration_candidates(
             self.connection, now, limit=6
         )
-        self.assertEqual(
-            [candidate["mint"] for candidate in candidates],
-            [mint],
-        )
+        self.assertEqual(candidates, [])
 
     def test_failed_migration_rugcheck_is_terminal_without_retry(self):
         mint = "rugcheck-single-attempt-mint"

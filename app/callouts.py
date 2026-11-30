@@ -77,10 +77,10 @@ CALLOUT_OUTCOME_MAX_GAP_MINUTES = 75
 CALLOUT_HIGH_VOLUME_TO_MARKET_CAP_PREFERENCE = 1.7
 CALLOUT_FEE_MAX_AGE = timedelta(hours=25)
 CALLOUT_SECURITY_MAX_AGE = timedelta(minutes=2)
-FINAL_RUGCHECK_RETRY_FLOOR_USD = 9000.0
-FINAL_RUGCHECK_RETRY_PASS_USD = 10500.0
+FINAL_RUGCHECK_RETRY_FLOOR_USD = 8000.0
+FINAL_RUGCHECK_RETRY_PASS_USD = 12000.0
 FINAL_RUGCHECK_RETRY_DELAY_SECONDS = 15
-FINAL_RUGCHECK_CONFIRMATION_MAX_ATTEMPTS = 5
+FINAL_RUGCHECK_CONFIRMATION_MAX_ATTEMPTS = 3
 SOLANA_TRACKER_MIN_LIQUIDITY_USD = 11000.0
 FINAL_RUGCHECK_REQUEST_LOCK = threading.Lock()
 FINAL_RUGCHECK_LAST_REQUEST_AT = None
@@ -1981,9 +1981,7 @@ def _rug_risk_gate(
     A sole Missing metadata finding and incomplete holder coverage remain
     non-blocking; known concentration violations still fail.
     """
-    as_of = _profile_time(
-        snapshot.get("eligibility_as_of", snapshot.get("ts"))
-    )
+    as_of = _profile_time(snapshot.get("eligibility_as_of")) or datetime.now(UTC)
     mint = snapshot.get("mint")
     row = None
     fresh_failure = None
@@ -2618,6 +2616,7 @@ def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
         },
     }
     mint = snapshot.get("mint")
+    previous_checks = {}
     if connection is not None and snapshot.get("id") is not None:
         previous_decision = connection.execute(
             "SELECT checks_json FROM callout_eligibility_decisions "
@@ -2628,6 +2627,8 @@ def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
             _decoded_json(previous_decision["checks_json"])
             if previous_decision is not None else {}
         )
+        if not isinstance(previous_checks, dict):
+            previous_checks = {}
         previous_final_liquidity = (
             previous_checks.get("final_rugcheck_liquidity")
             if isinstance(previous_checks, dict) else None
@@ -2742,9 +2743,11 @@ def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
         snapshot.get("mint"),
         snapshot.get("eligibility_as_of", snapshot.get("ts")),
     )
-    checks["x_account_attention_gate"] = _x_account_attention_gate(
-        token_profile, snapshot.get("mint")
-    )
+    # X post activity is recorded as context but is not an eligibility gate.
+    checks["x_account_attention_gate"] = {
+        "status": "NOT_CONFIGURED",
+        "reason": "x_post_rule_removed",
+    }
     authority_evidence = _authority_resolution(
         connection,
         snapshot.get("mint"),
@@ -2795,12 +2798,25 @@ def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
     checks["solana_tracker_exact_pool_liquidity_gate"] = (
         _solana_tracker_exact_pool_liquidity_gate(snapshot)
     )
-    checks["solana_tracker_activity_risk_gate"] = (
-        _solana_tracker_activity_risk_gate(connection, snapshot)
-    )
-    checks["rug_risk_gate"] = _rug_risk_gate(
-        connection, snapshot, refresh_report=True
-    )
+    # Solana Tracker activity risk is recorded by the provider but does not
+    # block eligibility.
+    checks["solana_tracker_activity_risk_gate"] = {
+        "status": "NOT_CONFIGURED",
+        "reason": "solana_tracker_activity_risk_rule_removed",
+    }
+    previous_rug_risk_gate = previous_checks.get("rug_risk_gate")
+    if (
+        isinstance(previous_rug_risk_gate, dict)
+        and previous_rug_risk_gate.get("status") in {"PASS", "FAIL"}
+    ):
+        # Rechecks for the delayed liquidity confirmation reuse the one
+        # startup risk report; only the two liquidity gates may call RugCheck
+        # again for this mint.
+        checks["rug_risk_gate"] = previous_rug_risk_gate
+    else:
+        checks["rug_risk_gate"] = _rug_risk_gate(
+            connection, snapshot, refresh_report=False
+        )
     checks["holder_concentration_gate"] = checks["rug_risk_gate"].get(
         "holder_concentration_gate",
         {
