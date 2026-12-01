@@ -1144,6 +1144,21 @@ def initialize_pumpportal_schema(connection):
         );
         CREATE INDEX IF NOT EXISTS idx_callout_thesis_jobs_due
             ON callout_thesis_jobs(status,next_attempt_at,callout_id);
+        CREATE TABLE IF NOT EXISTS test_only_callout_thesis_jobs (
+            callout_id INTEGER PRIMARY KEY,
+            status TEXT NOT NULL DEFAULT 'queued',
+            attempts INTEGER NOT NULL DEFAULT 0,
+            recovery_count INTEGER NOT NULL DEFAULT 0,
+            next_attempt_at TEXT,
+            lease_until TEXT,
+            result_json TEXT,
+            last_error TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            FOREIGN KEY (callout_id) REFERENCES test_only_callouts(id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_test_only_callout_thesis_jobs_due
+            ON test_only_callout_thesis_jobs(status,next_attempt_at,callout_id);
         CREATE INDEX IF NOT EXISTS idx_callout_timing_holds_due
             ON callout_timing_holds(next_observation_at);
         CREATE TABLE IF NOT EXISTS pumpportal_connection_events (
@@ -1360,6 +1375,7 @@ def initialize_callout_schema(connection):
             discord_channel_id TEXT,
             discord_message_id TEXT,
             discord_sent_at TEXT,
+            thesis_message_updated INTEGER NOT NULL DEFAULT 0,
             delivery_attempts INTEGER NOT NULL DEFAULT 0,
             next_attempt_at TEXT,
             last_error TEXT,
@@ -1423,6 +1439,7 @@ def initialize_callout_schema(connection):
             discord_channel_id TEXT,
             discord_message_id TEXT,
             discord_sent_at TEXT,
+            thesis_message_updated INTEGER NOT NULL DEFAULT 0,
             delivery_attempts INTEGER NOT NULL DEFAULT 0,
             next_attempt_at TEXT,
             last_error TEXT,
@@ -1511,6 +1528,16 @@ def initialize_callout_schema(connection):
             "ALTER TABLE callout_thesis_jobs ADD COLUMN "
             "recovery_count INTEGER NOT NULL DEFAULT 0"
         )
+    test_only_thesis_job_columns = {
+        row[1] for row in connection.execute(
+            "PRAGMA table_info(test_only_callout_thesis_jobs)"
+        )
+    }
+    if "recovery_count" not in test_only_thesis_job_columns:
+        connection.execute(
+            "ALTER TABLE test_only_callout_thesis_jobs ADD COLUMN "
+            "recovery_count INTEGER NOT NULL DEFAULT 0"
+        )
     initialize_mint_authority_schema(connection)
     initialize_kol_wallet_schema(connection)
     callout_columns = {
@@ -1531,6 +1558,16 @@ def initialize_callout_schema(connection):
             connection.execute(
                 f"ALTER TABLE automatic_callouts ADD COLUMN {column} {definition}"
             )
+    test_only_callout_columns = {
+        row[1] for row in connection.execute(
+            "PRAGMA table_info(test_only_callouts)"
+        )
+    }
+    if "thesis_message_updated" not in test_only_callout_columns:
+        connection.execute(
+            "ALTER TABLE test_only_callouts ADD COLUMN "
+            "thesis_message_updated INTEGER NOT NULL DEFAULT 0"
+        )
     if "peak_update_stage" not in callout_columns:
         connection.execute(
             """UPDATE automatic_callouts

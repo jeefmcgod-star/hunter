@@ -1190,8 +1190,8 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
             mint=mint,
             dex_id="pumpswap",
             liquidity_usd=12_000,
-            buys_h24=50,
-            sells_h24=50,
+            buys_h24=38,
+            sells_h24=62,
         )
         initial = {
             "status": "RETRY",
@@ -1269,7 +1269,7 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
         self.assertEqual(
             json.loads(test_decision[1])["frozen_rule"]["criteria"]
             ["buy_ratio_h24"]["required"]["value"],
-            0.4,
+            0.38,
         )
 
         connection = sqlite3.connect(self.database_path)

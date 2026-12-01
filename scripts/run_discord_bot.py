@@ -660,24 +660,24 @@ def _callout_embed(callout):
     token_heading = (
         f"[{token_title}]({dexscreener_url})" if is_tek_coin else token_title
     )
-    callout_title = (
-        "TEK COIN (VOLUME CALL)" if is_tek_coin else token_title
+    show_metric_label = metric_set != "TEST ONLY"
+    metric_heading = (
+        f"**{metric_set} METRICS**\n" if show_metric_label else ""
     )
     embed = discord.Embed(
-        title=f"[{metric_set}] {callout_title}"[:256],
+        title=(
+            f"[{metric_set}] {token_title}" if show_metric_label
+            else token_title
+        )[:256],
         description=(
-            f"**{metric_set} METRICS**\n"
-            f"**{token_heading}**\n**Mint:** `{mint}`"
-            if is_tek_coin else f"**Mint:** `{mint}`"
+            f"{metric_heading}**{token_heading}**\n**Mint:** `{mint}`"
+            if is_tek_coin else f"{metric_heading}**Mint:** `{mint}`"
         ),
         url=None if is_tek_coin else dexscreener_url,
         color=0xE67E22 if metric_set == "TEST ONLY" else 0x4169E1,
     )
-    if not is_tek_coin:
-        embed.description = (
-            f"**{metric_set} METRICS**\n{embed.description}"
-        )
-    embed.add_field(name="Metric set", value=metric_set, inline=False)
+    if show_metric_label:
+        embed.add_field(name="Metric set", value=metric_set, inline=False)
     image_url = profile.get("image_url")
     if isinstance(image_url, str) and image_url.startswith("https://"):
         embed.set_image(url=image_url)
@@ -751,8 +751,6 @@ def _callout_embed(callout):
                     )
                     and url.startswith("https://")
                 )
-            else:
-                thesis_text = ""
         else:
             point_texts = []
             core_thesis = analysis.get("core_thesis")
@@ -792,11 +790,6 @@ def _callout_embed(callout):
             thesis_text += f"*Social evidence: {evidence_note}*"
         if not thesis_text:
             thesis_text = "Thesis text unavailable."
-    elif metric_set == "TEST ONLY":
-        thesis_text = (
-            "Experimental TEST ONLY metrics callout; this post does not "
-            "change MAIN eligibility."
-        )
     elif callout.get("narrative_status") == "failed":
         thesis_text = "Thesis unavailable after bounded retries."
     else:
@@ -978,9 +971,13 @@ class HunterBot(commands.Bot):
         await self.wait_until_ready()
         while not self.is_closed():
             try:
-                processed = await asyncio.to_thread(
-                    process_next_callout_thesis_job
-                )
+                processed = False
+                for metric_set in ("MAIN", "TEST ONLY"):
+                    result = await asyncio.to_thread(
+                        process_next_callout_thesis_job,
+                        metric_set,
+                    )
+                    processed = bool(result) or processed
             except Exception:
                 logger.exception("Post-callout thesis worker failed.")
                 processed = False
@@ -1315,8 +1312,19 @@ class HunterBot(commands.Bot):
                     get_pending_callout_thesis_message_updates
                 )
                 for callout in thesis_updates:
+                    metric_set = callout.get("metric_set", "MAIN")
                     try:
-                        message = await self.callout_channel.fetch_message(
+                        channel = self.callout_channel
+                        if metric_set == "TEST ONLY":
+                            if self.test_only_callout_channel is None:
+                                self.test_only_callout_channel = (
+                                    self.get_channel(TEST_ONLY_CALLOUT_CHANNEL_ID)
+                                    or await self.fetch_channel(
+                                        TEST_ONLY_CALLOUT_CHANNEL_ID
+                                    )
+                                )
+                            channel = self.test_only_callout_channel
+                        message = await channel.fetch_message(
                             int(callout["discord_message_id"])
                         )
                         await message.edit(embed=_callout_embed(callout))
@@ -1331,6 +1339,7 @@ class HunterBot(commands.Bot):
                             mark_callout_thesis_message_updated,
                             callout["id"],
                             True,
+                            metric_set,
                         )
                     except discord.Forbidden as error:
                         logger.error(
@@ -1343,6 +1352,7 @@ class HunterBot(commands.Bot):
                             mark_callout_thesis_message_updated,
                             callout["id"],
                             True,
+                            metric_set,
                         )
                     except (TypeError, ValueError) as error:
                         logger.error(
@@ -1354,6 +1364,7 @@ class HunterBot(commands.Bot):
                             mark_callout_thesis_message_updated,
                             callout["id"],
                             True,
+                            metric_set,
                         )
                     except discord.HTTPException as error:
                         logger.warning(
@@ -1366,6 +1377,8 @@ class HunterBot(commands.Bot):
                         await asyncio.to_thread(
                             mark_callout_thesis_message_updated,
                             callout["id"],
+                            False,
+                            metric_set,
                         )
                 price_change_updates = await asyncio.to_thread(
                     get_pending_callout_price_change_message_updates

@@ -18,25 +18,41 @@ class CalloutRewardDisplayTests(unittest.TestCase):
         self.assertEqual(market_cap.value, "$12,345.00")
         self.assertIn("[MAIN]", embed.title)
 
-    def test_test_only_metric_set_is_prominently_labeled(self):
+    def test_test_only_callout_does_not_expose_internal_metric_label(self):
         embed = _callout_embed({
             "mint": "ExampleMintAddress",
             "decision_features_json": "{}",
             "assessment_json": '{"metric_set":"TEST ONLY"}',
         })
 
-        self.assertIn("[TEST ONLY]", embed.title)
-        metric_set = next(
-            field for field in embed.fields if field.name == "Metric set"
+        self.assertNotIn("TEST ONLY", embed.title)
+        self.assertNotIn("TEST ONLY", embed.description)
+        self.assertNotIn("Metric set", [field.name for field in embed.fields])
+        thesis_field = next(
+            field for field in embed.fields if field.name == "Thesis"
         )
-        self.assertEqual(metric_set.value, "TEST ONLY")
+        self.assertNotIn("TEST ONLY", thesis_field.value)
+
+    def test_tek_coin_callout_uses_token_name_without_volume_call_label(self):
+        embed = _callout_embed({
+            "mint": "ExampleMintAddress",
+            "decision_features_json": (
+                '{"token_profile":{"name":"Tek Coin","symbol":"TEK"}}'
+            ),
+            "assessment_json": "{}",
+        })
+
+        self.assertIn("Tek Coin", embed.title)
+        self.assertNotIn("TEK COIN (VOLUME CALL)", embed.title)
+        self.assertNotIn("VOLUME CALL", embed.description)
 
     def test_post_callout_thesis_shows_three_brief_evidence_points(self):
         embed = _callout_embed({
             "mint": "ExampleMintAddress",
             "decision_features_json": "{}",
             "assessment_json": (
-                '{"groq_post_callout_thesis":{"status":"generated",'
+                '{"metric_set":"TEST ONLY",'
+                '"groq_post_callout_thesis":{"status":"generated",'
                 '"social_evidence":{"posts":[{"post_id":"x-post:123"}]},'
                 '"analysis":{"confidence":{"level":"medium"},'
                 '"positive_points":['

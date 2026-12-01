@@ -288,67 +288,71 @@ def _print_callout_scorecard():
         print(f"Error preparing callout scorecard: {error}", flush=True)
 
 
+def _print_callout_thesis_result(callout_id, metric_set):
+    result = get_callout_thesis_result(callout_id, metric_set)
+    mint = (
+        result.get("callout_mint", "unknown")
+        if isinstance(result, dict) else "unknown"
+    )
+    entry_mcap = (
+        result.get("entry_mcap")
+        if isinstance(result, dict) else None
+    )
+    mcap_str = (
+        f"${entry_mcap:,.2f}"
+        if isinstance(entry_mcap, (int, float)) else "n/a"
+    )
+    if isinstance(result, dict) and result.get("status") == "generated":
+        analysis = result.get("analysis", {})
+        confidence = analysis.get("confidence", {})
+        confidence_level = str(
+            confidence.get("level", "unavailable")
+        ).upper()
+        positive_points = analysis.get("positive_points")
+        if isinstance(positive_points, list) and positive_points:
+            thesis_text = "\n".join(
+                f"• {item.get('text')}"
+                for item in positive_points[:3]
+                if isinstance(item, dict) and item.get("text")
+            )
+        else:
+            core_thesis = analysis.get("core_thesis", "Thesis unavailable")
+            thesis_text = (
+                core_thesis.get("text")
+                if isinstance(core_thesis, dict) else core_thesis
+            )
+        print(
+            f"\n[THESIS] Mint: {mint} | Callout {callout_id}\n"
+            f"{thesis_text}\n"
+            "Evidence confidence (thesis support, not price/profit odds): "
+            f"{confidence_level} — "
+            f"{confidence.get('basis', 'No basis returned.')}",
+            flush=True,
+        )
+    elif isinstance(result, dict) and result.get("status") == "pending":
+        print(
+            f"\n[THESIS] Mint: {mint} | Entry Mcap: {mcap_str} | "
+            f"Callout {callout_id}: retry queued.",
+            flush=True,
+        )
+    else:
+        print(
+            f"\n[THESIS] Mint: {mint} | Entry Mcap: {mcap_str} | "
+            f"Callout {callout_id}: "
+            "unavailable; check the local Hunter log and job status.",
+            flush=True,
+        )
+
+
 def _console_thesis_worker(stop_event):
     while True:
+        processed = False
         try:
-            callout_id = process_next_callout_thesis_job()
-            if callout_id:
-                result = get_callout_thesis_result(callout_id)
-                mint = (
-                    result.get("callout_mint", "unknown")
-                    if isinstance(result, dict) else "unknown"
-                )
-                entry_mcap = (
-                    result.get("entry_mcap")
-                    if isinstance(result, dict) else None
-                )
-                mcap_str = (
-                    f"${entry_mcap:,.2f}"
-                    if isinstance(entry_mcap, (int, float)) else "n/a"
-                )
-                if isinstance(result, dict) and result.get("status") == "generated":
-                    analysis = result.get("analysis", {})
-                    confidence = analysis.get("confidence", {})
-                    confidence_level = str(
-                        confidence.get("level", "unavailable")
-                    ).upper()
-                    positive_points = analysis.get("positive_points")
-                    if isinstance(positive_points, list) and positive_points:
-                        thesis_text = "\n".join(
-                            f"• {item.get('text')}"
-                            for item in positive_points[:3]
-                            if isinstance(item, dict) and item.get("text")
-                        )
-                    else:
-                        core_thesis = analysis.get(
-                            "core_thesis", "Thesis unavailable"
-                        )
-                        thesis_text = (
-                            core_thesis.get("text")
-                            if isinstance(core_thesis, dict) else core_thesis
-                        )
-                    print(
-                        f"\n[THESIS] Mint: {mint} | "
-                        f"Callout {callout_id}\n"
-                        f"{thesis_text}\n"
-                        "Evidence confidence (thesis support, not price/profit odds): "
-                        f"{confidence_level} — "
-                        f"{confidence.get('basis', 'No basis returned.')}",
-                        flush=True,
-                    )
-                elif isinstance(result, dict) and result.get("status") == "pending":
-                    print(
-                        f"\n[THESIS] Mint: {mint} | Entry Mcap: {mcap_str} | "
-                        f"Callout {callout_id}: retry queued.",
-                        flush=True,
-                    )
-                else:
-                    print(
-                        f"\n[THESIS] Mint: {mint} | Entry Mcap: {mcap_str} | "
-                        f"Callout {callout_id}: "
-                        "unavailable; check the local Hunter log and job status.",
-                        flush=True,
-                    )
+            for metric_set in ("MAIN", "TEST ONLY"):
+                callout_id = process_next_callout_thesis_job(metric_set)
+                if callout_id:
+                    processed = True
+                    _print_callout_thesis_result(callout_id, metric_set)
         except Exception as error:
             details = type(error).__name__
             if isinstance(error, sqlite3.Error):
@@ -368,10 +372,9 @@ def _console_thesis_worker(stop_event):
                 f"{details}.",
                 flush=True,
             )
-            callout_id = None
-        if stop_event.is_set() and not callout_id:
+        if stop_event.is_set():
             return
-        stop_event.wait(10 if callout_id else 5)
+        stop_event.wait(10 if processed else 5)
 
 
 def main(argv=None):

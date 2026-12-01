@@ -70,6 +70,14 @@ class DatabaseSchemaInitializationTests(unittest.TestCase):
             connection.execute(
                 "ALTER TABLE callout_thesis_jobs DROP COLUMN recovery_count"
             )
+            connection.execute(
+                "ALTER TABLE test_only_callout_thesis_jobs "
+                "DROP COLUMN recovery_count"
+            )
+            connection.execute(
+                "ALTER TABLE test_only_callouts "
+                "DROP COLUMN thesis_message_updated"
+            )
             connection.commit()
             db.initialize_callout_schema(connection)
             columns = {
@@ -79,12 +87,35 @@ class DatabaseSchemaInitializationTests(unittest.TestCase):
                 )
             }
             self.assertIn("recovery_count", columns)
+            test_only_job_columns = {
+                row[1]
+                for row in connection.execute(
+                    "PRAGMA table_info(test_only_callout_thesis_jobs)"
+                )
+            }
+            test_only_callout_columns = {
+                row[1]
+                for row in connection.execute(
+                    "PRAGMA table_info(test_only_callouts)"
+                )
+            }
+            self.assertIn("recovery_count", test_only_job_columns)
+            self.assertIn("thesis_message_updated", test_only_callout_columns)
             db.initialize_callout_schema(connection)
             self.assertEqual(
                 sum(
                     row[1] == "recovery_count"
                     for row in connection.execute(
                         "PRAGMA table_info(callout_thesis_jobs)"
+                    )
+                ),
+                1,
+            )
+            self.assertEqual(
+                sum(
+                    row[1] == "recovery_count"
+                    for row in connection.execute(
+                        "PRAGMA table_info(test_only_callout_thesis_jobs)"
                     )
                 ),
                 1,

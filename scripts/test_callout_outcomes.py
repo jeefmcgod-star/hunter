@@ -1302,6 +1302,21 @@ class CalloutThesisJobTests(unittest.TestCase):
                 VALUES (42,'exact-mint','post-migration','ELIGIBLE','{}',?)""",
                 (now,),
             )
+            connection.execute(
+                """INSERT INTO test_only_callouts
+                (id,mint,stage,snapshot_id,callout_ts,entry_mcap,
+                 decision_features_json,assessment_json,narrative_status,
+                 delivery_status,created_at,updated_at)
+                VALUES (7,'exact-mint','post-migration',42,?,25000,'{}',?,
+                        'pending','sending',?,?)""",
+                (now, json.dumps({"x_social_evidence": x_social_evidence}), now, now),
+            )
+            connection.execute(
+                """INSERT INTO test_only_callout_eligibility_decisions
+                (snapshot_id,mint,stage,decision_status,checks_json,evaluated_at)
+                VALUES (42,'exact-mint','post-migration','ELIGIBLE','{}',?)""",
+                (now,),
+            )
             connection.commit()
         finally:
             connection.close()
@@ -1320,6 +1335,13 @@ class CalloutThesisJobTests(unittest.TestCase):
         ):
             self.assertTrue(callouts.mark_callout_sent(7, 456))
             self.assertFalse(callouts.mark_callout_sent(7, 456))
+
+    def _mark_test_only_sent(self):
+        with patch.object(
+            callouts, "_open_database", side_effect=self._open_database
+        ):
+            self.assertTrue(callouts.mark_test_only_callout_sent(7, 457))
+            self.assertFalse(callouts.mark_test_only_callout_sent(7, 457))
 
     def test_reconciliation_enqueues_only_sent_callouts_missing_jobs(self):
         connection = self._open_database()
@@ -1658,6 +1680,69 @@ class CalloutThesisJobTests(unittest.TestCase):
             connection.close()
         self.assertEqual((status, attempts), ("completed", 1))
         self.assertEqual(json.loads(result_json), thesis_result)
+
+    def test_sent_test_only_callout_generates_and_persists_thesis(self):
+        self._mark_test_only_sent()
+        thesis_result = {
+            "status": "generated",
+            "mint": "exact-mint",
+            "as_of": "snapshot-time",
+            "snapshot": {"id": 42},
+            "analysis": {
+                "core_thesis": "Experimental metrics thesis.",
+                "confidence": {"level": "moderate"},
+            },
+        }
+        with (
+            patch.object(
+                callouts, "_open_database", side_effect=self._open_database
+            ),
+            patch.object(
+                callouts, "configured_groq_api_keys", return_value=("key",)
+            ),
+            patch.object(
+                callouts, "next_configured_groq_api_key", return_value="key"
+            ),
+            patch.object(callouts, "_get_groq_client", return_value=object()),
+            patch.object(
+                callouts, "generate_token_thesis",
+                return_value=thesis_result,
+            ) as generate,
+        ):
+            self.assertEqual(
+                callouts.process_next_callout_thesis_job("TEST ONLY"), 7
+            )
+            self.assertFalse(
+                callouts.process_next_callout_thesis_job("TEST ONLY")
+            )
+            result = callouts.get_callout_thesis_result(7, "TEST ONLY")
+            updates = callouts.get_pending_callout_thesis_message_updates()
+            callouts.mark_callout_thesis_message_updated(
+                7, metric_set="TEST ONLY"
+            )
+            pending_after_update = (
+                callouts.get_pending_callout_thesis_message_updates()
+            )
+
+        generate.assert_called_once()
+        self.assertTrue(generate.call_args.kwargs["eligibility_passed"])
+        self.assertEqual(result["status"], "generated")
+        self.assertEqual(result["callout_mint"], "exact-mint")
+        self.assertEqual(len(updates), 1)
+        self.assertEqual(updates[0]["metric_set"], "TEST ONLY")
+        self.assertEqual(updates[0]["id"], 7)
+        self.assertEqual(pending_after_update, [])
+        connection = self._open_database()
+        try:
+            job_status, narrative_status = connection.execute(
+                """SELECT j.status,c.narrative_status
+                FROM test_only_callout_thesis_jobs j
+                JOIN test_only_callouts c ON c.id=j.callout_id
+                WHERE j.callout_id=7"""
+            ).fetchone()
+        finally:
+            connection.close()
+        self.assertEqual((job_status, narrative_status), ("completed", "generated"))
 
     def test_thesis_uses_saved_x_evidence_when_assessment_copy_is_missing(self):
         self._mark_sent()

@@ -3962,7 +3962,7 @@ def _create_test_only_callout(
              entry_liquidity_usd,pair_address,dex_id,decision_features_json,
              assessment_json,narrative_status,delivery_status,created_at,
              updated_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,'not_applicable','queued',?,?)""",
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,'pending','queued',?,?)""",
             (
                 snapshot["mint"], stage, snapshot["id"], snapshot["ts"],
                 snapshot.get("market_cap_usd"), snapshot.get("price_usd"),
@@ -5296,16 +5296,22 @@ def mark_test_only_callout_sent(callout_id, message_id):
     connection = _open_database()
     try:
         now = _now()
-        cursor, _ = run_write_transaction(
-            connection,
-            "mark_test_only_callout_sent",
-            lambda: connection.execute(
+        def persist_sent():
+            cursor = connection.execute(
                 """UPDATE test_only_callouts
                 SET delivery_status='sent',discord_message_id=?,
                     discord_sent_at=?,last_error=NULL,updated_at=?
                 WHERE id=? AND delivery_status='sending'""",
                 (str(message_id), now, now, callout_id),
-            ),
+            )
+            if cursor.rowcount:
+                _enqueue_test_only_callout_thesis(connection, callout_id)
+            return cursor
+
+        cursor, _ = run_write_transaction(
+            connection,
+            "mark_test_only_callout_sent",
+            persist_sent,
             component="callout_delivery",
         )
         return cursor.rowcount == 1
@@ -5534,28 +5540,57 @@ def _enqueue_callout_thesis(connection, callout_id):
     )
 
 
-def reconcile_callout_thesis_jobs(limit=100):
+def _callout_thesis_storage(metric_set):
+    if metric_set == "MAIN":
+        return (
+            "automatic_callouts",
+            "callout_thesis_jobs",
+            "callout_eligibility_decisions",
+        )
+    if metric_set == "TEST ONLY":
+        return (
+            "test_only_callouts",
+            "test_only_callout_thesis_jobs",
+            "test_only_callout_eligibility_decisions",
+        )
+    raise ValueError(f"Unknown callout metric set: {metric_set!r}")
+
+
+def _enqueue_test_only_callout_thesis(connection, callout_id):
+    now = _now()
+    connection.execute(
+        """INSERT OR IGNORE INTO test_only_callout_thesis_jobs
+        (callout_id,status,attempts,created_at,updated_at)
+        SELECT id,'queued',0,?,? FROM test_only_callouts
+        WHERE id=? AND delivery_status='sent'
+          AND stage='post-migration'""",
+        (now, now, callout_id),
+    )
+
+
+def reconcile_callout_thesis_jobs(limit=100, metric_set="MAIN"):
     """Repair missing jobs and boundedly recover persisted validation failures."""
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
         raise ValueError("Thesis reconciliation limit must be a positive integer.")
+    callout_table, job_table, _ = _callout_thesis_storage(metric_set)
     connection = _open_database()
     try:
         missing_jobs = connection.execute(
-            """SELECT c.id FROM automatic_callouts c
+            f"""SELECT c.id FROM {callout_table} c
             WHERE c.delivery_status='sent'
               AND c.stage='post-migration'
               AND c.narrative_status<>'generated'
               AND NOT EXISTS (
-                  SELECT 1 FROM callout_thesis_jobs j
+                  SELECT 1 FROM {job_table} j
                   WHERE j.callout_id=c.id
               )
             ORDER BY c.id LIMIT ?""",
             (limit,),
         ).fetchall()
         failed_jobs = connection.execute(
-            """SELECT j.callout_id,j.recovery_count,j.last_error
-            FROM callout_thesis_jobs j
-            JOIN automatic_callouts c ON c.id=j.callout_id
+            f"""SELECT j.callout_id,j.recovery_count,j.last_error
+            FROM {job_table} j
+            JOIN {callout_table} c ON c.id=j.callout_id
             WHERE j.status='failed' AND j.recovery_count<?
               AND c.delivery_status='sent'
               AND c.stage='post-migration'
@@ -5592,15 +5627,15 @@ def reconcile_callout_thesis_jobs(limit=100):
 
         def reconcile():
             inserted = connection.execute(
-                """INSERT OR IGNORE INTO callout_thesis_jobs
+                f"""INSERT OR IGNORE INTO {job_table}
                 (callout_id,status,attempts,recovery_count,created_at,updated_at)
                 SELECT c.id,'queued',0,0,?,?
-                FROM automatic_callouts c
+                FROM {callout_table} c
                 WHERE c.delivery_status='sent'
                   AND c.stage='post-migration'
                   AND c.narrative_status<>'generated'
                   AND NOT EXISTS (
-                      SELECT 1 FROM callout_thesis_jobs j
+                      SELECT 1 FROM {job_table} j
                       WHERE j.callout_id=c.id
                   )
                 ORDER BY c.id LIMIT ?""",
@@ -5609,7 +5644,7 @@ def reconcile_callout_thesis_jobs(limit=100):
             recovered = 0
             for callout_id, recovery_count in recoverable_jobs:
                 cursor = connection.execute(
-                    """UPDATE callout_thesis_jobs
+                    f"""UPDATE {job_table}
                     SET status='retry',attempts=0,
                         recovery_count=recovery_count+1,
                         next_attempt_at=?,lease_until=NULL,updated_at=?
@@ -5628,15 +5663,17 @@ def reconcile_callout_thesis_jobs(limit=100):
         )
         if inserted:
             LOGGER.warning(
-                "Reconciled missing callout thesis jobs count=%s.",
+                "Reconciled missing callout thesis jobs count=%s metric_set=%s.",
                 inserted,
+                metric_set,
             )
         if recovered:
             LOGGER.warning(
                 "Requeued recoverable callout thesis validation failures "
-                "count=%s next_attempt_at=%s.",
+                "count=%s next_attempt_at=%s metric_set=%s.",
                 recovered,
                 retry_at,
+                metric_set,
             )
         return inserted + recovered
     finally:
@@ -5667,25 +5704,28 @@ def mark_callout_console_printed(callout_id):
         connection.close()
 
 
-def process_next_callout_thesis_job():
+def process_next_callout_thesis_job(metric_set="MAIN"):
     """Claim and process one durable post-delivery thesis job."""
     if not configured_groq_api_keys():
         # Keep queued work untouched while Groq is paused; it can resume when
         # Groq is enabled again.
         return False
-    reconcile_callout_thesis_jobs()
+    callout_table, job_table, decision_table = _callout_thesis_storage(
+        metric_set
+    )
+    reconcile_callout_thesis_jobs(metric_set=metric_set)
     connection = _open_database()
     try:
         now = datetime.now(UTC)
         now_text = now.isoformat()
         def claim_next_job():
             job = connection.execute(
-                """SELECT callout_id,attempts,recovery_count
-                FROM callout_thesis_jobs
+                f"""SELECT callout_id,attempts,recovery_count
+                FROM {job_table}
                 WHERE attempts < ?
                   AND EXISTS (
-                      SELECT 1 FROM automatic_callouts c
-                      WHERE c.id=callout_thesis_jobs.callout_id
+                      SELECT 1 FROM {callout_table} c
+                      WHERE c.id={job_table}.callout_id
                         AND c.delivery_status='sent'
                         AND c.stage='post-migration'
                   )
@@ -5705,30 +5745,30 @@ def process_next_callout_thesis_job():
                 now + timedelta(seconds=CALLOUT_THESIS_LEASE_SECONDS)
             ).isoformat()
             connection.execute(
-                """UPDATE callout_thesis_jobs
+                f"""UPDATE {job_table}
                 SET status='running',attempts=?,next_attempt_at=NULL,
                     lease_until=?,updated_at=? WHERE callout_id=?""",
                 (attempt, lease_until, now_text, callout_id),
             )
             callout = connection.execute(
-                """SELECT mint,snapshot_id,callout_ts,assessment_json,
+                f"""SELECT mint,snapshot_id,callout_ts,assessment_json,
                     decision_features_json,
                     EXISTS (
-                        SELECT 1 FROM callout_eligibility_decisions d
-                        WHERE d.snapshot_id=automatic_callouts.snapshot_id
-                          AND d.mint=automatic_callouts.mint
+                        SELECT 1 FROM {decision_table} d
+                        WHERE d.snapshot_id={callout_table}.snapshot_id
+                          AND d.mint={callout_table}.mint
                           AND d.stage='post-migration'
                           AND d.decision_status='ELIGIBLE'
                     ) AS eligibility_passed
                 """
-                "FROM automatic_callouts "
+                f"FROM {callout_table} "
                 "WHERE id=? AND delivery_status='sent' "
                 "AND stage='post-migration'",
                 (callout_id,),
             ).fetchone()
             if callout is None:
                 connection.execute(
-                    """UPDATE callout_thesis_jobs
+                    f"""UPDATE {job_table}
                     SET status='failed',lease_until=NULL,
                         last_error='callout_not_delivered',updated_at=?
                     WHERE callout_id=?""",
@@ -5739,14 +5779,14 @@ def process_next_callout_thesis_job():
             if not configured_keys:
                 updated_at = _now()
                 connection.execute(
-                    """UPDATE callout_thesis_jobs
+                    f"""UPDATE {job_table}
                     SET status='failed',lease_until=NULL,
                         last_error='no_configured_groq_api_keys',updated_at=?
                     WHERE callout_id=?""",
                     (updated_at, callout_id),
                 )
                 connection.execute(
-                    """UPDATE automatic_callouts SET narrative_status='failed',
+                    f"""UPDATE {callout_table} SET narrative_status='failed',
                         updated_at=? WHERE id=?""",
                     (updated_at, callout_id),
                 )
@@ -5776,7 +5816,7 @@ def process_next_callout_thesis_job():
                 if retry_at is None:
                     retry_at = (now + timedelta(seconds=60)).isoformat()
                 connection.execute(
-                    """UPDATE callout_thesis_jobs SET status='retry',
+                    f"""UPDATE {job_table} SET status='retry',
                        attempts=?,next_attempt_at=?,lease_until=NULL,
                        last_error='groq_keys_temporarily_unavailable',updated_at=?
                        WHERE callout_id=?""",
@@ -5986,7 +6026,7 @@ def process_next_callout_thesis_job():
             )
             def persist_failure():
                 connection.execute(
-                    """UPDATE callout_thesis_jobs
+                    f"""UPDATE {job_table}
                     SET status=?,next_attempt_at=?,lease_until=NULL,
                         attempts=?,recovery_count=recovery_count+?,
                         last_error=?,updated_at=? WHERE callout_id=?""",
@@ -6002,12 +6042,12 @@ def process_next_callout_thesis_job():
                 )
                 if rate_limited or quota_deferred:
                     connection.execute(
-                        "UPDATE callout_thesis_jobs SET attempts=? WHERE callout_id=?",
+                        f"UPDATE {job_table} SET attempts=? WHERE callout_id=?",
                         (previous_attempts, callout_id),
                     )
                 if final_attempt:
                     connection.execute(
-                        """UPDATE automatic_callouts
+                        f"""UPDATE {callout_table}
                         SET narrative_status='failed',updated_at=?
                         WHERE id=?""",
                         (_now(), callout_id),
@@ -6040,13 +6080,13 @@ def process_next_callout_thesis_job():
         updated_at = _now()
         def persist_success():
             connection.execute(
-                """UPDATE automatic_callouts
+                f"""UPDATE {callout_table}
                 SET assessment_json=?,narrative_status='generated',updated_at=?
                 WHERE id=? AND delivery_status='sent'""",
                 (_json(assessment), updated_at, callout_id),
             )
             connection.execute(
-                """UPDATE callout_thesis_jobs
+                f"""UPDATE {job_table}
                 SET status='completed',lease_until=NULL,result_json=?,
                     last_error=NULL,updated_at=? WHERE callout_id=?""",
                 (_json(thesis), updated_at, callout_id),
@@ -6061,9 +6101,11 @@ def process_next_callout_thesis_job():
             base_delay=0.1,
         )
         LOGGER.info(
-            "Post-callout thesis generated for callout_id=%s from snapshot_id=%s.",
+            "Post-callout thesis generated for callout_id=%s "
+            "from snapshot_id=%s metric_set=%s.",
             callout_id,
             callout["snapshot_id"],
+            metric_set,
         )
         return callout_id
     finally:
@@ -6073,29 +6115,42 @@ def process_next_callout_thesis_job():
 def get_pending_callout_thesis_message_updates(limit=25):
     connection = _open_database()
     try:
-        return [
-            dict(row)
-            for row in connection.execute(
-                """SELECT c.* FROM automatic_callouts c
-                JOIN callout_thesis_jobs j ON j.callout_id=c.id
+        updates = []
+        fields = (
+            "id,mint,stage,snapshot_id,callout_ts,entry_mcap,entry_price,"
+            "entry_liquidity_usd,pair_address,dex_id,decision_features_json,"
+            "assessment_json,narrative_status,delivery_status,"
+            "discord_message_id,thesis_message_updated"
+        )
+        for metric_set in ("MAIN", "TEST ONLY"):
+            callout_table, job_table, _ = _callout_thesis_storage(metric_set)
+            rows = connection.execute(
+                f"""SELECT {fields},? AS metric_set
+                FROM {callout_table} c
+                JOIN {job_table} j ON j.callout_id=c.id
                 WHERE c.delivery_status='sent'
                   AND c.discord_message_id IS NOT NULL
                   AND c.thesis_message_updated=0
                   AND j.status IN ('completed','failed')
                 ORDER BY c.id LIMIT ?""",
-                (limit,),
+                (metric_set, limit),
             )
-        ]
+            updates.extend(dict(row) for row in rows)
+        return sorted(
+            updates,
+            key=lambda row: (row["id"], row["metric_set"]),
+        )[:limit]
     finally:
         connection.close()
 
 
-def get_callout_thesis_result(callout_id):
+def get_callout_thesis_result(callout_id, metric_set="MAIN"):
+    callout_table, _, _ = _callout_thesis_storage(metric_set)
     connection = _open_database()
     try:
         row = connection.execute(
-            """SELECT assessment_json,narrative_status,mint,entry_mcap
-            FROM automatic_callouts WHERE id=?""",
+            f"""SELECT assessment_json,narrative_status,mint,entry_mcap
+            FROM {callout_table} WHERE id=?""",
             (callout_id,),
         ).fetchone()
         if row is None:
@@ -6116,14 +6171,18 @@ def get_callout_thesis_result(callout_id):
         connection.close()
 
 
-def mark_callout_thesis_message_updated(callout_id, failed=False):
+def mark_callout_thesis_message_updated(
+    callout_id, failed=False, metric_set="MAIN"
+):
+    callout_table, _, _ = _callout_thesis_storage(metric_set)
     connection = _open_database()
     try:
         run_write_transaction(
             connection,
             "mark_callout_thesis_message_updated",
             lambda: connection.execute(
-                """UPDATE automatic_callouts SET thesis_message_updated=?,updated_at=?
+                f"""UPDATE {callout_table}
+                SET thesis_message_updated=?,updated_at=?
                 WHERE id=?""",
                 (2 if failed else 1, _now(), callout_id),
             ),
