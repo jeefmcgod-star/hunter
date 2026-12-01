@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 from app import callouts
 from app import token_analysis
-from app.db import run_write_transaction
+from app.db import connect_runtime, run_write_transaction
 from app.pumpportal import PumpPortalMigrationWorker
 from app.token_filters import (
     CriterionStatus,
@@ -693,9 +693,14 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
         timing_assessment=None,
         metrics=None, snapshot_features_mock=None, x_followers=500,
         x_views=1_500, x_post_freshness="fresh",
+        guarded_database=False,
     ):
         def open_test_database():
-            connection = sqlite3.connect(self.database_path)
+            connection = (
+                connect_runtime(self.database_path, validate_schema=False)
+                if guarded_database
+                else sqlite3.connect(self.database_path)
+            )
             connection.row_factory = sqlite3.Row
             return connection
 
@@ -1108,6 +1113,75 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
         self.assertEqual(decision_status, "INELIGIBLE")
         self.assertEqual(callout_count, 0)
 
+    def test_zero_final_rugcheck_liquidity_retries_once_then_rejects_candidate(self):
+        mint = "zero-final-rugcheck-liquidity-mint"
+        snapshot_id = self._insert_candidate(
+            stage="post-migration",
+            market_cap=30_000,
+            mint=mint,
+            dex_id="pumpswap",
+            liquidity_usd=12_000,
+        )
+        zero_report = {
+            "http_status": 200,
+            "succeeded": True,
+            "report": {"totalMarketLiquidity": 0},
+        }
+        with patch.object(
+            callouts,
+            "_fetch_final_rugcheck_report",
+            side_effect=[zero_report, zero_report],
+        ) as fetch:
+            self.assertEqual(self._scan(), 0)
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(fetch.call_args_list[0].args, (mint,))
+        self.assertEqual(
+            fetch.call_args_list[0].kwargs, {"immediate": False}
+        )
+        self.assertEqual(fetch.call_args_list[1].args, (mint,))
+        self.assertEqual(
+            fetch.call_args_list[1].kwargs, {"immediate": True}
+        )
+
+        connection = sqlite3.connect(self.database_path)
+        try:
+            statuses = connection.execute(
+                """SELECT decision_status
+                FROM callout_eligibility_decisions
+                WHERE snapshot_id=?
+                UNION ALL
+                SELECT decision_status
+                FROM test_only_callout_eligibility_decisions
+                WHERE snapshot_id=?""",
+                (snapshot_id, snapshot_id),
+            ).fetchall()
+            recheck_count = connection.execute(
+                "SELECT COUNT(*) FROM callout_snapshot_rechecks "
+                "WHERE snapshot_id=?",
+                (snapshot_id,),
+            ).fetchone()[0]
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM automatic_callouts WHERE mint=?",
+                    (mint,),
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM test_only_callouts WHERE mint=?",
+                    (mint,),
+                ).fetchone()[0],
+                0,
+            )
+        finally:
+            connection.close()
+        self.assertEqual(
+            [status[0] for status in statuses],
+            ["INELIGIBLE", "INELIGIBLE"],
+        )
+        self.assertEqual(recheck_count, 0)
+
     def test_test_only_metrics_queue_separate_callout_when_main_buy_ratio_fails(self):
         mint = "test-only-buy-ratio-mint"
         snapshot_id = self._insert_candidate(
@@ -1124,16 +1198,18 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
             "action": "defer",
             "reason": "final_rugcheck_confirmation_retry_required",
             "observed_value_usd": 8_000,
-            "required_on_retry": {"operator": ">=", "value_usd": 10_500},
+            "required_on_retry": {"operator": ">=", "value_usd": 10_000},
         }
         with patch.object(
             callouts,
             "_final_rugcheck_liquidity_check",
             return_value=initial,
         ) as rugcheck:
-            self.assertEqual(self._scan(), 0)
+            self.assertEqual(self._scan(guarded_database=True), 0)
         rugcheck.assert_called_once_with(
-            mint, retry_attempt=False, metric_set="test_only"
+            mint,
+            retry_attempt=False,
+            metric_set="test_only",
         )
 
         connection = sqlite3.connect(self.database_path)
@@ -1153,13 +1229,15 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
                 "status": "PASS",
                 "action": "allow",
                 "reason": "final_rugcheck_retry_liquidity_at_or_above_threshold",
-                "observed_value_usd": 10_500,
-                "required": {"operator": ">=", "value_usd": 10_500},
+                "observed_value_usd": 10_000,
+                "required": {"operator": ">=", "value_usd": 10_000},
             },
         ) as rugcheck:
-            self.assertEqual(self._scan(), 1)
+            self.assertEqual(self._scan(guarded_database=True), 1)
         rugcheck.assert_called_once_with(
-            mint, retry_attempt=True, metric_set="test_only"
+            mint,
+            retry_attempt=True,
+            metric_set="test_only",
         )
 
         connection = sqlite3.connect(self.database_path)

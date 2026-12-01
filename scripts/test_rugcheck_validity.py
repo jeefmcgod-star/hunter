@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from app import callouts, collector, rugcheck_logger
 from app.callouts import _filter_profile_observation
@@ -1552,37 +1552,37 @@ class RugCheckValidityTests(unittest.TestCase):
 
 
 class FinalRugCheckLiquidityTests(unittest.TestCase):
-    def test_main_initial_check_below_11000_blocks_confirmation(self):
+    def test_main_initial_check_below_6000_blocks_confirmation(self):
         with patch(
             "app.callouts._fetch_final_rugcheck_report",
             return_value={
                 "http_status": 200,
                 "succeeded": True,
-                "report": {"totalMarketLiquidity": 10999.99},
+                "report": {"totalMarketLiquidity": 5999.99},
             },
         ):
             result = callouts._final_rugcheck_liquidity_check("mint")
 
         self.assertEqual(result["status"], "FAIL")
         self.assertEqual(result["action"], "block")
-        self.assertEqual(result["observed_value_usd"], 10999.99)
-        self.assertEqual(result["required"]["value_usd"], 11000.0)
+        self.assertEqual(result["observed_value_usd"], 5999.99)
+        self.assertEqual(result["required"]["value_usd"], 6000.0)
         self.assertEqual(result["source"], "totalMarketLiquidity")
 
-    def test_main_initial_check_at_11000_schedules_confirmation(self):
+    def test_main_initial_check_at_6000_schedules_11000_confirmation(self):
         with patch(
             "app.callouts._fetch_final_rugcheck_report",
             return_value={
                 "http_status": 200,
                 "succeeded": True,
-                "report": {"totalMarketLiquidity": 11000.0},
+                "report": {"totalMarketLiquidity": 6000.0},
             },
         ) as fetch:
             result = callouts._final_rugcheck_liquidity_check("mint")
 
         self.assertEqual(result["status"], "RETRY")
         self.assertEqual(result["action"], "defer")
-        self.assertEqual(result["observed_value_usd"], 11000.0)
+        self.assertEqual(result["observed_value_usd"], 6000.0)
         self.assertEqual(result["retry_after_seconds"], 15)
         self.assertEqual(result["required_on_retry"]["value_usd"], 11000.0)
         fetch.assert_called_once()
@@ -1633,37 +1633,151 @@ class FinalRugCheckLiquidityTests(unittest.TestCase):
                 "mint", metric_set="test_only"
             )
         self.assertEqual(initial["status"], "RETRY")
-        self.assertEqual(initial["required_on_retry"]["value_usd"], 10500.0)
+        self.assertEqual(initial["required_on_retry"]["value_usd"], 10000.0)
 
         with patch(
             "app.callouts._fetch_final_rugcheck_report",
             return_value={
                 "http_status": 200,
                 "succeeded": True,
-                "report": {"totalMarketLiquidity": 10500.0},
+                "report": {"totalMarketLiquidity": 9999.99},
+            },
+        ):
+            below_threshold = callouts._final_rugcheck_liquidity_check(
+                "mint", retry_attempt=True, metric_set="test_only"
+            )
+        self.assertEqual(below_threshold["status"], "FAIL")
+        self.assertEqual(below_threshold["required"]["value_usd"], 10000.0)
+
+        with patch(
+            "app.callouts._fetch_final_rugcheck_report",
+            return_value={
+                "http_status": 200,
+                "succeeded": True,
+                "report": {"totalMarketLiquidity": 10000.0},
             },
         ):
             confirmation = callouts._final_rugcheck_liquidity_check(
                 "mint", retry_attempt=True, metric_set="test_only"
             )
         self.assertEqual(confirmation["status"], "PASS")
-        self.assertEqual(confirmation["required"]["value_usd"], 10500.0)
+        self.assertEqual(confirmation["required"]["value_usd"], 10000.0)
 
-    def test_zero_final_liquidity_is_deferred_for_scheduled_retry(self):
+    def test_zero_final_liquidity_retries_immediately_once_then_blocks(self):
         with patch(
             "app.callouts._fetch_final_rugcheck_report",
-            return_value={
-                "http_status": 200,
-                "succeeded": True,
-                "report": {"totalMarketLiquidity": 0},
-            },
-        ):
+            side_effect=[
+                {
+                    "http_status": 200,
+                    "succeeded": True,
+                    "report": {"totalMarketLiquidity": 0},
+                },
+                {
+                    "http_status": 200,
+                    "succeeded": True,
+                    "report": {"totalMarketLiquidity": 0},
+                },
+            ],
+        ) as fetch:
             result = callouts._final_rugcheck_liquidity_check("mint")
 
         self.assertEqual(result["status"], "FAIL")
         self.assertEqual(result["action"], "block")
         self.assertEqual(
-            result["reason"], "final_rugcheck_liquidity_below_retry_floor"
+            result["reason"],
+            "final_rugcheck_liquidity_still_zero_after_retry",
+        )
+        self.assertEqual(result["attempts"], 2)
+        fetch.assert_has_calls([
+            call("mint", immediate=False),
+            call("mint", immediate=True),
+        ])
+
+    def test_nonzero_zero_liquidity_retry_resumes_initial_threshold(self):
+        with patch(
+            "app.callouts._fetch_final_rugcheck_report",
+            side_effect=[
+                {
+                    "http_status": 200,
+                    "succeeded": True,
+                    "report": {"totalMarketLiquidity": 0},
+                },
+                {
+                    "http_status": 200,
+                    "succeeded": True,
+                    "report": {"totalMarketLiquidity": 6000},
+                },
+            ],
+        ) as fetch:
+            result = callouts._final_rugcheck_liquidity_check("mint")
+
+        self.assertEqual(result["status"], "RETRY")
+        self.assertEqual(
+            result["reason"], "final_rugcheck_confirmation_retry_required"
+        )
+        self.assertEqual(result["observed_value_usd"], 6000)
+        self.assertEqual(result["required_on_retry"]["value_usd"], 11000)
+        self.assertEqual(
+            fetch.call_args_list,
+            [
+                call("mint", immediate=False),
+                call("mint", immediate=True),
+            ],
+        )
+
+    def test_zero_confirmation_read_retries_immediately_at_confirmation_threshold(self):
+        with patch(
+            "app.callouts._fetch_final_rugcheck_report",
+            side_effect=[
+                {
+                    "http_status": 200,
+                    "succeeded": True,
+                    "report": {"totalMarketLiquidity": 0},
+                },
+                {
+                    "http_status": 200,
+                    "succeeded": True,
+                    "report": {"totalMarketLiquidity": 11000},
+                },
+            ],
+        ) as fetch:
+            result = callouts._final_rugcheck_liquidity_check(
+                "mint", retry_attempt=True
+            )
+
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["required"]["value_usd"], 11000)
+        self.assertEqual(
+            fetch.call_args_list,
+            [
+                call("mint", immediate=False),
+                call("mint", immediate=True),
+            ],
+        )
+
+        with patch(
+            "app.callouts._fetch_final_rugcheck_report",
+            side_effect=[
+                {
+                    "http_status": 200,
+                    "succeeded": True,
+                    "report": {"totalMarketLiquidity": 0},
+                },
+                {
+                    "http_status": 200,
+                    "succeeded": True,
+                    "report": {"totalMarketLiquidity": 0},
+                },
+            ],
+        ):
+            second_zero = callouts._final_rugcheck_liquidity_check(
+                "mint", retry_attempt=True
+            )
+
+        self.assertEqual(second_zero["status"], "FAIL")
+        self.assertEqual(
+            second_zero["reason"],
+            "final_rugcheck_liquidity_still_zero_after_retry",
         )
 
     def test_unavailable_final_rugcheck_is_deferred_for_retry(self):

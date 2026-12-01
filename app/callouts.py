@@ -77,13 +77,13 @@ CALLOUT_OUTCOME_MAX_GAP_MINUTES = 75
 CALLOUT_HIGH_VOLUME_TO_MARKET_CAP_PREFERENCE = 1.7
 CALLOUT_FEE_MAX_AGE = timedelta(hours=25)
 CALLOUT_SECURITY_MAX_AGE = timedelta(minutes=2)
-FINAL_RUGCHECK_RETRY_FLOOR_USD = 11000.0
+FINAL_RUGCHECK_RETRY_FLOOR_USD = 6000.0
 FINAL_RUGCHECK_RETRY_PASS_USD = 11000.0
 FINAL_RUGCHECK_RETRY_DELAY_SECONDS = 15
 FINAL_RUGCHECK_CONFIRMATION_MAX_ATTEMPTS = 3
 SOLANA_TRACKER_MIN_LIQUIDITY_USD = 10500.0
 TEST_ONLY_FINAL_RUGCHECK_RETRY_FLOOR_USD = 6000.0
-TEST_ONLY_FINAL_RUGCHECK_RETRY_PASS_USD = 10500.0
+TEST_ONLY_FINAL_RUGCHECK_RETRY_PASS_USD = 10000.0
 TEST_ONLY_SOLANA_TRACKER_MIN_LIQUIDITY_USD = 11000.0
 TEST_ONLY_METRIC_SET_LABEL = "TEST ONLY"
 FINAL_RUGCHECK_REQUEST_LOCK = threading.Lock()
@@ -1786,7 +1786,7 @@ def _fetch_final_rugcheck_report(mint, *, immediate=False):
 
 
 def _final_rugcheck_liquidity_check(
-    mint, *, retry_attempt=False, metric_set="main"
+    mint, *, retry_attempt=False, metric_set="main",
 ):
     if metric_set == "main":
         retry_floor_usd = FINAL_RUGCHECK_RETRY_FLOOR_USD
@@ -1802,10 +1802,8 @@ def _final_rugcheck_liquidity_check(
             retry_pass_usd if retry_attempt else retry_floor_usd
         ),
     }
-    # The initial gate schedules this confirmation 15 seconds later. If the
-    # Both initial and 15-second confirmation gates get at most three report
-    # attempts when RugCheck cannot return usable liquidity. Every request
-    # uses fetch_report's refresh=true mode.
+    # Unusable responses get a few immediate attempts; a zero value is
+    # handled by one scheduled recheck in the scanner.
     max_attempts = FINAL_RUGCHECK_CONFIRMATION_MAX_ATTEMPTS
     result = None
     error = None
@@ -1885,6 +1883,73 @@ def _final_rugcheck_liquidity_check(
             "required": required_liquidity,
         }
 
+    attempt_count = attempt + 1
+    if total_liquidity == 0:
+        LOGGER.warning(
+            "Final RugCheck liquidity was zero; retrying immediately mint=%s "
+            "retry_attempt=%s",
+            mint,
+            retry_attempt,
+        )
+        try:
+            zero_retry_result = _fetch_final_rugcheck_report(
+                mint, immediate=True
+            )
+        except httpx.HTTPError as request_error:
+            return {
+                "status": "FAIL",
+                "action": "block",
+                "reason": "final_rugcheck_zero_liquidity_retry_request_failed",
+                "error_type": type(request_error).__name__,
+                "observed_value_usd": 0.0,
+                "attempts": attempt_count + 1,
+                "source": "totalMarketLiquidity",
+                "required": required_liquidity,
+            }
+        attempt_count += 1
+        zero_retry_report = zero_retry_result.get("report")
+        if (
+            not zero_retry_result.get("succeeded")
+            or not isinstance(zero_retry_report, dict)
+        ):
+            return {
+                "status": "FAIL",
+                "action": "block",
+                "reason": "final_rugcheck_zero_liquidity_retry_unavailable",
+                "http_status": zero_retry_result.get("http_status"),
+                "observed_value_usd": 0.0,
+                "attempts": attempt_count,
+                "source": "totalMarketLiquidity",
+                "required": required_liquidity,
+            }
+        zero_retry_liquidity = _number(
+            zero_retry_report.get("totalMarketLiquidity")
+        )
+        if zero_retry_liquidity is None or zero_retry_liquidity < 0:
+            return {
+                "status": "FAIL",
+                "action": "block",
+                "reason": "final_rugcheck_zero_liquidity_retry_unavailable",
+                "http_status": zero_retry_result.get("http_status"),
+                "observed_value_usd": 0.0,
+                "attempts": attempt_count,
+                "source": "totalMarketLiquidity",
+                "required": required_liquidity,
+            }
+        result = zero_retry_result
+        total_liquidity = zero_retry_liquidity
+        if total_liquidity == 0:
+            return {
+                "status": "FAIL",
+                "action": "block",
+                "reason": "final_rugcheck_liquidity_still_zero_after_retry",
+                "http_status": result.get("http_status"),
+                "observed_value_usd": total_liquidity,
+                "attempts": attempt_count,
+                "source": "totalMarketLiquidity",
+                "required": required_liquidity,
+            }
+
     if total_liquidity < retry_floor_usd:
         return {
             "status": "FAIL",
@@ -1892,7 +1957,7 @@ def _final_rugcheck_liquidity_check(
             "reason": "final_rugcheck_liquidity_below_retry_floor",
             "http_status": result.get("http_status"),
             "observed_value_usd": total_liquidity,
-            "attempts": attempt + 1,
+            "attempts": attempt_count,
             "source": "totalMarketLiquidity",
             "required": required_liquidity,
         }
@@ -1904,7 +1969,7 @@ def _final_rugcheck_liquidity_check(
             "reason": "final_rugcheck_confirmation_retry_required",
             "http_status": result.get("http_status"),
             "observed_value_usd": total_liquidity,
-            "attempts": attempt + 1,
+            "attempts": attempt_count,
             "source": "totalMarketLiquidity",
             "retry_after_seconds": FINAL_RUGCHECK_RETRY_DELAY_SECONDS,
             "required_on_retry": {
@@ -1923,7 +1988,7 @@ def _final_rugcheck_liquidity_check(
         ),
         "http_status": result.get("http_status"),
         "observed_value_usd": total_liquidity,
-        "attempts": attempt + 1,
+        "attempts": attempt_count,
         "source": "totalMarketLiquidity",
         "required": {
             "operator": ">=",
@@ -4523,18 +4588,27 @@ def scan_new_snapshots(*, historical_snapshot_id=None):
                                 seconds=FINAL_RUGCHECK_RETRY_DELAY_SECONDS
                             )
                         ).isoformat()
-                        _schedule_callout_snapshot_recheck(
+
+                        def schedule_test_only_rugcheck_confirmation():
+                            _schedule_callout_snapshot_recheck(
+                                connection,
+                                snapshot["id"],
+                                snapshot["mint"],
+                                next_attempt_at,
+                                reason="final_rugcheck_liquidity_confirmation",
+                            )
+
+                        run_write_transaction(
                             connection,
-                            snapshot["id"],
-                            snapshot["mint"],
-                            next_attempt_at,
-                            reason="final_rugcheck_liquidity_confirmation",
+                            "schedule_test_only_rugcheck_confirmation",
+                            schedule_test_only_rugcheck_confirmation,
+                            component="callout_scan",
                         )
                         LOGGER.info(
-                            "TEST ONLY RugCheck liquidity requires "
-                            "confirmation mint=%s snapshot_id=%s "
-                            "liquidity_usd=%s",
+                            "TEST ONLY RugCheck follow-up scheduled "
+                            "mint=%s snapshot_id=%s reason=%s liquidity_usd=%s",
                             snapshot["mint"], snapshot["id"],
+                            test_final_check.get("reason"),
                             test_final_check.get("observed_value_usd"),
                         )
                         continue
@@ -4657,13 +4731,13 @@ def scan_new_snapshots(*, historical_snapshot_id=None):
                             details=final_rugcheck_check,
                         )
                     LOGGER.info(
-                        "RugCheck confirmation scheduled mint=%s "
-                        "snapshot_id=%s main_status=%s test_only_status=%s "
+                        "RugCheck follow-up scheduled mint=%s "
+                        "snapshot_id=%s main_reason=%s test_only_reason=%s "
                         "main_liquidity=%s test_only_liquidity=%s",
                         snapshot["mint"], snapshot["id"],
-                        final_rugcheck_check.get("status"),
+                        final_rugcheck_check.get("reason"),
                         (
-                            test_final_rugcheck_check.get("status")
+                            test_final_rugcheck_check.get("reason")
                             if isinstance(test_final_rugcheck_check, dict)
                             else "not_eligible"
                         ),
