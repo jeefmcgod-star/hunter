@@ -1440,6 +1440,8 @@ def initialize_callout_schema(connection):
             discord_message_id TEXT,
             discord_sent_at TEXT,
             thesis_message_updated INTEGER NOT NULL DEFAULT 0,
+            access_mention_status TEXT NOT NULL DEFAULT 'sent',
+            access_mention_error TEXT,
             delivery_attempts INTEGER NOT NULL DEFAULT 0,
             next_attempt_at TEXT,
             last_error TEXT,
@@ -1563,10 +1565,26 @@ def initialize_callout_schema(connection):
             "PRAGMA table_info(test_only_callouts)"
         )
     }
+    add_test_only_access_mention_state = (
+        "access_mention_status" not in test_only_callout_columns
+    )
     if "thesis_message_updated" not in test_only_callout_columns:
         connection.execute(
             "ALTER TABLE test_only_callouts ADD COLUMN "
             "thesis_message_updated INTEGER NOT NULL DEFAULT 0"
+        )
+    for column, definition in (
+        ("access_mention_status", "TEXT NOT NULL DEFAULT 'sent'"),
+        ("access_mention_error", "TEXT"),
+    ):
+        if column not in test_only_callout_columns:
+            connection.execute(
+                f"ALTER TABLE test_only_callouts ADD COLUMN {column} {definition}"
+            )
+    if add_test_only_access_mention_state:
+        connection.execute(
+            """UPDATE test_only_callouts SET access_mention_status='pending'
+            WHERE delivery_status IN ('queued','sending')"""
         )
     if "peak_update_stage" not in callout_columns:
         connection.execute(

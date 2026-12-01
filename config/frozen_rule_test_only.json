@@ -1,12 +1,12 @@
 {
-  "name": "TEST ONLY pool buy_ratio_h24>=0.38 AND volume_to_market_cap_h24>=0.04",
+  "name": "TEST ONLY pool buy_ratio_h24>=0.45 AND volume_to_market_cap_h24>=0.04",
   "metric_set_label": "TEST ONLY",
   "group": "pool",
   "conditions": [
     {
       "field": "buy_ratio_h24",
       "op": ">=",
-      "value": 0.38
+      "value": 0.45
     },
     {
       "field": "volume_to_market_cap_h24",
@@ -14,5 +14,5 @@
       "value": 0.04
     }
   ],
-  "frozen_at": "2026-12-01T14:23:17Z"
+  "frozen_at": "2026-12-01T18:16:04Z"
 }

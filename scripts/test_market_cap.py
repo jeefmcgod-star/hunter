@@ -158,8 +158,8 @@ class MarketCapTests(unittest.TestCase):
 
     def test_h24_volume_ratio_requires_at_least_0_04x_market_cap(self):
         snapshot = {
-            "buys_h24": 55,
-            "sells_h24": 45,
+            "buys_h24": 50,
+            "sells_h24": 50,
             "pair_created_at_ms": None,
             "ts": "2025-01-01T00:00:00+00:00",
             "market_source_ts": "2025-01-01T00:00:00+00:00",
@@ -184,15 +184,15 @@ class MarketCapTests(unittest.TestCase):
             if condition["field"] == "buy_ratio_h24"
         )
         self.assertEqual(buy_ratio_condition["op"], ">=")
-        self.assertEqual(buy_ratio_condition["value"], 0.55)
-        self.assertEqual(_rule_values(snapshot)["buy_ratio_h24"], 0.55)
+        self.assertEqual(buy_ratio_condition["value"], 0.5)
+        self.assertEqual(_rule_values(snapshot)["buy_ratio_h24"], 0.5)
         checks = _mandatory_rule_checks(rule, _rule_values(snapshot))
         self.assertEqual(checks["buy_ratio_h24"]["status"], "PASS")
         self.assertEqual(checks["volume_to_market_cap_h24"]["status"], "PASS")
         self.assertTrue(_matches_rule(rule, _rule_values(snapshot)))
         below_buy_threshold = _mandatory_rule_checks(
             rule,
-            _rule_values({**snapshot, "buys_h24": 54, "sells_h24": 46}),
+            _rule_values({**snapshot, "buys_h24": 49, "sells_h24": 51}),
         )
         self.assertEqual(
             below_buy_threshold["buy_ratio_h24"]["status"], "FAIL"
@@ -213,7 +213,7 @@ class MarketCapTests(unittest.TestCase):
             _matches_rule(rule, _rule_values({**snapshot, "volume_h24_usd": None}))
         )
 
-    def test_test_only_rule_uses_38_percent_buy_ratio_and_4_percent_volume(self):
+    def test_test_only_rule_uses_45_percent_buy_ratio_and_4_percent_volume(self):
         test_rule = _read_rule("test_only")
         thresholds = {
             condition["field"]: condition["value"]
@@ -221,11 +221,11 @@ class MarketCapTests(unittest.TestCase):
         }
 
         self.assertEqual(test_rule["metric_set_label"], "TEST ONLY")
-        self.assertEqual(thresholds["buy_ratio_h24"], 0.38)
+        self.assertEqual(thresholds["buy_ratio_h24"], 0.45)
         self.assertEqual(thresholds["volume_to_market_cap_h24"], 0.04)
         snapshot = {
-            "buys_h24": 38,
-            "sells_h24": 62,
+            "buys_h24": 45,
+            "sells_h24": 55,
             "pair_created_at_ms": None,
             "ts": "2025-01-01T00:00:00+00:00",
             "market_source_ts": "2025-01-01T00:00:00+00:00",
@@ -237,7 +237,7 @@ class MarketCapTests(unittest.TestCase):
         self.assertEqual(checks["buy_ratio_h24"]["status"], "PASS")
         below_threshold = _mandatory_rule_checks(
             test_rule,
-            _rule_values({**snapshot, "buys_h24": 37, "sells_h24": 63}),
+            _rule_values({**snapshot, "buys_h24": 44, "sells_h24": 56}),
         )
         self.assertEqual(
             below_threshold["buy_ratio_h24"]["status"], "FAIL"

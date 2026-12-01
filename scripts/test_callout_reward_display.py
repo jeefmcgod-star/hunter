@@ -16,7 +16,9 @@ class CalloutRewardDisplayTests(unittest.TestCase):
             field for field in embed.fields if field.name == "Market cap"
         )
         self.assertEqual(market_cap.value, "$12,345.00")
-        self.assertIn("[MAIN]", embed.title)
+        self.assertNotIn("MAIN", embed.title)
+        self.assertNotIn("MAIN", embed.description)
+        self.assertNotIn("Metric set", [field.name for field in embed.fields])
 
     def test_test_only_callout_does_not_expose_internal_metric_label(self):
         embed = _callout_embed({

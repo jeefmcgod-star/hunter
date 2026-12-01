@@ -1306,9 +1306,9 @@ class CalloutThesisJobTests(unittest.TestCase):
                 """INSERT INTO test_only_callouts
                 (id,mint,stage,snapshot_id,callout_ts,entry_mcap,
                  decision_features_json,assessment_json,narrative_status,
-                 delivery_status,created_at,updated_at)
+                 delivery_status,access_mention_status,created_at,updated_at)
                 VALUES (7,'exact-mint','post-migration',42,?,25000,'{}',?,
-                        'pending','sending',?,?)""",
+                        'pending','sending','pending',?,?)""",
                 (now, json.dumps({"x_social_evidence": x_social_evidence}), now, now),
             )
             connection.execute(
@@ -1342,6 +1342,105 @@ class CalloutThesisJobTests(unittest.TestCase):
         ):
             self.assertTrue(callouts.mark_test_only_callout_sent(7, 457))
             self.assertFalse(callouts.mark_test_only_callout_sent(7, 457))
+
+    def test_test_only_access_mention_is_durable_after_delivery(self):
+        self._mark_test_only_sent()
+        with patch.object(
+            callouts, "_open_database", side_effect=self._open_database
+        ):
+            pending = callouts.get_pending_test_only_callout_access_mentions()
+            self.assertEqual([row["id"] for row in pending], [7])
+            self.assertTrue(
+                callouts.mark_test_only_callout_access_mention_sending(7)
+            )
+            self.assertFalse(
+                callouts.mark_test_only_callout_access_mention_sending(7)
+            )
+            callouts.mark_test_only_callout_access_mention_result(
+                7, sent=True
+            )
+            self.assertEqual(
+                callouts.get_pending_test_only_callout_access_mentions(), []
+            )
+            connection = self._open_database()
+            try:
+                status, error = connection.execute(
+                    """SELECT access_mention_status,access_mention_error
+                    FROM test_only_callouts WHERE id=7"""
+                ).fetchone()
+            finally:
+                connection.close()
+            self.assertEqual((status, error), ("sent", None))
+
+    def test_test_only_delivery_pings_access_role_in_test_channel(self):
+        async def dispatch():
+            bot = HunterBot(
+                command_prefix="!",
+                intents=discord.Intents.none(),
+            )
+            role = Mock()
+            role.id = 123
+            role.name = "Access"
+            role.mention = "<@&123>"
+            channel = Mock()
+            channel.guild.roles = [role]
+            channel.send = AsyncMock(
+                side_effect=[Mock(id=456), Mock(id=457)]
+            )
+            bot.test_only_callout_channel = channel
+            embed = discord.Embed(title="Test callout")
+            callout_record = {"id": 7, "mint": "test-mint"}
+
+            with (
+                patch(
+                    "scripts.run_discord_bot.get_queued_test_only_callouts",
+                    return_value=[callout_record],
+                ),
+                patch(
+                    "scripts.run_discord_bot."
+                    "get_pending_test_only_callout_access_mentions",
+                    return_value=[],
+                ),
+                patch(
+                    "scripts.run_discord_bot._callout_embed",
+                    return_value=embed,
+                ),
+                patch(
+                    "scripts.run_discord_bot."
+                    "mark_test_only_callout_sending",
+                    return_value=True,
+                ),
+                patch(
+                    "scripts.run_discord_bot."
+                    "mark_test_only_callout_sent",
+                    return_value=True,
+                ),
+                patch(
+                    "scripts.run_discord_bot."
+                    "mark_test_only_callout_access_mention_sending",
+                    return_value=True,
+                ),
+                patch(
+                    "scripts.run_discord_bot."
+                    "mark_test_only_callout_access_mention_result"
+                ) as mark_mention_result,
+            ):
+                await bot._dispatch_test_only_callouts()
+
+            self.assertEqual(channel.send.await_count, 2)
+            self.assertEqual(
+                channel.send.await_args_list[0].kwargs["embed"], embed
+            )
+            mention_call = channel.send.await_args_list[1]
+            self.assertEqual(mention_call.args, (role.mention,))
+            allowed_mentions = mention_call.kwargs["allowed_mentions"]
+            self.assertEqual(allowed_mentions.roles, [role])
+            self.assertFalse(allowed_mentions.users)
+            self.assertFalse(allowed_mentions.everyone)
+            mark_mention_result.assert_called_once_with(7, sent=True)
+            await bot.close()
+
+        asyncio.run(dispatch())
 
     def test_reconciliation_enqueues_only_sent_callouts_missing_jobs(self):
         connection = self._open_database()

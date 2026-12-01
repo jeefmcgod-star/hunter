@@ -81,7 +81,7 @@ FINAL_RUGCHECK_RETRY_FLOOR_USD = 6000.0
 FINAL_RUGCHECK_RETRY_PASS_USD = 11000.0
 FINAL_RUGCHECK_RETRY_DELAY_SECONDS = 15
 FINAL_RUGCHECK_CONFIRMATION_MAX_ATTEMPTS = 3
-SOLANA_TRACKER_MIN_LIQUIDITY_USD = 10500.0
+SOLANA_TRACKER_MIN_LIQUIDITY_USD = 11000.0
 TEST_ONLY_FINAL_RUGCHECK_RETRY_FLOOR_USD = 6000.0
 TEST_ONLY_FINAL_RUGCHECK_RETRY_PASS_USD = 10000.0
 TEST_ONLY_SOLANA_TRACKER_MIN_LIQUIDITY_USD = 11000.0
@@ -3960,9 +3960,9 @@ def _create_test_only_callout(
             """INSERT OR IGNORE INTO test_only_callouts
             (mint,stage,snapshot_id,callout_ts,entry_mcap,entry_price,
              entry_liquidity_usd,pair_address,dex_id,decision_features_json,
-             assessment_json,narrative_status,delivery_status,created_at,
-             updated_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,'pending','queued',?,?)""",
+             assessment_json,narrative_status,delivery_status,
+             access_mention_status,created_at,updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,'pending','queued','pending',?,?)""",
             (
                 snapshot["mint"], stage, snapshot["id"], snapshot["ts"],
                 snapshot.get("market_cap_usd"), snapshot.get("price_usd"),
@@ -5517,6 +5517,62 @@ def mark_callout_access_mention_result(callout_id, *, sent, error=None):
             connection, "mark_callout_access_mention_result",
             lambda: connection.execute(
                 """UPDATE automatic_callouts
+                SET access_mention_status=?,access_mention_error=?,updated_at=?
+                WHERE id=? AND access_mention_status='sending'""",
+                (status, None if sent else str(error or "send_failed")[:500],
+                 _now(), callout_id),
+            ),
+            component="callout_delivery",
+        )
+    finally:
+        connection.close()
+
+
+def get_pending_test_only_callout_access_mentions(limit=25):
+    """Return durable role-mention work for delivered TEST ONLY callouts."""
+    connection = _open_database()
+    try:
+        return [dict(row) for row in connection.execute(
+            """SELECT id,mint,discord_channel_id,discord_message_id
+            FROM test_only_callouts
+            WHERE delivery_status='sent' AND access_mention_status='pending'
+            ORDER BY id LIMIT ?""",
+            (max(1, int(limit)),),
+        )]
+    finally:
+        connection.close()
+
+
+def mark_test_only_callout_access_mention_sending(callout_id):
+    connection = _open_database()
+    try:
+        changed, _ = run_write_transaction(
+            connection, "mark_test_only_callout_access_mention_sending",
+            lambda: connection.execute(
+                """UPDATE test_only_callouts
+                SET access_mention_status='sending',access_mention_error=NULL,
+                    updated_at=?
+                WHERE id=? AND delivery_status='sent'
+                  AND access_mention_status='pending'""",
+                (_now(), callout_id),
+            ).rowcount,
+            component="callout_delivery",
+        )
+        return bool(changed)
+    finally:
+        connection.close()
+
+
+def mark_test_only_callout_access_mention_result(
+    callout_id, *, sent, error=None
+):
+    connection = _open_database()
+    try:
+        status = "sent" if sent else "failed"
+        run_write_transaction(
+            connection, "mark_test_only_callout_access_mention_result",
+            lambda: connection.execute(
+                """UPDATE test_only_callouts
                 SET access_mention_status=?,access_mention_error=?,updated_at=?
                 WHERE id=? AND access_mention_status='sending'""",
                 (status, None if sent else str(error or "send_failed")[:500],

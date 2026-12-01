@@ -1190,8 +1190,8 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
             mint=mint,
             dex_id="pumpswap",
             liquidity_usd=12_000,
-            buys_h24=38,
-            sells_h24=62,
+            buys_h24=45,
+            sells_h24=55,
         )
         initial = {
             "status": "RETRY",
@@ -1247,7 +1247,8 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
                 (mint,),
             ).fetchone()[0]
             test_callout = connection.execute(
-                """SELECT delivery_status,assessment_json
+                """SELECT delivery_status,assessment_json,
+                          access_mention_status
                 FROM test_only_callouts WHERE snapshot_id=?""",
                 (snapshot_id,),
             ).fetchone()
@@ -1262,6 +1263,7 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
         self.assertEqual(main_count, 0)
         self.assertIsNotNone(test_callout)
         self.assertEqual(test_callout[0], "queued")
+        self.assertEqual(test_callout[2], "pending")
         self.assertEqual(
             json.loads(test_callout[1])["metric_set"], "TEST ONLY"
         )
@@ -1269,7 +1271,7 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
         self.assertEqual(
             json.loads(test_decision[1])["frozen_rule"]["criteria"]
             ["buy_ratio_h24"]["required"]["value"],
-            0.38,
+            0.45,
         )
 
         connection = sqlite3.connect(self.database_path)

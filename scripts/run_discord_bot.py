@@ -39,6 +39,7 @@ from app.callouts import (
     get_queued_test_only_callouts,
     get_pending_callout_outcome_updates,
     get_pending_callout_access_mentions,
+    get_pending_test_only_callout_access_mentions,
     get_pending_callout_thesis_message_updates,
     initialize_callouts,
     mark_callout_delivery_error,
@@ -53,6 +54,8 @@ from app.callouts import (
     mark_test_only_callout_sent,
     mark_callout_access_mention_sending,
     mark_callout_access_mention_result,
+    mark_test_only_callout_access_mention_sending,
+    mark_test_only_callout_access_mention_result,
     process_next_callout_thesis_job,
     scan_new_snapshots,
 )
@@ -660,24 +663,15 @@ def _callout_embed(callout):
     token_heading = (
         f"[{token_title}]({dexscreener_url})" if is_tek_coin else token_title
     )
-    show_metric_label = metric_set != "TEST ONLY"
-    metric_heading = (
-        f"**{metric_set} METRICS**\n" if show_metric_label else ""
-    )
     embed = discord.Embed(
-        title=(
-            f"[{metric_set}] {token_title}" if show_metric_label
-            else token_title
-        )[:256],
+        title=token_title[:256],
         description=(
-            f"{metric_heading}**{token_heading}**\n**Mint:** `{mint}`"
-            if is_tek_coin else f"{metric_heading}**Mint:** `{mint}`"
+            f"**{token_heading}**\n**Mint:** `{mint}`"
+            if is_tek_coin else f"**Mint:** `{mint}`"
         ),
         url=None if is_tek_coin else dexscreener_url,
         color=0xE67E22 if metric_set == "TEST ONLY" else 0x4169E1,
     )
-    if show_metric_label:
-        embed.add_field(name="Metric set", value=metric_set, inline=False)
     image_url = profile.get("image_url")
     if isinstance(image_url, str) and image_url.startswith("https://"):
         embed.set_image(url=image_url)
@@ -1007,7 +1001,10 @@ class HunterBot(commands.Bot):
 
     async def _dispatch_test_only_callouts(self):
         pending = await asyncio.to_thread(get_queued_test_only_callouts)
-        if not pending:
+        pending_mentions = await asyncio.to_thread(
+            get_pending_test_only_callout_access_mentions
+        )
+        if not pending and not pending_mentions:
             return
         loop = asyncio.get_running_loop()
         if loop.time() < self._test_only_channel_retry_at:
@@ -1030,6 +1027,9 @@ class HunterBot(commands.Bot):
                     getattr(error, "status", "unknown"),
                 )
                 return
+
+        for callout in pending_mentions:
+            await self._send_access_role_mention(callout, test_only=True)
 
         for callout in pending:
             try:
@@ -1109,6 +1109,9 @@ class HunterBot(commands.Bot):
                         callout["id"],
                         message.id,
                         TEST_ONLY_CALLOUT_CHANNEL_ID,
+                    )
+                    await self._send_access_role_mention(
+                        callout, test_only=True
                     )
 
     async def _callout_dispatch_loop(self):
@@ -1460,14 +1463,24 @@ class HunterBot(commands.Bot):
                 logger.exception("Automatic callout dispatch failed.")
             await asyncio.sleep(CALLOUT_DISPATCH_SECONDS)
 
-    async def _send_access_role_mention(self, callout):
+    async def _send_access_role_mention(self, callout, *, test_only=False):
         callout_id = callout.get("id")
+        if test_only:
+            channel = self.test_only_callout_channel
+            mark_sending = mark_test_only_callout_access_mention_sending
+            mark_result = mark_test_only_callout_access_mention_result
+            metric_set = "TEST ONLY"
+        else:
+            channel = self.callout_channel
+            mark_sending = mark_callout_access_mention_sending
+            mark_result = mark_callout_access_mention_result
+            metric_set = "MAIN"
         started = await asyncio.to_thread(
-            mark_callout_access_mention_sending, callout_id
+            mark_sending, callout_id
         )
         if not started:
             return
-        guild = getattr(self.callout_channel, "guild", None)
+        guild = getattr(channel, "guild", None)
         role = next((
             candidate for candidate in getattr(guild, "roles", ())
             if candidate.name.casefold() == "access"
@@ -1481,26 +1494,29 @@ class HunterBot(commands.Bot):
                 ), None)
             except Exception as error:
                 await asyncio.to_thread(
-                    mark_callout_access_mention_result, callout_id,
+                    mark_result, callout_id,
                     sent=False, error=f"role_lookup_failed:{type(error).__name__}",
                 )
                 logger.exception(
-                    "Could not resolve the Access role after callout id=%s.",
+                    "Could not resolve the Access role after %s callout id=%s.",
+                    metric_set,
                     callout_id,
                 )
                 return
         if role is None:
             await asyncio.to_thread(
-                mark_callout_access_mention_result, callout_id,
+                mark_result, callout_id,
                 sent=False, error="access_role_not_found",
             )
             logger.error(
-                "Access role was not found after callout id=%s; mention skipped.",
+                "Access role was not found after %s callout id=%s; "
+                "mention skipped.",
+                metric_set,
                 callout_id,
             )
             return
         try:
-            await self.callout_channel.send(
+            await channel.send(
                 role.mention,
                 allowed_mentions=discord.AllowedMentions(
                     roles=[role], users=False, everyone=False,
@@ -1509,19 +1525,22 @@ class HunterBot(commands.Bot):
             )
         except Exception as error:
             await asyncio.to_thread(
-                mark_callout_access_mention_result, callout_id,
+                mark_result, callout_id,
                 sent=False, error=f"{type(error).__name__}: {error}",
             )
             logger.exception(
-                "Could not send Access role mention after callout id=%s.",
+                "Could not send Access role mention after %s callout id=%s.",
+                metric_set,
                 callout_id,
             )
             return
         await asyncio.to_thread(
-            mark_callout_access_mention_result, callout_id, sent=True
+            mark_result, callout_id, sent=True
         )
         logger.info(
-            "Sent Access role mention after callout id=%s.", callout_id
+            "Sent Access role mention after %s callout id=%s.",
+            metric_set,
+            callout_id,
         )
 
 

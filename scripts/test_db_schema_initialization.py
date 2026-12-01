@@ -67,6 +67,23 @@ class DatabaseSchemaInitializationTests(unittest.TestCase):
         connection = sqlite3.connect(":memory:")
         try:
             db.initialize_callout_schema(connection)
+            for callout_id, delivery_status in ((1, "queued"), (2, "sent")):
+                connection.execute(
+                    """INSERT INTO test_only_callouts
+                    (id,mint,stage,snapshot_id,callout_ts,
+                     decision_features_json,assessment_json,delivery_status,
+                     created_at,updated_at)
+                    VALUES (?,?,'post-migration',?,?, '{}','{}',?,?,?)""",
+                    (
+                        callout_id,
+                        f"legacy-{callout_id}",
+                        callout_id,
+                        "2026-01-01T00:00:00+00:00",
+                        delivery_status,
+                        "2026-01-01T00:00:00+00:00",
+                        "2026-01-01T00:00:00+00:00",
+                    ),
+                )
             connection.execute(
                 "ALTER TABLE callout_thesis_jobs DROP COLUMN recovery_count"
             )
@@ -77,6 +94,14 @@ class DatabaseSchemaInitializationTests(unittest.TestCase):
             connection.execute(
                 "ALTER TABLE test_only_callouts "
                 "DROP COLUMN thesis_message_updated"
+            )
+            connection.execute(
+                "ALTER TABLE test_only_callouts "
+                "DROP COLUMN access_mention_error"
+            )
+            connection.execute(
+                "ALTER TABLE test_only_callouts "
+                "DROP COLUMN access_mention_status"
             )
             connection.commit()
             db.initialize_callout_schema(connection)
@@ -101,6 +126,15 @@ class DatabaseSchemaInitializationTests(unittest.TestCase):
             }
             self.assertIn("recovery_count", test_only_job_columns)
             self.assertIn("thesis_message_updated", test_only_callout_columns)
+            self.assertIn("access_mention_status", test_only_callout_columns)
+            self.assertIn("access_mention_error", test_only_callout_columns)
+            self.assertEqual(
+                connection.execute(
+                    """SELECT id,access_mention_status FROM test_only_callouts
+                    ORDER BY id"""
+                ).fetchall(),
+                [(1, "pending"), (2, "sent")],
+            )
             db.initialize_callout_schema(connection)
             self.assertEqual(
                 sum(

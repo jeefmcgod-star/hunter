@@ -1828,10 +1828,10 @@ class SolanaTrackerExactPoolLiquidityTests(unittest.TestCase):
 
     def test_main_and_test_only_exact_pool_liquidity_thresholds(self):
         main_below = callouts._solana_tracker_exact_pool_liquidity_gate(
-            self._snapshot(10499.99)
+            self._snapshot(10999.99)
         )
         main_at_threshold = callouts._solana_tracker_exact_pool_liquidity_gate(
-            self._snapshot(10500.0)
+            self._snapshot(11000.0)
         )
         test_only_below = callouts._solana_tracker_exact_pool_liquidity_gate(
             self._snapshot(10999.99),
@@ -1843,7 +1843,7 @@ class SolanaTrackerExactPoolLiquidityTests(unittest.TestCase):
         )
 
         self.assertEqual(main_below["status"], "FAIL")
-        self.assertEqual(main_below["required"]["value_usd"], 10500.0)
+        self.assertEqual(main_below["required"]["value_usd"], 11000.0)
         self.assertEqual(main_at_threshold["status"], "PASS")
         self.assertEqual(test_only_below["status"], "FAIL")
         self.assertEqual(test_only_below["required"]["value_usd"], 11000.0)
