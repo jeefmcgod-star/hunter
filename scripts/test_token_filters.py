@@ -1108,6 +1108,128 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
         self.assertEqual(decision_status, "INELIGIBLE")
         self.assertEqual(callout_count, 0)
 
+    def test_test_only_metrics_queue_separate_callout_when_main_buy_ratio_fails(self):
+        mint = "test-only-buy-ratio-mint"
+        snapshot_id = self._insert_candidate(
+            stage="post-migration",
+            market_cap=30_000,
+            mint=mint,
+            dex_id="pumpswap",
+            liquidity_usd=12_000,
+            buys_h24=50,
+            sells_h24=50,
+        )
+        initial = {
+            "status": "RETRY",
+            "action": "defer",
+            "reason": "final_rugcheck_confirmation_retry_required",
+            "observed_value_usd": 8_000,
+            "required_on_retry": {"operator": ">=", "value_usd": 10_500},
+        }
+        with patch.object(
+            callouts,
+            "_final_rugcheck_liquidity_check",
+            return_value=initial,
+        ) as rugcheck:
+            self.assertEqual(self._scan(), 0)
+        rugcheck.assert_called_once_with(
+            mint, retry_attempt=False, metric_set="test_only"
+        )
+
+        connection = sqlite3.connect(self.database_path)
+        connection.execute(
+            """UPDATE callout_snapshot_rechecks
+            SET next_attempt_at='2000-01-01T00:00:00+00:00'
+            WHERE snapshot_id=?""",
+            (snapshot_id,),
+        )
+        connection.commit()
+        connection.close()
+
+        with patch.object(
+            callouts,
+            "_final_rugcheck_liquidity_check",
+            return_value={
+                "status": "PASS",
+                "action": "allow",
+                "reason": "final_rugcheck_retry_liquidity_at_or_above_threshold",
+                "observed_value_usd": 10_500,
+                "required": {"operator": ">=", "value_usd": 10_500},
+            },
+        ) as rugcheck:
+            self.assertEqual(self._scan(), 1)
+        rugcheck.assert_called_once_with(
+            mint, retry_attempt=True, metric_set="test_only"
+        )
+
+        connection = sqlite3.connect(self.database_path)
+        try:
+            main_count = connection.execute(
+                "SELECT COUNT(*) FROM automatic_callouts WHERE mint=?",
+                (mint,),
+            ).fetchone()[0]
+            test_callout = connection.execute(
+                """SELECT delivery_status,assessment_json
+                FROM test_only_callouts WHERE snapshot_id=?""",
+                (snapshot_id,),
+            ).fetchone()
+            test_decision = connection.execute(
+                """SELECT decision_status,checks_json
+                FROM test_only_callout_eligibility_decisions
+                WHERE snapshot_id=?""",
+                (snapshot_id,),
+            ).fetchone()
+        finally:
+            connection.close()
+        self.assertEqual(main_count, 0)
+        self.assertIsNotNone(test_callout)
+        self.assertEqual(test_callout[0], "queued")
+        self.assertEqual(
+            json.loads(test_callout[1])["metric_set"], "TEST ONLY"
+        )
+        self.assertEqual(test_decision[0], "ELIGIBLE")
+        self.assertEqual(
+            json.loads(test_decision[1])["frozen_rule"]["criteria"]
+            ["buy_ratio_h24"]["required"]["value"],
+            0.4,
+        )
+
+        connection = sqlite3.connect(self.database_path)
+        connection.execute(
+            """UPDATE test_only_callouts
+            SET next_attempt_at='2999-01-01T00:00:00+00:00'
+            WHERE snapshot_id=?""",
+            (snapshot_id,),
+        )
+        connection.commit()
+        connection.close()
+
+        def open_test_database():
+            connection = sqlite3.connect(self.database_path)
+            connection.row_factory = sqlite3.Row
+            return connection
+
+        with patch.object(
+            callouts, "_open_database", side_effect=open_test_database
+        ):
+            self.assertEqual(callouts.get_queued_test_only_callouts(), [])
+
+        connection = sqlite3.connect(self.database_path)
+        connection.execute(
+            """UPDATE test_only_callouts
+            SET next_attempt_at='2000-01-01T00:00:00+00:00'
+            WHERE snapshot_id=?""",
+            (snapshot_id,),
+        )
+        connection.commit()
+        connection.close()
+        with patch.object(
+            callouts, "_open_database", side_effect=open_test_database
+        ):
+            self.assertEqual(
+                len(callouts.get_queued_test_only_callouts()), 1
+            )
+
     def test_market_cap_above_100k_blocks_callout_without_stopping_tracking(self):
         mint = "mint-post-migration-100001"
         self._insert_candidate(

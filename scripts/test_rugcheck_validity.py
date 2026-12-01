@@ -1552,48 +1552,48 @@ class RugCheckValidityTests(unittest.TestCase):
 
 
 class FinalRugCheckLiquidityTests(unittest.TestCase):
-    def test_initial_check_below_9000_blocks_confirmation(self):
+    def test_main_initial_check_below_11000_blocks_confirmation(self):
         with patch(
             "app.callouts._fetch_final_rugcheck_report",
             return_value={
                 "http_status": 200,
                 "succeeded": True,
-                "report": {"totalMarketLiquidity": 8999.99},
+                "report": {"totalMarketLiquidity": 10999.99},
             },
         ):
             result = callouts._final_rugcheck_liquidity_check("mint")
 
         self.assertEqual(result["status"], "FAIL")
         self.assertEqual(result["action"], "block")
-        self.assertEqual(result["observed_value_usd"], 8999.99)
-        self.assertEqual(result["required"]["value_usd"], 9000.0)
+        self.assertEqual(result["observed_value_usd"], 10999.99)
+        self.assertEqual(result["required"]["value_usd"], 11000.0)
         self.assertEqual(result["source"], "totalMarketLiquidity")
 
-    def test_initial_check_at_9000_schedules_confirmation(self):
+    def test_main_initial_check_at_11000_schedules_confirmation(self):
         with patch(
             "app.callouts._fetch_final_rugcheck_report",
             return_value={
                 "http_status": 200,
                 "succeeded": True,
-                "report": {"totalMarketLiquidity": 9000.0},
+                "report": {"totalMarketLiquidity": 11000.0},
             },
         ) as fetch:
             result = callouts._final_rugcheck_liquidity_check("mint")
 
         self.assertEqual(result["status"], "RETRY")
         self.assertEqual(result["action"], "defer")
-        self.assertEqual(result["observed_value_usd"], 9000.0)
+        self.assertEqual(result["observed_value_usd"], 11000.0)
         self.assertEqual(result["retry_after_seconds"], 15)
-        self.assertEqual(result["required_on_retry"]["value_usd"], 10500.0)
+        self.assertEqual(result["required_on_retry"]["value_usd"], 11000.0)
         fetch.assert_called_once()
 
-    def test_confirmation_at_10500_passes_inclusive_minimum(self):
+    def test_main_confirmation_at_11000_passes_inclusive_minimum(self):
         with patch(
             "app.callouts._fetch_final_rugcheck_report",
             return_value={
                 "http_status": 200,
                 "succeeded": True,
-                "report": {"totalMarketLiquidity": 10500.0},
+                "report": {"totalMarketLiquidity": 11000.0},
             },
         ):
             result = callouts._final_rugcheck_liquidity_check(
@@ -1602,15 +1602,15 @@ class FinalRugCheckLiquidityTests(unittest.TestCase):
 
         self.assertEqual(result["status"], "PASS")
         self.assertEqual(result["required"]["operator"], ">=")
-        self.assertEqual(result["required"]["value_usd"], 10500.0)
+        self.assertEqual(result["required"]["value_usd"], 11000.0)
 
-    def test_confirmation_below_10500_fails(self):
+    def test_main_confirmation_below_11000_fails(self):
         with patch(
             "app.callouts._fetch_final_rugcheck_report",
             return_value={
                 "http_status": 200,
                 "succeeded": True,
-                "report": {"totalMarketLiquidity": 10499.99},
+                "report": {"totalMarketLiquidity": 10999.99},
             },
         ):
             result = callouts._final_rugcheck_liquidity_check(
@@ -1618,7 +1618,36 @@ class FinalRugCheckLiquidityTests(unittest.TestCase):
             )
 
         self.assertEqual(result["status"], "FAIL")
-        self.assertEqual(result["required"]["value_usd"], 10500.0)
+        self.assertEqual(result["required"]["value_usd"], 11000.0)
+
+    def test_test_only_initial_and_confirmation_thresholds_are_distinct(self):
+        with patch(
+            "app.callouts._fetch_final_rugcheck_report",
+            return_value={
+                "http_status": 200,
+                "succeeded": True,
+                "report": {"totalMarketLiquidity": 6000.0},
+            },
+        ):
+            initial = callouts._final_rugcheck_liquidity_check(
+                "mint", metric_set="test_only"
+            )
+        self.assertEqual(initial["status"], "RETRY")
+        self.assertEqual(initial["required_on_retry"]["value_usd"], 10500.0)
+
+        with patch(
+            "app.callouts._fetch_final_rugcheck_report",
+            return_value={
+                "http_status": 200,
+                "succeeded": True,
+                "report": {"totalMarketLiquidity": 10500.0},
+            },
+        ):
+            confirmation = callouts._final_rugcheck_liquidity_check(
+                "mint", retry_attempt=True, metric_set="test_only"
+            )
+        self.assertEqual(confirmation["status"], "PASS")
+        self.assertEqual(confirmation["required"]["value_usd"], 10500.0)
 
     def test_zero_final_liquidity_is_deferred_for_scheduled_retry(self):
         with patch(
@@ -1665,6 +1694,46 @@ class FinalRugCheckLiquidityTests(unittest.TestCase):
 
         self.assertEqual(result["status"], "FAIL")
         self.assertEqual(result["action"], "block")
+
+
+class SolanaTrackerExactPoolLiquidityTests(unittest.TestCase):
+    def _snapshot(self, liquidity):
+        observed_at = datetime.now(timezone.utc).isoformat()
+        return {
+            "mint": "mint",
+            "target_token_mint": "mint",
+            "pair_address": "pool",
+            "market_source": "solana_tracker",
+            "market_data_status": "complete",
+            "pairing_status": "verified_exact_mint",
+            "market_source_ts": observed_at,
+            "eligibility_as_of": observed_at,
+            "ts": observed_at,
+            "liquidity_usd": liquidity,
+        }
+
+    def test_main_and_test_only_exact_pool_liquidity_thresholds(self):
+        main_below = callouts._solana_tracker_exact_pool_liquidity_gate(
+            self._snapshot(10499.99)
+        )
+        main_at_threshold = callouts._solana_tracker_exact_pool_liquidity_gate(
+            self._snapshot(10500.0)
+        )
+        test_only_below = callouts._solana_tracker_exact_pool_liquidity_gate(
+            self._snapshot(10999.99),
+            callouts.TEST_ONLY_SOLANA_TRACKER_MIN_LIQUIDITY_USD,
+        )
+        test_only_at_threshold = callouts._solana_tracker_exact_pool_liquidity_gate(
+            self._snapshot(11000.0),
+            callouts.TEST_ONLY_SOLANA_TRACKER_MIN_LIQUIDITY_USD,
+        )
+
+        self.assertEqual(main_below["status"], "FAIL")
+        self.assertEqual(main_below["required"]["value_usd"], 10500.0)
+        self.assertEqual(main_at_threshold["status"], "PASS")
+        self.assertEqual(test_only_below["status"], "FAIL")
+        self.assertEqual(test_only_below["required"]["value_usd"], 11000.0)
+        self.assertEqual(test_only_at_threshold["status"], "PASS")
 
 
 if __name__ == "__main__":

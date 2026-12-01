@@ -129,6 +129,10 @@ class DiscordDnsRecoveryTests(unittest.IsolatedAsyncioTestCase):
         bot.is_closed = Mock(return_value=False)
         with (
             patch.object(run_discord_bot, "get_queued_callouts", return_value=[callout]),
+            patch.object(
+                run_discord_bot, "get_queued_test_only_callouts",
+                return_value=[],
+            ),
             patch.object(run_discord_bot, "_callout_embed", return_value=object()),
             patch.object(run_discord_bot, "mark_callout_sending", return_value=True),
             patch.object(run_discord_bot, "mark_callout_delivery_error") as mark_error,
@@ -148,6 +152,42 @@ class DiscordDnsRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("before delivery", mark_error.call_args.args[1])
         self.assertTrue(mark_error.call_args.args[2])
 
+    async def test_test_only_callout_uses_its_separate_channel(self):
+        callout = {"id": 29}
+        bot = run_discord_bot.HunterBot(
+            command_prefix="!", intents=discord.Intents.none()
+        )
+        bot.test_only_callout_channel = Mock()
+        bot.test_only_callout_channel.send = AsyncMock(
+            return_value=Mock(id=98765)
+        )
+        with (
+            patch.object(
+                run_discord_bot,
+                "get_queued_test_only_callouts",
+                return_value=[callout],
+            ),
+            patch.object(run_discord_bot, "_callout_embed", return_value=object()),
+            patch.object(
+                run_discord_bot,
+                "mark_test_only_callout_sending",
+                return_value=True,
+            ) as mark_sending,
+            patch.object(
+                run_discord_bot,
+                "mark_test_only_callout_sent",
+                return_value=True,
+            ) as mark_sent,
+            patch.object(
+                run_discord_bot, "TEST_ONLY_CALLOUT_CHANNEL_ID", 654321
+            ),
+        ):
+            await bot._dispatch_test_only_callouts()
+
+        bot.test_only_callout_channel.send.assert_awaited_once()
+        mark_sending.assert_called_once_with(29, 654321)
+        mark_sent.assert_called_once_with(29, 98765)
+
     async def test_inaccessible_callout_channel_is_logged_and_retried_slowly(self):
         response = Mock(status=403, reason="Forbidden")
         forbidden = discord.Forbidden(
@@ -162,6 +202,10 @@ class DiscordDnsRecoveryTests(unittest.IsolatedAsyncioTestCase):
         bot.fetch_channel = AsyncMock(side_effect=forbidden)
         with (
             patch.object(run_discord_bot, "get_queued_callouts", return_value=[]),
+            patch.object(
+                run_discord_bot, "get_queued_test_only_callouts",
+                return_value=[],
+            ),
             patch.object(
                 run_discord_bot.asyncio,
                 "sleep",
@@ -189,6 +233,7 @@ class DiscordDnsRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 patch.dict(os.environ, {
                     "DISCORD_BOT_TOKEN": "test-token",
                     "HUNTER_CALLOUT_CHANNEL_ID": "123456",
+                    "HUNTER_TEST_ONLY_CALLOUT_CHANNEL_ID": "654321",
                 }),
                 patch.object(run_discord_bot, "_configure_logging"),
                 patch.object(run_discord_bot, "runtime_lock_path", return_value=lock_path),

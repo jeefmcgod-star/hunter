@@ -58,7 +58,9 @@ def apply_volume_schedule(rule, now=None):
         f"{item.get('field')}{item.get('op')}{item.get('value')}"
         for item in scheduled_rule.get("conditions", [])
     )
-    scheduled_rule["name"] = f"pool {conditions_text}"
+    label = rule.get("metric_set_label")
+    prefix = f"{label} " if isinstance(label, str) and label else ""
+    scheduled_rule["name"] = f"{prefix}pool {conditions_text}"
     scheduled_rule["volume_threshold_schedule"] = {
         **schedule,
         "active_minimum": minimum,

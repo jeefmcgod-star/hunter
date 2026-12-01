@@ -1,11 +1,12 @@
 {
-  "name": "pool buy_ratio_h24>=0.40 AND volume_to_market_cap_h24>=0.04",
+  "name": "MAIN pool buy_ratio_h24>=0.55 AND volume_to_market_cap_h24>=0.04",
+  "metric_set_label": "MAIN",
   "group": "pool",
   "conditions": [
     {
       "field": "buy_ratio_h24",
       "op": ">=",
-      "value": 0.40
+      "value": 0.55
     },
     {
       "field": "volume_to_market_cap_h24",

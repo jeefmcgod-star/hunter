@@ -77,11 +77,15 @@ CALLOUT_OUTCOME_MAX_GAP_MINUTES = 75
 CALLOUT_HIGH_VOLUME_TO_MARKET_CAP_PREFERENCE = 1.7
 CALLOUT_FEE_MAX_AGE = timedelta(hours=25)
 CALLOUT_SECURITY_MAX_AGE = timedelta(minutes=2)
-FINAL_RUGCHECK_RETRY_FLOOR_USD = 6500.0
-FINAL_RUGCHECK_RETRY_PASS_USD = 12000.0
+FINAL_RUGCHECK_RETRY_FLOOR_USD = 11000.0
+FINAL_RUGCHECK_RETRY_PASS_USD = 11000.0
 FINAL_RUGCHECK_RETRY_DELAY_SECONDS = 15
 FINAL_RUGCHECK_CONFIRMATION_MAX_ATTEMPTS = 3
 SOLANA_TRACKER_MIN_LIQUIDITY_USD = 10500.0
+TEST_ONLY_FINAL_RUGCHECK_RETRY_FLOOR_USD = 6000.0
+TEST_ONLY_FINAL_RUGCHECK_RETRY_PASS_USD = 10500.0
+TEST_ONLY_SOLANA_TRACKER_MIN_LIQUIDITY_USD = 11000.0
+TEST_ONLY_METRIC_SET_LABEL = "TEST ONLY"
 FINAL_RUGCHECK_REQUEST_LOCK = threading.Lock()
 FINAL_RUGCHECK_LAST_REQUEST_AT = None
 CALLOUT_HOLDER_CONCENTRATION_LIMITS_PCT = {
@@ -624,8 +628,35 @@ def _metric_observations(metrics, coverage):
     }
 
 
-def _read_rule():
-    path = ROOT / "config" / "frozen_rule_b.json"
+def _eligibility_decision_table(metric_set):
+    if metric_set == "main":
+        return "callout_eligibility_decisions"
+    if metric_set == "test_only":
+        return "test_only_callout_eligibility_decisions"
+    raise ValueError(f"Unknown callout metric set: {metric_set!r}")
+
+
+def _read_eligibility_checks(connection, snapshot_id, metric_set):
+    row = connection.execute(
+        f"SELECT checks_json FROM {_eligibility_decision_table(metric_set)} "
+        "WHERE snapshot_id=?",
+        (snapshot_id,),
+    ).fetchone()
+    checks = _decoded_json(row["checks_json"]) if row is not None else {}
+    return checks if isinstance(checks, dict) else {}
+
+
+def _read_rule(metric_set="main"):
+    filename = (
+        "frozen_rule_b.json"
+        if metric_set == "main"
+        else "frozen_rule_test_only.json"
+        if metric_set == "test_only"
+        else None
+    )
+    if filename is None:
+        raise ValueError(f"Unknown callout metric set: {metric_set!r}")
+    path = ROOT / "config" / filename
     with path.open(encoding="utf-8") as source:
         rule = json.load(source)
     if rule.get("group") != "pool" or not isinstance(
@@ -918,7 +949,8 @@ def _discard_failed_migration(connection, snapshot, stage, checks):
 
 
 def _persist_eligibility_decision(
-    connection, snapshot, stage, checks, *, decision_status=None
+    connection, snapshot, stage, checks, *, decision_status=None,
+    metric_set="main",
 ):
     if connection is None or snapshot.get("id") is None:
         return
@@ -947,10 +979,12 @@ def _persist_eligibility_decision(
         )
         else "INELIGIBLE"
     )
+    decision_table = _eligibility_decision_table(metric_set)
+
     def persist():
         evaluated_at = _now()
         connection.execute(
-            """INSERT INTO callout_eligibility_decisions
+            f"""INSERT INTO {decision_table}
             (snapshot_id,mint,stage,decision_status,checks_json,evaluated_at)
             VALUES (?,?,?,?,?,?)
             ON CONFLICT(snapshot_id) DO UPDATE SET
@@ -963,6 +997,8 @@ def _persist_eligibility_decision(
                 _json(checks), evaluated_at,
             ),
         )
+        if metric_set != "main":
+            return
         _discard_failed_migration(connection, snapshot, stage, checks)
         enrichment_event_id = snapshot.get("lifecycle_migration_signature")
         if isinstance(enrichment_event_id, str) and enrichment_event_id:
@@ -1657,7 +1693,9 @@ def _rugcheck_market_risk_matches_snapshot(report_json, mint, pair_address):
     )
 
 
-def _solana_tracker_exact_pool_liquidity_gate(snapshot):
+def _solana_tracker_exact_pool_liquidity_gate(
+    snapshot, minimum_usd=SOLANA_TRACKER_MIN_LIQUIDITY_USD
+):
     """Require fresh exact-mint Solana Tracker pool liquidity."""
     mint = snapshot.get("mint")
     pair = snapshot.get("pair_address")
@@ -1687,13 +1725,13 @@ def _solana_tracker_exact_pool_liquidity_gate(snapshot):
             "pair_address": pair,
             "market_source_ts": snapshot.get("market_source_ts"),
         }
-    passed = liquidity >= SOLANA_TRACKER_MIN_LIQUIDITY_USD
+    passed = liquidity >= minimum_usd
     return {
         "status": "PASS" if passed else "FAIL",
         "observed_value_usd": liquidity,
         "required": {
             "operator": ">=",
-            "value_usd": SOLANA_TRACKER_MIN_LIQUIDITY_USD,
+            "value_usd": minimum_usd,
         },
         "source": "Solana Tracker exact-mint snapshot liquidity_usd",
         "pair_address": pair,
@@ -1747,12 +1785,21 @@ def _fetch_final_rugcheck_report(mint, *, immediate=False):
     }
 
 
-def _final_rugcheck_liquidity_check(mint, *, retry_attempt=False):
+def _final_rugcheck_liquidity_check(
+    mint, *, retry_attempt=False, metric_set="main"
+):
+    if metric_set == "main":
+        retry_floor_usd = FINAL_RUGCHECK_RETRY_FLOOR_USD
+        retry_pass_usd = FINAL_RUGCHECK_RETRY_PASS_USD
+    elif metric_set == "test_only":
+        retry_floor_usd = TEST_ONLY_FINAL_RUGCHECK_RETRY_FLOOR_USD
+        retry_pass_usd = TEST_ONLY_FINAL_RUGCHECK_RETRY_PASS_USD
+    else:
+        raise ValueError(f"Unknown callout metric set: {metric_set!r}")
     required_liquidity = {
         "operator": ">=",
         "value_usd": (
-            FINAL_RUGCHECK_RETRY_PASS_USD if retry_attempt
-            else FINAL_RUGCHECK_RETRY_FLOOR_USD
+            retry_pass_usd if retry_attempt else retry_floor_usd
         ),
     }
     # The initial gate schedules this confirmation 15 seconds later. If the
@@ -1838,7 +1885,7 @@ def _final_rugcheck_liquidity_check(mint, *, retry_attempt=False):
             "required": required_liquidity,
         }
 
-    if total_liquidity < FINAL_RUGCHECK_RETRY_FLOOR_USD:
+    if total_liquidity < retry_floor_usd:
         return {
             "status": "FAIL",
             "action": "block",
@@ -1862,11 +1909,11 @@ def _final_rugcheck_liquidity_check(mint, *, retry_attempt=False):
             "retry_after_seconds": FINAL_RUGCHECK_RETRY_DELAY_SECONDS,
             "required_on_retry": {
                 "operator": ">=",
-                "value_usd": FINAL_RUGCHECK_RETRY_PASS_USD,
+                "value_usd": retry_pass_usd,
             },
         }
 
-    passed = total_liquidity >= FINAL_RUGCHECK_RETRY_PASS_USD
+    passed = total_liquidity >= retry_pass_usd
     return {
         "status": "PASS" if passed else "FAIL",
         "action": "allow" if passed else "block",
@@ -1880,9 +1927,100 @@ def _final_rugcheck_liquidity_check(mint, *, retry_attempt=False):
         "source": "totalMarketLiquidity",
         "required": {
             "operator": ">=",
-            "value_usd": FINAL_RUGCHECK_RETRY_PASS_USD,
+            "value_usd": retry_pass_usd,
         },
     }
+
+
+def _reclassify_final_rugcheck_liquidity_check(
+    check, *, retry_attempt, metric_set
+):
+    if metric_set != "test_only":
+        raise ValueError(f"Unknown callout metric set: {metric_set!r}")
+    liquidity = _number(check.get("observed_value_usd"))
+    floor = TEST_ONLY_FINAL_RUGCHECK_RETRY_FLOOR_USD
+    threshold = (
+        TEST_ONLY_FINAL_RUGCHECK_RETRY_PASS_USD
+        if retry_attempt else floor
+    )
+    required = {"operator": ">=", "value_usd": threshold}
+    if liquidity is None:
+        return {**check, "required": required}
+    if liquidity < floor:
+        return {
+            **check,
+            "status": "FAIL",
+            "action": "block",
+            "reason": "final_rugcheck_liquidity_below_retry_floor",
+            "required": required,
+        }
+    if not retry_attempt:
+        return {
+            **check,
+            "status": "RETRY",
+            "action": "defer",
+            "reason": "final_rugcheck_confirmation_retry_required",
+            "retry_after_seconds": FINAL_RUGCHECK_RETRY_DELAY_SECONDS,
+            "required_on_retry": {
+                "operator": ">=",
+                "value_usd": TEST_ONLY_FINAL_RUGCHECK_RETRY_PASS_USD,
+            },
+        }
+    passed = liquidity >= TEST_ONLY_FINAL_RUGCHECK_RETRY_PASS_USD
+    return {
+        **check,
+        "status": "PASS" if passed else "FAIL",
+        "action": "allow" if passed else "block",
+        "reason": (
+            "test_only_final_rugcheck_liquidity_at_or_above_threshold"
+            if passed else "test_only_final_rugcheck_liquidity_below_threshold"
+        ),
+        "required": required,
+    }
+
+
+def _record_final_rugcheck_decision(
+    connection, snapshot, stage, metric_set, final_check, *, retry_attempt
+):
+    checks = _read_eligibility_checks(
+        connection, snapshot["id"], metric_set
+    )
+    if retry_attempt:
+        initial = checks.get("final_rugcheck_liquidity_initial")
+        if not isinstance(initial, dict):
+            initial = checks.get("final_rugcheck_liquidity")
+        initial_value = (
+            _number(initial.get("observed_value_usd"))
+            if isinstance(initial, dict) else None
+        )
+        floor = (
+            FINAL_RUGCHECK_RETRY_FLOOR_USD
+            if metric_set == "main"
+            else TEST_ONLY_FINAL_RUGCHECK_RETRY_FLOOR_USD
+        )
+        if isinstance(initial, dict) and initial_value is not None:
+            checks["final_rugcheck_liquidity_initial"] = {
+                **initial,
+                "status": "PASS",
+                "action": "allow_after_confirmation",
+                "reason": "initial_rugcheck_liquidity_floor_passed",
+                "required": {"operator": ">=", "value_usd": floor},
+            }
+    checks["final_rugcheck_liquidity"] = final_check
+    decision_status = (
+        "PENDING" if final_check.get("status") == "RETRY"
+        else "ELIGIBLE" if final_check.get("status") == "PASS"
+        else "INELIGIBLE"
+    )
+    _persist_eligibility_decision(
+        connection,
+        snapshot,
+        stage,
+        checks,
+        decision_status=decision_status,
+        metric_set=metric_set,
+    )
+    return checks, decision_status
 
 
 def _fetch_initial_rugcheck_observation(connection, snapshot):
@@ -2557,7 +2695,9 @@ def _x_account_attention_gate(token_profile, mint):
 
 
 
-def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
+def _filter_profile_allows_snapshot(
+    connection, row, snapshot, stage, *, metric_set="main"
+):
     if stage != "post-migration":
         LOGGER.warning(
             "Callout eligibility rejected unsupported stage=%s mint=%s",
@@ -2567,6 +2707,13 @@ def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
         return False
     market_cap = _number(snapshot.get("market_cap_usd"))
     maximum_market_cap = None
+    decision_table = _eligibility_decision_table(metric_set)
+    if metric_set == "main":
+        initial_liquidity_minimum = FINAL_RUGCHECK_RETRY_FLOOR_USD
+        tracker_liquidity_minimum = SOLANA_TRACKER_MIN_LIQUIDITY_USD
+    else:
+        initial_liquidity_minimum = TEST_ONLY_FINAL_RUGCHECK_RETRY_FLOOR_USD
+        tracker_liquidity_minimum = TEST_ONLY_SOLANA_TRACKER_MIN_LIQUIDITY_USD
     checks = {
         "verified_pump_migration": {
             "status": (
@@ -2619,7 +2766,7 @@ def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
     previous_checks = {}
     if connection is not None and snapshot.get("id") is not None:
         previous_decision = connection.execute(
-            "SELECT checks_json FROM callout_eligibility_decisions "
+            f"SELECT checks_json FROM {decision_table} "
             "WHERE snapshot_id=?",
             (snapshot["id"],),
         ).fetchone()
@@ -2649,7 +2796,7 @@ def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
             )
             if (
                 previous_value is None
-                or previous_value < FINAL_RUGCHECK_RETRY_FLOOR_USD
+                or previous_value < initial_liquidity_minimum
             ):
                 terminal_check = {
                     **previous_final_liquidity,
@@ -2658,13 +2805,14 @@ def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
                     "reason": "initial_rugcheck_liquidity_below_retry_floor",
                     "required": {
                         "operator": ">=",
-                        "value_usd": FINAL_RUGCHECK_RETRY_FLOOR_USD,
+                        "value_usd": initial_liquidity_minimum,
                     },
                 }
                 checks["final_rugcheck_liquidity"] = terminal_check
                 _persist_eligibility_decision(
                     connection, snapshot, stage, checks,
                     decision_status="INELIGIBLE",
+                    metric_set=metric_set,
                 )
                 return False
             checks["final_rugcheck_liquidity_initial"] = {
@@ -2674,9 +2822,10 @@ def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
                 "reason": "initial_rugcheck_liquidity_floor_passed",
                 "required": {
                     "operator": ">=",
-                    "value_usd": FINAL_RUGCHECK_RETRY_FLOOR_USD,
+                    "value_usd": initial_liquidity_minimum,
                 },
             }
+            checks["final_rugcheck_liquidity"] = previous_final_liquidity
         if previous_final_status == "RETRY" and not confirmation_recheck_due:
             # Wait for the scheduled confirmation instead of
             # making extra RugCheck requests on unrelated scans.
@@ -2684,6 +2833,7 @@ def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
             _persist_eligibility_decision(
                 connection, snapshot, stage, checks,
                 decision_status="PENDING",
+                metric_set=metric_set,
             )
             return False
         if previous_final_status not in (None, "PASS", "RETRY"):
@@ -2699,6 +2849,7 @@ def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
             _persist_eligibility_decision(
                 connection, snapshot, stage, checks,
                 decision_status="INELIGIBLE",
+                metric_set=metric_set,
             )
             return False
     if connection is not None and isinstance(mint, str):
@@ -2710,7 +2861,9 @@ def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
             checks["candidate_tracking_exclusion"] = {
                 "status": "FAIL", "reason": "mint_is_explicitly_excluded"
             }
-            _persist_eligibility_decision(connection, snapshot, stage, checks)
+            _persist_eligibility_decision(
+                connection, snapshot, stage, checks, metric_set=metric_set
+            )
             return False
     pairing = _pairing_context(snapshot, snapshot.get("mint"))
     checks["exact_mint_pairing"] = {
@@ -2724,7 +2877,9 @@ def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
     if pairing.get("pairing_status") != "verified_exact_mint":
         checks["profile"] = {"status": "NOT_EVALUATED"}
         checks["frozen_rule"] = {"status": "NOT_EVALUATED"}
-        _persist_eligibility_decision(connection, snapshot, stage, checks)
+        _persist_eligibility_decision(
+            connection, snapshot, stage, checks, metric_set=metric_set
+        )
         LOGGER.warning(
             "Hunter filter profile blocked snapshot_id=%s profile=%s "
             "status=BLOCKED pairing_status=%s checks=%s",
@@ -2776,7 +2931,7 @@ def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
             for name, result in evaluation.criteria.items()
         },
     }
-    rule = _read_rule()
+    rule = _read_rule(metric_set)
     rule_values = _rule_values(snapshot)
     frozen_results = _mandatory_rule_checks(rule, rule_values)
     frozen_statuses = [
@@ -2796,7 +2951,9 @@ def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
         "criteria": frozen_results,
     }
     checks["solana_tracker_exact_pool_liquidity_gate"] = (
-        _solana_tracker_exact_pool_liquidity_gate(snapshot)
+        _solana_tracker_exact_pool_liquidity_gate(
+            snapshot, tracker_liquidity_minimum
+        )
     )
     # Solana Tracker activity risk is recorded by the provider but does not
     # block eligibility.
@@ -2843,7 +3000,9 @@ def _filter_profile_allows_snapshot(connection, row, snapshot, stage):
         and checks["rug_risk_gate"]["status"] == "PASS"
         and _holder_concentration_gate_allows_callout(holder_gate)
     )
-    _persist_eligibility_decision(connection, snapshot, stage, checks)
+    _persist_eligibility_decision(
+        connection, snapshot, stage, checks, metric_set=metric_set
+    )
     if not eligible:
         LOGGER.warning(
             "Hunter filter profile blocked snapshot_id=%s profile=%s "
@@ -3711,6 +3870,57 @@ def _snapshot_features(connection, row):
     return features, assessment
 
 
+def _create_test_only_callout(
+    connection, row, snapshot, stage, timing, test_checks
+):
+    features, assessment = _snapshot_features(connection, row)
+    assessment["metric_set"] = TEST_ONLY_METRIC_SET_LABEL
+    assessment["pre_dispatch_timing"] = timing
+    assessment["test_only_metric_checks"] = _json_safe(test_checks)
+    assessment["social_analysis"] = {
+        "role": "not_requested_for_test_only_callout",
+        "eligibility_effect": "none",
+        "status": "not_applicable",
+    }
+    now = _now()
+    if not _callout_has_confirmed_rugcheck_liquidity(
+        connection,
+        {"mint": snapshot["mint"], "snapshot_id": snapshot["id"]},
+        metric_set="test_only",
+    ):
+        return 0
+
+    def persist_test_only_callout():
+        return connection.execute(
+            """INSERT OR IGNORE INTO test_only_callouts
+            (mint,stage,snapshot_id,callout_ts,entry_mcap,entry_price,
+             entry_liquidity_usd,pair_address,dex_id,decision_features_json,
+             assessment_json,narrative_status,delivery_status,created_at,
+             updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,'not_applicable','queued',?,?)""",
+            (
+                snapshot["mint"], stage, snapshot["id"], snapshot["ts"],
+                snapshot.get("market_cap_usd"), snapshot.get("price_usd"),
+                snapshot.get("liquidity_usd"), snapshot.get("pair_address"),
+                snapshot.get("dex_id"), _json(features), _json(assessment),
+                now, now,
+            ),
+        )
+
+    cursor, _ = run_write_transaction(
+        connection,
+        "persist_test_only_callout",
+        persist_test_only_callout,
+        component="callout_scan",
+    )
+    if cursor.rowcount:
+        LOGGER.info(
+            "TEST ONLY callout queued mint=%s snapshot_id=%s channel_pending=true",
+            snapshot["mint"], snapshot["id"],
+        )
+    return cursor.rowcount
+
+
 def _social_links_before(connection, mint, as_of):
     exists = connection.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='social_observations'"
@@ -4150,9 +4360,14 @@ def scan_new_snapshots(*, historical_snapshot_id=None):
                     if is_recheck:
                         clear_callout_recheck(snapshot["id"])
                     continue
-                if not _filter_profile_allows_snapshot(
-                    connection, row, snapshot, stage
-                ):
+                main_eligible = _filter_profile_allows_snapshot(
+                    connection, row, snapshot, stage, metric_set="main"
+                )
+                test_only_eligible = _filter_profile_allows_snapshot(
+                    connection, row, snapshot, stage,
+                    metric_set="test_only",
+                )
+                if not main_eligible and not test_only_eligible:
                     if is_recheck:
                         clear_callout_recheck(snapshot["id"])
                     continue
@@ -4202,12 +4417,13 @@ def scan_new_snapshots(*, historical_snapshot_id=None):
                     )
                     hold_base_time = max(observed_at or now_dt, now_dt)
                     def persist_timing_defer():
-                        _persist_callout_dispatch_outcome(
-                            connection,
-                            snapshot["id"],
-                            "deterministic_eligibility_passed",
-                            "all_deterministic_eligibility_gates_passed",
-                        )
+                        if main_eligible:
+                            _persist_callout_dispatch_outcome(
+                                connection,
+                                snapshot["id"],
+                                "deterministic_eligibility_passed",
+                                "all_main_deterministic_gates_passed",
+                            )
                         next_at = _persist_callout_timing_hold(
                             connection,
                             snapshot["mint"],
@@ -4223,13 +4439,14 @@ def scan_new_snapshots(*, historical_snapshot_id=None):
                             next_at,
                             reason=timing["reason"],
                         )
-                        _persist_callout_dispatch_outcome(
-                            connection,
-                            snapshot["id"],
-                            "deferred",
-                            timing["reason"],
-                            details={"next_observation_at": next_at},
-                        )
+                        if main_eligible:
+                            _persist_callout_dispatch_outcome(
+                                connection,
+                                snapshot["id"],
+                                "deferred",
+                                timing["reason"],
+                                details={"next_observation_at": next_at},
+                            )
                         return next_at
 
                     run_write_transaction(
@@ -4251,12 +4468,13 @@ def scan_new_snapshots(*, historical_snapshot_id=None):
                         "DELETE FROM callout_timing_holds WHERE mint=?",
                         (snapshot["mint"],),
                     )
-                    _persist_callout_dispatch_outcome(
-                        connection,
-                        snapshot["id"],
-                        "deterministic_eligibility_passed",
-                        "all_deterministic_eligibility_gates_passed",
-                    )
+                    if main_eligible:
+                        _persist_callout_dispatch_outcome(
+                            connection,
+                            snapshot["id"],
+                            "deterministic_eligibility_passed",
+                            "all_main_deterministic_gates_passed",
+                        )
 
                 run_write_transaction(
                     connection,
@@ -4269,15 +4487,117 @@ def scan_new_snapshots(*, historical_snapshot_id=None):
                 # checks have all passed before the initial liquidity read.
                 # A passing initial read only schedules confirmation; neither
                 # read can create a callout until both liquidity checks pass.
-                final_rugcheck_check = _final_rugcheck_liquidity_check(
-                    snapshot["mint"],
-                    retry_attempt=(
+                if not main_eligible:
+                    test_checks = _read_eligibility_checks(
+                        connection, snapshot["id"], "test_only"
+                    )
+                    previous_test_final = test_checks.get(
+                        "final_rugcheck_liquidity"
+                    )
+                    test_retry_attempt = bool(
                         is_recheck
                         and row["recheck_reason"]
                         == "final_rugcheck_liquidity_confirmation"
-                    ),
+                        and isinstance(previous_test_final, dict)
+                        and previous_test_final.get("status") == "RETRY"
+                    )
+                    test_final_check = _final_rugcheck_liquidity_check(
+                        snapshot["mint"],
+                        retry_attempt=test_retry_attempt,
+                        metric_set="test_only",
+                    )
+                    test_checks, test_decision_status = (
+                        _record_final_rugcheck_decision(
+                            connection,
+                            snapshot,
+                            stage,
+                            "test_only",
+                            test_final_check,
+                            retry_attempt=test_retry_attempt,
+                        )
+                    )
+                    if test_final_check.get("status") == "RETRY":
+                        next_attempt_at = (
+                            datetime.now(UTC)
+                            + timedelta(
+                                seconds=FINAL_RUGCHECK_RETRY_DELAY_SECONDS
+                            )
+                        ).isoformat()
+                        _schedule_callout_snapshot_recheck(
+                            connection,
+                            snapshot["id"],
+                            snapshot["mint"],
+                            next_attempt_at,
+                            reason="final_rugcheck_liquidity_confirmation",
+                        )
+                        LOGGER.info(
+                            "TEST ONLY RugCheck liquidity requires "
+                            "confirmation mint=%s snapshot_id=%s "
+                            "liquidity_usd=%s",
+                            snapshot["mint"], snapshot["id"],
+                            test_final_check.get("observed_value_usd"),
+                        )
+                        continue
+                    if test_decision_status == "ELIGIBLE":
+                        inserted += _create_test_only_callout(
+                            connection,
+                            row,
+                            snapshot,
+                            stage,
+                            timing,
+                            test_checks,
+                        )
+                    elif is_recheck:
+                        clear_callout_recheck(snapshot["id"])
+                    continue
+                main_checks_before_final = _read_eligibility_checks(
+                    connection, snapshot["id"], "main"
                 )
-                if final_rugcheck_check.get("status") == "RETRY":
+                previous_main_final = main_checks_before_final.get(
+                    "final_rugcheck_liquidity"
+                )
+                main_retry_attempt = bool(
+                    is_recheck
+                    and row["recheck_reason"]
+                    == "final_rugcheck_liquidity_confirmation"
+                    and isinstance(previous_main_final, dict)
+                    and previous_main_final.get("status") == "RETRY"
+                )
+                final_rugcheck_check = _final_rugcheck_liquidity_check(
+                    snapshot["mint"],
+                    retry_attempt=main_retry_attempt,
+                )
+                test_checks_before_final = _read_eligibility_checks(
+                    connection, snapshot["id"], "test_only"
+                )
+                previous_test_final = test_checks_before_final.get(
+                    "final_rugcheck_liquidity"
+                )
+                test_retry_attempt = bool(
+                    test_only_eligible
+                    and is_recheck
+                    and row["recheck_reason"]
+                    == "final_rugcheck_liquidity_confirmation"
+                    and isinstance(previous_test_final, dict)
+                    and previous_test_final.get("status") == "RETRY"
+                )
+                test_final_rugcheck_check = (
+                    _reclassify_final_rugcheck_liquidity_check(
+                        final_rugcheck_check,
+                        retry_attempt=test_retry_attempt,
+                        metric_set="test_only",
+                    )
+                    if test_only_eligible else None
+                )
+                test_checks = None
+                test_decision_status = None
+                if (
+                    final_rugcheck_check.get("status") == "RETRY"
+                    or (
+                        isinstance(test_final_rugcheck_check, dict)
+                        and test_final_rugcheck_check.get("status") == "RETRY"
+                    )
+                ):
                     next_attempt_at = (
                         datetime.now(UTC)
                         + timedelta(seconds=FINAL_RUGCHECK_RETRY_DELAY_SECONDS)
@@ -4298,115 +4618,113 @@ def scan_new_snapshots(*, historical_snapshot_id=None):
                         schedule_final_rugcheck_confirmation,
                         component="callout_scan",
                     )
-                    eligibility_row = connection.execute(
-                        "SELECT checks_json FROM callout_eligibility_decisions "
-                        "WHERE snapshot_id=?",
-                        (snapshot["id"],),
-                    ).fetchone()
-                    eligibility_checks = (
-                        _decoded_json(eligibility_row["checks_json"])
-                        if eligibility_row is not None else {}
+                    main_checks, main_decision_status = (
+                        _record_final_rugcheck_decision(
+                            connection,
+                            snapshot,
+                            stage,
+                            "main",
+                            final_rugcheck_check,
+                            retry_attempt=main_retry_attempt,
+                        )
                     )
-                    if not isinstance(eligibility_checks, dict):
-                        eligibility_checks = {}
-                    eligibility_checks["final_rugcheck_liquidity"] = (
-                        final_rugcheck_check
+                    if isinstance(test_final_rugcheck_check, dict):
+                        test_checks, test_decision_status = (
+                            _record_final_rugcheck_decision(
+                                connection,
+                                snapshot,
+                                stage,
+                                "test_only",
+                                test_final_rugcheck_check,
+                                retry_attempt=test_retry_attempt,
+                            )
+                        )
+                    if main_decision_status == "PENDING":
+                        _persist_callout_dispatch_outcome(
+                            connection,
+                            snapshot["id"],
+                            "deferred",
+                            "final_rugcheck_confirmation_scheduled",
+                            details={"next_attempt_at": next_attempt_at},
+                        )
+                    elif main_eligible:
+                        _persist_callout_dispatch_outcome(
+                            connection,
+                            snapshot["id"],
+                            "ineligible",
+                            final_rugcheck_check.get("reason")
+                            or "final_rugcheck_liquidity_not_confirmed",
+                            details=final_rugcheck_check,
+                        )
+                    LOGGER.info(
+                        "RugCheck confirmation scheduled mint=%s "
+                        "snapshot_id=%s main_status=%s test_only_status=%s "
+                        "main_liquidity=%s test_only_liquidity=%s",
+                        snapshot["mint"], snapshot["id"],
+                        final_rugcheck_check.get("status"),
+                        (
+                            test_final_rugcheck_check.get("status")
+                            if isinstance(test_final_rugcheck_check, dict)
+                            else "not_eligible"
+                        ),
+                        final_rugcheck_check.get("observed_value_usd"),
+                        (
+                            test_final_rugcheck_check.get("observed_value_usd")
+                            if isinstance(test_final_rugcheck_check, dict)
+                            else None
+                        ),
                     )
-                    _persist_eligibility_decision(
+                    continue
+                main_checks, main_decision_status = (
+                    _record_final_rugcheck_decision(
                         connection,
                         snapshot,
                         stage,
-                        eligibility_checks,
-                        decision_status="PENDING",
+                        "main",
+                        final_rugcheck_check,
+                        retry_attempt=main_retry_attempt,
                     )
-                    _persist_callout_dispatch_outcome(
-                        connection,
-                        snapshot["id"],
-                        "deferred",
-                        "final_rugcheck_confirmation_scheduled",
-                        details={"next_attempt_at": next_attempt_at},
-                    )
-                    LOGGER.info(
-                        "Final RugCheck liquidity is at or above retry floor; "
-                        "scheduled one confirmation mint=%s snapshot_id=%s "
-                        "liquidity_usd=%.2f retry_after_seconds=%s",
-                        snapshot["mint"], snapshot["id"],
-                        final_rugcheck_check.get("observed_value_usd"),
-                        FINAL_RUGCHECK_RETRY_DELAY_SECONDS,
-                    )
-                    continue
-                eligibility_row = connection.execute(
-                    "SELECT checks_json FROM callout_eligibility_decisions "
-                    "WHERE snapshot_id=?",
-                    (snapshot["id"],),
-                ).fetchone()
-                eligibility_checks = (
-                    _decoded_json(eligibility_row["checks_json"])
-                    if eligibility_row is not None else {}
                 )
-                if not isinstance(eligibility_checks, dict):
-                    eligibility_checks = {}
-                if (
-                    is_recheck
-                    and row["recheck_reason"]
-                    == "final_rugcheck_liquidity_confirmation"
-                ):
-                    initial_check = eligibility_checks.get(
-                        "final_rugcheck_liquidity_initial"
-                    ) or eligibility_checks.get("final_rugcheck_liquidity")
-                    initial_value = (
-                        _number(initial_check.get("observed_value_usd"))
-                        if isinstance(initial_check, dict) else None
+                if isinstance(test_final_rugcheck_check, dict):
+                    test_checks, test_decision_status = (
+                        _record_final_rugcheck_decision(
+                            connection,
+                            snapshot,
+                            stage,
+                            "test_only",
+                            test_final_rugcheck_check,
+                            retry_attempt=test_retry_attempt,
+                        )
                     )
-                    if (
-                        isinstance(initial_check, dict)
-                        and initial_value is not None
-                        and initial_value >= FINAL_RUGCHECK_RETRY_FLOOR_USD
-                    ):
-                        eligibility_checks[
-                            "final_rugcheck_liquidity_initial"
-                        ] = {
-                            **initial_check,
-                            "status": "PASS",
-                            "action": "allow_after_confirmation",
-                            "reason": "initial_rugcheck_liquidity_floor_passed",
-                            "required": {
-                                "operator": ">=",
-                                "value_usd": FINAL_RUGCHECK_RETRY_FLOOR_USD,
-                            },
-                        }
-                eligibility_checks["final_rugcheck_liquidity"] = (
-                    final_rugcheck_check
-                )
-                final_check_failed = final_rugcheck_check.get("status") != "PASS"
-                _persist_eligibility_decision(
-                    connection,
-                    snapshot,
-                    stage,
-                    eligibility_checks,
-                    decision_status=(
-                        "INELIGIBLE" if final_check_failed else "ELIGIBLE"
-                    ),
-                )
+                eligibility_checks = main_checks
+                final_check_failed = main_decision_status != "ELIGIBLE"
                 if final_check_failed:
                     LOGGER.warning(
-                        "Final RugCheck liquidity check blocked callout "
-                        "mint=%s snapshot_id=%s liquidity_usd=%s "
-                        "required=%s source=%s",
+                        "MAIN RugCheck liquidity check blocked callout "
+                        "mint=%s snapshot_id=%s liquidity_usd=%s required=%s",
                         snapshot["mint"],
                         snapshot["id"],
                         final_rugcheck_check.get("observed_value_usd"),
                         final_rugcheck_check.get("required"),
-                        final_rugcheck_check.get("source"),
                     )
-                    _persist_callout_dispatch_outcome(
-                        connection,
-                        snapshot["id"],
-                        "ineligible",
-                        final_rugcheck_check.get("reason") or
-                        "final_rugcheck_liquidity_not_confirmed",
-                        details=final_rugcheck_check,
-                    )
+                    if main_eligible:
+                        _persist_callout_dispatch_outcome(
+                            connection,
+                            snapshot["id"],
+                            "ineligible",
+                            final_rugcheck_check.get("reason") or
+                            "final_rugcheck_liquidity_not_confirmed",
+                            details=final_rugcheck_check,
+                        )
+                    if test_decision_status == "ELIGIBLE":
+                        inserted += _create_test_only_callout(
+                            connection,
+                            row,
+                            snapshot,
+                            stage,
+                            timing,
+                            test_checks,
+                        )
                     if is_recheck:
                         clear_callout_recheck(snapshot["id"])
                     continue
@@ -4461,6 +4779,7 @@ def scan_new_snapshots(*, historical_snapshot_id=None):
                     "eligibility_effect": "none",
                     "status": "deferred_until_after_delivery",
                 }
+                assessment["metric_set"] = "MAIN"
                 assessment["stage_timings_ms"] = {}
                 migration_evidence_at = _profile_time(
                     snapshot.get("lifecycle_observed_at")
@@ -4575,6 +4894,19 @@ def scan_new_snapshots(*, historical_snapshot_id=None):
                     component="callout_scan",
                 )
                 inserted += callout_inserted
+                if (
+                    test_only_eligible
+                    and test_decision_status == "ELIGIBLE"
+                    and test_checks is not None
+                ):
+                    inserted += _create_test_only_callout(
+                        connection,
+                        row,
+                        snapshot,
+                        stage,
+                        timing,
+                        test_checks,
+                    )
                 if callout_inserted:
                     migration_evidence_at = _profile_time(
                         snapshot.get("lifecycle_observed_at")
@@ -4747,10 +5079,19 @@ def _callout_outcome_updates(connection, now):
     return updates
 
 
-def _callout_has_confirmed_rugcheck_liquidity(connection, callout):
+def _callout_has_confirmed_rugcheck_liquidity(
+    connection, callout, *, metric_set="main"
+):
+    decision_table = _eligibility_decision_table(metric_set)
+    if metric_set == "main":
+        initial_minimum = FINAL_RUGCHECK_RETRY_FLOOR_USD
+        confirmation_minimum = FINAL_RUGCHECK_RETRY_PASS_USD
+    else:
+        initial_minimum = TEST_ONLY_FINAL_RUGCHECK_RETRY_FLOOR_USD
+        confirmation_minimum = TEST_ONLY_FINAL_RUGCHECK_RETRY_PASS_USD
     decision = connection.execute(
-        """SELECT decision_status,checks_json
-        FROM callout_eligibility_decisions
+        f"""SELECT decision_status,checks_json
+        FROM {decision_table}
         WHERE snapshot_id=? AND mint=? AND stage='post-migration'""",
         (callout["snapshot_id"], callout["mint"]),
     ).fetchone()
@@ -4773,11 +5114,11 @@ def _callout_has_confirmed_rugcheck_liquidity(connection, callout):
         isinstance(initial, dict)
         and initial.get("status") == "PASS"
         and initial_liquidity is not None
-        and initial_liquidity >= FINAL_RUGCHECK_RETRY_FLOOR_USD
+        and initial_liquidity >= initial_minimum
         and isinstance(confirmation, dict)
         and confirmation.get("status") == "PASS"
         and confirmed_liquidity is not None
-        and confirmed_liquidity >= FINAL_RUGCHECK_RETRY_PASS_USD
+        and confirmed_liquidity >= confirmation_minimum
     )
 
 
@@ -4802,6 +5143,144 @@ def get_queued_callouts(limit=25):
             ) and len(eligible) < max(1, limit):
                 eligible.append(dict(row))
         return eligible
+    finally:
+        connection.close()
+
+
+def get_queued_test_only_callouts(limit=25):
+    connection = _open_database()
+    try:
+        now = _now()
+        queued = connection.execute(
+            """SELECT * FROM test_only_callouts
+            WHERE delivery_status='queued'
+            ORDER BY id"""
+        ).fetchall()
+        eligible = []
+        for row in queued:
+            if not _callout_has_confirmed_rugcheck_liquidity(
+                connection, row, metric_set="test_only"
+            ):
+                continue
+            if (
+                row["next_attempt_at"] is None
+                or row["next_attempt_at"] <= now
+            ) and len(eligible) < max(1, limit):
+                eligible.append(dict(row))
+        return eligible
+    finally:
+        connection.close()
+
+
+def mark_test_only_callout_sending(callout_id, channel_id):
+    connection = _open_database()
+    try:
+        now = _now()
+
+        def persist_sending():
+            row = connection.execute(
+                """SELECT mint,snapshot_id FROM test_only_callouts
+                WHERE id=? AND delivery_status='queued'""",
+                (callout_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            if not _callout_has_confirmed_rugcheck_liquidity(
+                connection, row, metric_set="test_only"
+            ):
+                connection.execute(
+                    """UPDATE test_only_callouts
+                    SET delivery_status='failed',
+                        last_error='test_only_rugcheck_confirmation_not_passed',
+                        updated_at=?
+                    WHERE id=? AND delivery_status='queued'""",
+                    (now, callout_id),
+                )
+                return False
+            cursor = connection.execute(
+                """UPDATE test_only_callouts
+                SET delivery_status='sending',delivery_attempts=delivery_attempts+1,
+                    discord_channel_id=?,next_attempt_at=NULL,last_error=NULL,
+                    updated_at=?
+                WHERE id=? AND delivery_status='queued'""",
+                (str(channel_id), now, callout_id),
+            )
+            return cursor.rowcount == 1
+
+        sent, _ = run_write_transaction(
+            connection,
+            "mark_test_only_callout_sending",
+            persist_sending,
+            component="callout_delivery",
+        )
+        return bool(sent)
+    finally:
+        connection.close()
+
+
+def mark_test_only_callout_sent(callout_id, message_id):
+    connection = _open_database()
+    try:
+        now = _now()
+        cursor, _ = run_write_transaction(
+            connection,
+            "mark_test_only_callout_sent",
+            lambda: connection.execute(
+                """UPDATE test_only_callouts
+                SET delivery_status='sent',discord_message_id=?,
+                    discord_sent_at=?,last_error=NULL,updated_at=?
+                WHERE id=? AND delivery_status='sending'""",
+                (str(message_id), now, now, callout_id),
+            ),
+            component="callout_delivery",
+        )
+        return cursor.rowcount == 1
+    finally:
+        connection.close()
+
+
+def mark_test_only_callout_render_failed(callout_id):
+    connection = _open_database()
+    try:
+        run_write_transaction(
+            connection,
+            "mark_test_only_callout_render_failed",
+            lambda: connection.execute(
+                """UPDATE test_only_callouts
+                SET delivery_status='failed',
+                    last_error='test_only_embed_render_failed',updated_at=?
+                WHERE id=? AND delivery_status='queued'""",
+                (_now(), callout_id),
+            ),
+            component="callout_delivery",
+        )
+    finally:
+        connection.close()
+
+
+def mark_test_only_callout_delivery_error(
+    callout_id, error, retryable=False
+):
+    connection = _open_database()
+    try:
+        now = datetime.now(UTC)
+        next_attempt_at = (
+            (now + timedelta(seconds=DELIVERY_RETRY_SECONDS)).isoformat()
+            if retryable else None
+        )
+        status = "queued" if retryable else "delivery_uncertain"
+        run_write_transaction(
+            connection,
+            "mark_test_only_callout_delivery_error",
+            lambda: connection.execute(
+                """UPDATE test_only_callouts
+                SET delivery_status=?,next_attempt_at=?,last_error=?,
+                    updated_at=?
+                WHERE id=? AND delivery_status='sending'""",
+                (status, next_attempt_at, str(error)[:1000], _now(), callout_id),
+            ),
+            component="callout_delivery",
+        )
     finally:
         connection.close()
 

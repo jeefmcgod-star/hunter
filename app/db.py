@@ -1397,10 +1397,46 @@ def initialize_callout_schema(connection):
             checks_json TEXT NOT NULL,
             evaluated_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS test_only_callout_eligibility_decisions (
+            snapshot_id INTEGER PRIMARY KEY,
+            mint TEXT NOT NULL,
+            stage TEXT NOT NULL,
+            decision_status TEXT NOT NULL,
+            checks_json TEXT NOT NULL,
+            evaluated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS test_only_callouts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            mint TEXT NOT NULL,
+            stage TEXT NOT NULL,
+            snapshot_id INTEGER NOT NULL,
+            callout_ts TEXT NOT NULL,
+            entry_mcap REAL,
+            entry_price REAL,
+            entry_liquidity_usd REAL,
+            pair_address TEXT,
+            dex_id TEXT,
+            decision_features_json TEXT NOT NULL,
+            assessment_json TEXT NOT NULL,
+            narrative_status TEXT NOT NULL DEFAULT 'not_applicable',
+            delivery_status TEXT NOT NULL DEFAULT 'queued',
+            discord_channel_id TEXT,
+            discord_message_id TEXT,
+            discord_sent_at TEXT,
+            delivery_attempts INTEGER NOT NULL DEFAULT 0,
+            next_attempt_at TEXT,
+            last_error TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE (mint, stage),
+            UNIQUE (snapshot_id)
+        );
         CREATE INDEX IF NOT EXISTS idx_automatic_callouts_delivery
             ON automatic_callouts (delivery_status, next_attempt_at, id);
         CREATE INDEX IF NOT EXISTS idx_automatic_callouts_time
             ON automatic_callouts (callout_ts DESC);
+        CREATE INDEX IF NOT EXISTS idx_test_only_callouts_delivery
+            ON test_only_callouts (delivery_status, next_attempt_at, id);
         CREATE TABLE IF NOT EXISTS callout_price_change_jobs (
             snapshot_id INTEGER PRIMARY KEY,
             mint TEXT NOT NULL,

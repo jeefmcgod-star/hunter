@@ -62,7 +62,7 @@ class RugCheckLockEvidenceTests(unittest.TestCase):
         self.connection.close()
         self.tempdir.cleanup()
 
-    def test_frozen_rule_requires_0_05x_h24_volume_to_market_cap(self):
+    def test_frozen_rule_requires_0_04x_h24_volume_to_market_cap(self):
         rule = rugcheck_logger.load_rule()
         fields = {condition["field"] for condition in rule["conditions"]}
         self.assertIn("volume_to_market_cap_h24", fields)
@@ -70,7 +70,7 @@ class RugCheckLockEvidenceTests(unittest.TestCase):
             condition for condition in rule["conditions"]
             if condition["field"] == "volume_to_market_cap_h24"
         )
-        self.assertEqual((volume["op"], volume["value"]), (">=", 0.05))
+        self.assertEqual((volume["op"], volume["value"]), (">=", 0.04))
 
     def _report(self):
         return {

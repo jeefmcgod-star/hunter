@@ -36,6 +36,7 @@ from app.runtime_lock import (
 from app.callouts import (
     callout_digest,
     get_queued_callouts,
+    get_queued_test_only_callouts,
     get_pending_callout_outcome_updates,
     get_pending_callout_access_mentions,
     get_pending_callout_thesis_message_updates,
@@ -46,6 +47,10 @@ from app.callouts import (
     mark_callout_render_failed,
     mark_callout_sending,
     mark_callout_sent,
+    mark_test_only_callout_delivery_error,
+    mark_test_only_callout_render_failed,
+    mark_test_only_callout_sending,
+    mark_test_only_callout_sent,
     mark_callout_access_mention_sending,
     mark_callout_access_mention_result,
     process_next_callout_thesis_job,
@@ -61,6 +66,7 @@ from app.callout_price_changes import (
 BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 logger = logging.getLogger("hunter.discord")
 CALLOUT_CHANNEL_ID = None
+TEST_ONLY_CALLOUT_CHANNEL_ID = None
 # Migration evidence is persisted by the collector in the shared database.
 # Poll promptly so the callout worker re-evaluates that durable recheck without
 # waiting for the next long-interval snapshot sweep.
@@ -616,6 +622,8 @@ def _callout_embed(callout):
         assessment.get("token_symbol")
         or profile.get("symbol")
     )
+    metric_set = assessment.get("metric_set", "MAIN")
+    metric_set = metric_set if metric_set in {"MAIN", "TEST ONLY"} else "MAIN"
     target_side = snapshot.get("target_token_side")
     is_verified_target_pair = (
         snapshot.get("pairing_status") == "verified_exact_mint"
@@ -652,17 +660,24 @@ def _callout_embed(callout):
     token_heading = (
         f"[{token_title}]({dexscreener_url})" if is_tek_coin else token_title
     )
+    callout_title = (
+        "TEK COIN (VOLUME CALL)" if is_tek_coin else token_title
+    )
     embed = discord.Embed(
-        title=(
-            "TEK COIN (VOLUME CALL)" if is_tek_coin else token_title[:256]
-        ),
+        title=f"[{metric_set}] {callout_title}"[:256],
         description=(
+            f"**{metric_set} METRICS**\n"
             f"**{token_heading}**\n**Mint:** `{mint}`"
             if is_tek_coin else f"**Mint:** `{mint}`"
         ),
         url=None if is_tek_coin else dexscreener_url,
-        color=0x4169E1,
+        color=0xE67E22 if metric_set == "TEST ONLY" else 0x4169E1,
     )
+    if not is_tek_coin:
+        embed.description = (
+            f"**{metric_set} METRICS**\n{embed.description}"
+        )
+    embed.add_field(name="Metric set", value=metric_set, inline=False)
     image_url = profile.get("image_url")
     if isinstance(image_url, str) and image_url.startswith("https://"):
         embed.set_image(url=image_url)
@@ -777,6 +792,11 @@ def _callout_embed(callout):
             thesis_text += f"*Social evidence: {evidence_note}*"
         if not thesis_text:
             thesis_text = "Thesis text unavailable."
+    elif metric_set == "TEST ONLY":
+        thesis_text = (
+            "Experimental TEST ONLY metrics callout; this post does not "
+            "change MAIN eligibility."
+        )
     elif callout.get("narrative_status") == "failed":
         thesis_text = "Thesis unavailable after bounded retries."
     else:
@@ -891,7 +911,9 @@ class HunterBot(commands.Bot):
         self.callout_price_change_task = None
         self.thesis_task = None
         self.callout_channel = None
+        self.test_only_callout_channel = None
         self._callout_channel_retry_at = 0.0
+        self._test_only_channel_retry_at = 0.0
         self._callout_channel_access_error_logged = False
         self._dns_resolver = None
 
@@ -985,6 +1007,112 @@ class HunterBot(commands.Bot):
                 logger.exception("Exact-pair price history worker failed.")
                 processed = False
             await asyncio.sleep(0.5 if processed else 2)
+
+    async def _dispatch_test_only_callouts(self):
+        pending = await asyncio.to_thread(get_queued_test_only_callouts)
+        if not pending:
+            return
+        loop = asyncio.get_running_loop()
+        if loop.time() < self._test_only_channel_retry_at:
+            return
+        if self.test_only_callout_channel is None:
+            try:
+                self.test_only_callout_channel = (
+                    self.get_channel(TEST_ONLY_CALLOUT_CHANNEL_ID)
+                    or await self.fetch_channel(TEST_ONLY_CALLOUT_CHANNEL_ID)
+                )
+            except discord.HTTPException as error:
+                self._test_only_channel_retry_at = (
+                    loop.time() + CALLOUT_CHANNEL_ACCESS_RETRY_SECONDS
+                )
+                logger.error(
+                    "Could not access TEST ONLY callout channel id=%s; "
+                    "retrying after %ss status=%s",
+                    TEST_ONLY_CALLOUT_CHANNEL_ID,
+                    CALLOUT_CHANNEL_ACCESS_RETRY_SECONDS,
+                    getattr(error, "status", "unknown"),
+                )
+                return
+
+        for callout in pending:
+            try:
+                embed = _callout_embed(callout)
+            except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+                logger.exception(
+                    "Could not render TEST ONLY callout id=%s.",
+                    callout.get("id"),
+                )
+                await asyncio.to_thread(
+                    mark_test_only_callout_render_failed, callout["id"]
+                )
+                continue
+            sending = await asyncio.to_thread(
+                mark_test_only_callout_sending,
+                callout["id"],
+                TEST_ONLY_CALLOUT_CHANNEL_ID,
+            )
+            if not sending:
+                continue
+            try:
+                message = await self.test_only_callout_channel.send(embed=embed)
+            except aiohttp.ClientConnectorError as error:
+                os_error = getattr(error, "os_error", None)
+                await asyncio.to_thread(
+                    mark_test_only_callout_delivery_error,
+                    callout["id"],
+                    f"Discord connection failed before delivery: "
+                    f"{type(error).__name__}: {os_error}",
+                    True,
+                )
+                logger.warning(
+                    "TEST ONLY callout connection failed before delivery; "
+                    "queued safe retry callout_id=%s error_type=%s",
+                    callout["id"],
+                    type(error).__name__,
+                )
+            except discord.HTTPException as error:
+                retryable = getattr(error, "status", None) == 429
+                await asyncio.to_thread(
+                    mark_test_only_callout_delivery_error,
+                    callout["id"],
+                    f"Discord HTTP {getattr(error, 'status', 'unknown')}",
+                    retryable,
+                )
+                logger.warning(
+                    "TEST ONLY callout delivery failed id=%s status=%s.",
+                    callout["id"],
+                    getattr(error, "status", "unknown"),
+                )
+            except Exception:
+                await asyncio.to_thread(
+                    mark_test_only_callout_delivery_error,
+                    callout["id"],
+                    "Discord delivery outcome uncertain; inspect the test channel",
+                    False,
+                )
+                logger.exception(
+                    "TEST ONLY callout delivery outcome uncertain id=%s.",
+                    callout["id"],
+                )
+            else:
+                marked_sent = await asyncio.to_thread(
+                    mark_test_only_callout_sent, callout["id"], message.id
+                )
+                if not marked_sent:
+                    logger.error(
+                        "Discord accepted TEST ONLY callout id=%s "
+                        "message_id=%s, but Hunter did not persist delivery.",
+                        callout["id"],
+                        message.id,
+                    )
+                else:
+                    logger.info(
+                        "TEST ONLY callout delivered callout_id=%s "
+                        "message_id=%s channel_id=%s",
+                        callout["id"],
+                        message.id,
+                        TEST_ONLY_CALLOUT_CHANNEL_ID,
+                    )
 
     async def _callout_dispatch_loop(self):
         await self.wait_until_ready()
@@ -1126,6 +1254,7 @@ class HunterBot(commands.Bot):
                                 discord_send_ms,
                             )
                             await self._send_access_role_mention(callout)
+                await self._dispatch_test_only_callouts()
                 outcome_updates = await asyncio.to_thread(
                     get_pending_callout_outcome_updates
                 )
@@ -1492,6 +1621,7 @@ def main():
             "or in the project .env file."
         )
     global CALLOUT_CHANNEL_ID
+    global TEST_ONLY_CALLOUT_CHANNEL_ID
     try:
         CALLOUT_CHANNEL_ID = int(
             os.getenv("HUNTER_CALLOUT_CHANNEL_ID", "").strip()
@@ -1503,6 +1633,20 @@ def main():
     if CALLOUT_CHANNEL_ID <= 0:
         raise RuntimeError(
             "HUNTER_CALLOUT_CHANNEL_ID must be a positive Discord channel ID."
+        )
+    try:
+        TEST_ONLY_CALLOUT_CHANNEL_ID = int(
+            os.getenv("HUNTER_TEST_ONLY_CALLOUT_CHANNEL_ID", "").strip()
+        )
+    except ValueError as error:
+        raise RuntimeError(
+            "HUNTER_TEST_ONLY_CALLOUT_CHANNEL_ID must be set to a "
+            "Discord channel ID."
+        ) from error
+    if TEST_ONLY_CALLOUT_CHANNEL_ID <= 0:
+        raise RuntimeError(
+            "HUNTER_TEST_ONLY_CALLOUT_CHANNEL_ID must be a positive "
+            "Discord channel ID."
         )
     _configure_logging()
     lock_path = runtime_lock_path(ROOT, "discord-bot")

@@ -12,8 +12,24 @@ class CalloutRewardDisplayTests(unittest.TestCase):
             "assessment_json": "{}",
         })
         self.assertNotIn("reward", [field.name.casefold() for field in embed.fields])
-        self.assertEqual(embed.fields[2].name, "Market cap")
-        self.assertEqual(embed.fields[2].value, "$12,345.00")
+        market_cap = next(
+            field for field in embed.fields if field.name == "Market cap"
+        )
+        self.assertEqual(market_cap.value, "$12,345.00")
+        self.assertIn("[MAIN]", embed.title)
+
+    def test_test_only_metric_set_is_prominently_labeled(self):
+        embed = _callout_embed({
+            "mint": "ExampleMintAddress",
+            "decision_features_json": "{}",
+            "assessment_json": '{"metric_set":"TEST ONLY"}',
+        })
+
+        self.assertIn("[TEST ONLY]", embed.title)
+        metric_set = next(
+            field for field in embed.fields if field.name == "Metric set"
+        )
+        self.assertEqual(metric_set.value, "TEST ONLY")
 
     def test_post_callout_thesis_shows_three_brief_evidence_points(self):
         embed = _callout_embed({

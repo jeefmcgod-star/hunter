@@ -78,6 +78,14 @@ def _validate_configuration(require_discord=True):
         raise RuntimeError(
             "HUNTER_CALLOUT_CHANNEL_ID must be a positive Discord channel ID."
         )
+    test_channel_id = os.getenv(
+        "HUNTER_TEST_ONLY_CALLOUT_CHANNEL_ID", ""
+    ).strip()
+    if not test_channel_id.isdigit() or int(test_channel_id) <= 0:
+        raise RuntimeError(
+            "HUNTER_TEST_ONLY_CALLOUT_CHANNEL_ID must be a positive "
+            "Discord channel ID."
+        )
 
 
 def _stop_children(children):
