@@ -5227,16 +5227,32 @@ def scan_new_snapshots(*, historical_snapshot_id=None):
                     if is_recheck:
                         clear_callout_recheck(snapshot["id"])
                     continue
-                LOGGER.info(
-                    "Final RugCheck liquidity check passed "
-                    "mint=%s snapshot_id=%s liquidity_usd=%.2f "
-                    "required=%s source=%s",
-                    snapshot["mint"],
-                    snapshot["id"],
-                    final_rugcheck_check["observed_value_usd"],
-                    final_rugcheck_check.get("required"),
-                    final_rugcheck_check.get("source"),
-                )
+                if main_instant_callout:
+                    instant_gate = main_saved_checks.get(
+                        "instant_volume_call_gate", {}
+                    )
+                    LOGGER.info(
+                        "Instant volume callout thresholds passed "
+                        "mint=%s snapshot_id=%s volume_to_market_cap=%s "
+                        "solana_tracker_liquidity_usd=%s",
+                        snapshot["mint"],
+                        snapshot["id"],
+                        instant_gate.get("observed_volume_to_market_cap"),
+                        instant_gate.get(
+                            "observed_solana_tracker_liquidity_usd"
+                        ),
+                    )
+                else:
+                    LOGGER.info(
+                        "Final RugCheck liquidity check passed "
+                        "mint=%s snapshot_id=%s liquidity_usd=%.2f "
+                        "required=%s source=%s",
+                        snapshot["mint"],
+                        snapshot["id"],
+                        final_rugcheck_check["observed_value_usd"],
+                        final_rugcheck_check.get("required"),
+                        final_rugcheck_check.get("source"),
+                    )
                 # Alert dispatch depends only on deterministic eligibility.
                 # Social discovery and Groq thesis work run after Discord delivery.
                 features, assessment = _snapshot_features(connection, row)
@@ -5599,6 +5615,17 @@ def _callout_has_confirmed_rugcheck_liquidity(
     checks = _decoded_json(decision["checks_json"])
     if not isinstance(checks, dict):
         return False
+    instant_gate = checks.get("instant_volume_call_gate")
+    if (
+        isinstance(instant_gate, dict)
+        and instant_gate.get("status") == "PASS"
+    ):
+        confirmation = checks.get("final_rugcheck_liquidity")
+        return (
+            isinstance(confirmation, dict)
+            and confirmation.get("status") == "PASS"
+            and confirmation.get("reason") == "instant_volume_liquidity_rule"
+        )
     initial = checks.get("final_rugcheck_liquidity_initial")
     confirmation = checks.get("final_rugcheck_liquidity")
     initial_liquidity = (
