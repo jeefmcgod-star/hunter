@@ -597,11 +597,25 @@ class RugCheckValidityTests(unittest.TestCase):
             over_top10["holder_concentration_gate"]["violations"],
         )
 
-    def test_any_warning_vetoes_even_below_holder_concentration_caps(self):
+    def test_holder_warning_does_not_veto_below_holder_concentration_caps(self):
         result = self._insert_holder_gate_observation(
             9015,
             [20.53, 3.05, 2.48, 2.36, 2.23, 2.07, 1.92, 1.79, 1.69, 1.59],
             risks=[{"name": "Single holder ownership", "level": "warn"}],
+        )
+
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["holder_concentration_gate"]["status"], "PASS")
+        self.assertEqual(
+            result["ignored_holder_warn_risks"],
+            ["Single holder ownership"],
+        )
+
+    def test_non_holder_warning_vetoes(self):
+        result = self._insert_holder_gate_observation(
+            9016,
+            [20.53, 3.05, 2.48, 2.36, 2.23, 2.07, 1.92, 1.79, 1.69, 1.59],
+            risks=[{"name": "Low amount of LP Providers", "level": "warn"}],
         )
 
         self.assertEqual(result["status"], "FAIL")
@@ -610,7 +624,7 @@ class RugCheckValidityTests(unittest.TestCase):
         )
         self.assertEqual(
             result["blocking_warn_risks"],
-            [{"name": "Single holder ownership", "level": "warn"}],
+            [{"name": "Low amount of LP Providers", "level": "warn"}],
         )
 
     def test_identity_matched_partial_report_can_use_complete_holder_evidence(self):
@@ -1547,7 +1561,7 @@ class RugCheckValidityTests(unittest.TestCase):
 
 
 class FinalRugCheckLiquidityTests(unittest.TestCase):
-    def test_final_rugcheck_warning_blocks_even_when_liquidity_passes(self):
+    def test_final_rugcheck_holder_warning_does_not_block(self):
         with patch(
             "app.callouts._fetch_final_rugcheck_report",
             return_value={
@@ -1557,6 +1571,28 @@ class FinalRugCheckLiquidityTests(unittest.TestCase):
                     "totalMarketLiquidity": 12000.0,
                     "risks": [
                         {"name": "Single holder ownership", "level": "warn"}
+                    ],
+                },
+            },
+        ) as fetch:
+            result = callouts._final_rugcheck_liquidity_check(
+                "mint", retry_attempt=True
+            )
+
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["action"], "allow")
+        fetch.assert_called_once()
+
+    def test_final_rugcheck_non_holder_warning_blocks(self):
+        with patch(
+            "app.callouts._fetch_final_rugcheck_report",
+            return_value={
+                "http_status": 200,
+                "succeeded": True,
+                "report": {
+                    "totalMarketLiquidity": 12000.0,
+                    "risks": [
+                        {"name": "Low amount of LP Providers", "level": "warn"}
                     ],
                 },
             },

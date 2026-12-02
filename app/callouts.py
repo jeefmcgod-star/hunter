@@ -1771,7 +1771,12 @@ def _fetch_final_rugcheck_report(mint, *, immediate=False):
     }
 
 
-def _rugcheck_report_warning_items(report):
+def _is_rugcheck_holder_warning(item):
+    name = item.get("name")
+    return isinstance(name, str) and "holder" in name.casefold()
+
+
+def _rugcheck_report_blocking_warning_items(report):
     if not isinstance(report, dict):
         return None
     risks = report.get("risks")
@@ -1786,7 +1791,10 @@ def _rugcheck_report_warning_items(report):
             "danger", "warn", "info",
         }:
             return None
-        if level.strip().casefold() == "warn":
+        if (
+            level.strip().casefold() == "warn"
+            and not _is_rugcheck_holder_warning(item)
+        ):
             warning_items.append(item)
     return warning_items
 
@@ -1843,7 +1851,7 @@ def _final_rugcheck_liquidity_check(
         report = result.get("report")
         error = result.get("error")
         if result.get("succeeded") and isinstance(report, dict):
-            warning_items = _rugcheck_report_warning_items(report)
+            warning_items = _rugcheck_report_blocking_warning_items(report)
             if warning_items is None:
                 if attempt + 1 < max_attempts:
                     LOGGER.warning(
@@ -1956,7 +1964,9 @@ def _final_rugcheck_liquidity_check(
                 "source": "totalMarketLiquidity",
                 "required": required_liquidity,
             }
-        warning_items = _rugcheck_report_warning_items(zero_retry_report)
+        warning_items = _rugcheck_report_blocking_warning_items(
+            zero_retry_report
+        )
         if warning_items is None:
             return {
                 "status": "FAIL",
@@ -2410,7 +2420,13 @@ def _rug_risk_gate(
         item for item, level in zip(risk_items, risk_levels)
         if level == "warn"
     ]
-    blocking_warn_items = warn_items
+    ignored_holder_warn_items = [
+        item for item in warn_items if _is_rugcheck_holder_warning(item)
+    ]
+    blocking_warn_items = [
+        item for item in warn_items
+        if not _is_rugcheck_holder_warning(item)
+    ]
     risk_reasons = []
     if rugged in (1, True):
         risk_reasons.append("rugcheck_explicitly_marks_token_rugged")
@@ -2434,8 +2450,14 @@ def _rug_risk_gate(
             "warn_risk_count": warn_count,
             "danger_risks": blocking_danger_items,
             "blocking_warn_risks": blocking_warn_items,
+            "ignored_holder_warn_risks": [
+                item.get("name") for item in ignored_holder_warn_items
+            ],
             "ignored_danger_risks": [
                 item.get("name") for item in ignored_danger_items
+            ],
+            "ignored_holder_warn_risks": [
+                item.get("name") for item in ignored_holder_warn_items
             ],
             "rugcheck_liquidity_risk_signals": rugcheck_liquidity_items,
             "liquidity_confirmation_required": bool(rugcheck_liquidity_items),
@@ -2569,6 +2591,9 @@ def _rug_risk_gate(
             "ignored_danger_risks": [
                 item.get("name") for item in ignored_danger_items
             ],
+            "ignored_holder_warn_risks": [
+                item.get("name") for item in ignored_holder_warn_items
+            ],
             "rugcheck_liquidity_risk_signals": rugcheck_liquidity_items,
             "liquidity_confirmation_required": bool(rugcheck_liquidity_items),
         }
@@ -2608,6 +2633,9 @@ def _rug_risk_gate(
         ),
         "ignored_danger_risks": [
             item.get("name") for item in ignored_danger_items
+        ],
+        "ignored_holder_warn_risks": [
+            item.get("name") for item in ignored_holder_warn_items
         ],
         "informational_warn_risks": warn_items,
         "rugcheck_liquidity_risk_signals": rugcheck_liquidity_items,
