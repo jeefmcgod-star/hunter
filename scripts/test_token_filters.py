@@ -746,11 +746,11 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
             )
             connection.commit()
 
-            deferred = callouts._kol_wallet_holder_gate(
+            rejected = callouts._kol_wallet_holder_gate(
                 connection, {"mint": mint, "ts": snapshot[1]}
             )
-            self.assertEqual(deferred["status"], "DEFER")
-            self.assertEqual(deferred["distinct_tracked_holders"], 1)
+            self.assertEqual(rejected["status"], "FAIL")
+            self.assertEqual(rejected["distinct_tracked_holders"], 1)
 
             connection.execute(
                 """UPDATE solana_tracker_kol_holder_scans

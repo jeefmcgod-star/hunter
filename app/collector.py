@@ -3334,12 +3334,18 @@ def _run_forever(stop_event):
             stop_event=stop_event,
             on_migration_persisted=snapshot_worker.wake_for_new_token,
         )
-        pumpportal_worker.start()
         solana_tracker_rpc_worker = SolanaTrackerRpcMigrationWorker(
             db_path=DB_PATH,
             stop_event=stop_event,
             event_writer=pumpportal_worker,
         )
+        pumpportal_worker.on_disconnect = (
+            solana_tracker_rpc_worker.request_peer_gap_backfill
+        )
+        pumpportal_worker.on_reconnected = (
+            solana_tracker_rpc_worker.request_peer_gap_backfill
+        )
+        pumpportal_worker.start()
         solana_tracker_rpc_worker.start()
         mint_authority_worker = MintAuthorityWorker(
             db_path=DB_PATH, stop_event=stop_event

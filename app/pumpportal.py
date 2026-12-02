@@ -310,12 +310,14 @@ def _event_timestamp(message):
 class PumpPortalMigrationWorker:
     def __init__(
         self, db_path=DB_PATH, stop_event=None, api_key=None,
-        on_migration_persisted=None,
+        on_migration_persisted=None, on_disconnect=None, on_reconnected=None,
     ):
         load_dotenv(ROOT / ".env", override=False)
         self.db_path = Path(db_path)
         self.stop_event = stop_event or threading.Event()
         self.on_migration_persisted = on_migration_persisted
+        self.on_disconnect = on_disconnect
+        self.on_reconnected = on_reconnected
         self.provider_name = "PumpPortal"
         self.api_key = (
             api_key if api_key is not None
@@ -1539,10 +1541,18 @@ class PumpPortalMigrationWorker:
                                         )
                                         LOGGER.warning(
                                             "PumpPortal migration subscription recovered "
-                                            "after %.1fs; migrations during the "
-                                            "disconnect were not backfilled.",
+                                            "after %.1fs; requesting independent RPC "
+                                            "catch-up for the gap.",
                                             gap_seconds,
                                         )
+                                        if self.on_reconnected is not None:
+                                            try:
+                                                self.on_reconnected()
+                                            except Exception:
+                                                LOGGER.exception(
+                                                    "PumpPortal reconnect recovery "
+                                                    "callback failed."
+                                                )
                                         self._disconnected_at = None
                                     print("PumpPortal migration subscription accepted.", flush=True)
                                 continue
@@ -1619,6 +1629,13 @@ class PumpPortalMigrationWorker:
                         break
                     if self._disconnected_at is None:
                         self._disconnected_at = time.monotonic()
+                    if self.on_disconnect is not None:
+                        try:
+                            self.on_disconnect(error)
+                        except Exception:
+                            LOGGER.exception(
+                                "PumpPortal disconnect recovery callback failed."
+                            )
                     self._queue_connection_event("disconnected", error)
                     if isinstance(error, socket.gaierror):
                         delay = min(

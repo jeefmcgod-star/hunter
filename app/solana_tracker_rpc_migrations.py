@@ -23,9 +23,11 @@ from app.db import (
 from app.pumpportal import (
     InvalidPumpMigration,
     PUMP_PROGRAM_ID,
+    _decode_base58,
     _pump_swap_migration_mints,
     parse_migration_event,
 )
+from app.token_creation import is_solana_public_key
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -45,6 +47,16 @@ TRACKER_FALLBACK_RETRY_SECONDS = 300.0
 SUBSCRIPTION_ACK_TIMEOUT_SECONDS = 15
 MAX_RECONNECT_BACKFILL_SLOTS = 32
 INITIAL_BACKFILL_SLOTS = 16
+PEER_GAP_BACKFILL_MIN_INTERVAL_SECONDS = 5.0
+RAYDIUM_LAUNCHLAB_PROGRAM_ID = "LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj"
+RAYDIUM_LAUNCHLAB_MIGRATE_CPSWAP_DISCRIMINATOR = bytes.fromhex(
+    "885cc8671cda908c"
+)
+MIGRATION_LOG_LINES = frozenset({
+    "program log: instruction: migrate",
+    "program log: instruction: migratev2",
+    "program log: instruction: migratetocpswap",
+})
 SUPPORTED_TRANSACTION_VERSION_PATTERN = re.compile(
     r'maxSupportedTransactionVersion"\s*:\s*(\d+)'
 )
@@ -123,10 +135,7 @@ def _migration_notification(payload):
         return None
     if not isinstance(logs, list) or not any(
         isinstance(line, str)
-        and line.strip().casefold() in {
-            "program log: instruction: migrate",
-            "program log: instruction: migratev2",
-        }
+        and line.strip().casefold() in MIGRATION_LOG_LINES
         for line in logs
     ):
         return None
@@ -161,6 +170,62 @@ def _program_log_notification(payload):
     }
 
 
+def _raydium_launchlab_cpswap_migration_mint(transaction, signature):
+    """Return the token mint from a verified LaunchLab-to-CPMM migration."""
+    if not isinstance(transaction, dict):
+        raise InvalidPumpMigration("transaction payload is not an object")
+    meta = transaction.get("meta")
+    if not isinstance(meta, dict) or meta.get("err") is not None:
+        raise InvalidPumpMigration("transaction did not succeed")
+    logs = meta.get("logMessages")
+    if not isinstance(logs, list) or not any(
+        isinstance(line, str)
+        and line.strip().casefold()
+        == "program log: instruction: migratetocpswap"
+        for line in logs
+    ):
+        raise InvalidPumpMigration(
+            "transaction does not log a LaunchLab MigrateToCpswap instruction"
+        )
+    transaction_body = transaction.get("transaction")
+    signatures = (
+        transaction_body.get("signatures")
+        if isinstance(transaction_body, dict) else None
+    )
+    if not isinstance(signatures, list) or signature not in signatures:
+        raise InvalidPumpMigration("transaction signature does not match")
+    message = transaction_body.get("message")
+    instructions = message.get("instructions") if isinstance(message, dict) else None
+    if not isinstance(instructions, list):
+        raise InvalidPumpMigration("transaction instructions are missing")
+
+    mints = set()
+    for instruction in instructions:
+        if (
+            not isinstance(instruction, dict)
+            or instruction.get("programId") != RAYDIUM_LAUNCHLAB_PROGRAM_ID
+            or _decode_base58(instruction.get("data"))
+            != RAYDIUM_LAUNCHLAB_MIGRATE_CPSWAP_DISCRIMINATOR
+        ):
+            continue
+        accounts = instruction.get("accounts")
+        # LaunchLab's MigrateToCpswap account order begins with the pool,
+        # migrated token mint, then quote mint.
+        if (
+            not isinstance(accounts, list)
+            or len(accounts) < 3
+            or not is_solana_public_key(accounts[1])
+            or not is_solana_public_key(accounts[2])
+        ):
+            continue
+        mints.add(accounts[1])
+    if len(mints) != 1:
+        raise InvalidPumpMigration(
+            "transaction does not contain one unambiguous LaunchLab CPMM migration"
+        )
+    return mints.pop()
+
+
 class SolanaTrackerRpcMigrationWorker:
     def __init__(
         self,
@@ -193,12 +258,14 @@ class SolanaTrackerRpcMigrationWorker:
         self._lock = threading.Lock()
         self._socket = None
         self._key_index = 0
-        self._last_subscription_at = 0.0
+        self._connection_was_established = False
         self._start_lock = threading.Lock()
         self._reader_thread = None
         self._processor_thread = None
         self._watermark_lock = threading.Lock()
         self._backfill_lock = threading.Lock()
+        self._peer_backfill_lock = threading.Lock()
+        self._last_peer_backfill_at = None
         self._last_backfill_slot = None
 
     def start(self):
@@ -276,29 +343,51 @@ class SolanaTrackerRpcMigrationWorker:
             self._closed.wait(min(0.25, remaining))
 
     def _run_supervised(self):
-        backoff = 1.0
+        failed_connect_backoff = 1.0
         while not self._is_stopping():
-            last_subscription_at = self._last_subscription_at
+            connection_started = time.monotonic()
             try:
                 self._run_connection()
                 if not self._is_stopping():
                     raise ConnectionError("WebSocket connection closed.")
             except Exception as error:
+                was_connected = self._connection_was_established
+                self._connection_was_established = False
                 self._connected.clear()
                 if self._is_stopping():
                     break
-                if self._last_subscription_at > last_subscription_at:
-                    backoff = 1.0
+                connected_for = time.monotonic() - connection_started
+                close_code = getattr(error, "code", None)
+                close_reason = getattr(error, "reason", None)
+                if was_connected:
+                    # Honor the fast failover request for an established feed.
+                    # If the new connection itself fails (for example, DNS is
+                    # temporarily unavailable), the next loop uses backoff.
+                    failed_connect_backoff = 1.0
+                    retry_in = 0.0
+                else:
+                    retry_in = failed_connect_backoff
+                    failed_connect_backoff = min(
+                        failed_connect_backoff * 2,
+                        MAX_RECONNECT_BACKOFF_SECONDS,
+                    )
                 LOGGER.warning(
                     "Solana Tracker RPC migration WebSocket disconnected "
-                    "error_type=%s retry_in_seconds=%.1f",
+                    "error_type=%s close_code=%s close_reason=%s "
+                    "connected_for_seconds=%.1f retry_in_seconds=%.1f "
+                    "was_connected=%s",
                     type(error).__name__,
-                    backoff,
+                    close_code,
+                    close_reason,
+                    connected_for,
+                    retry_in,
+                    was_connected,
                 )
-                self._wait(backoff)
-                backoff = min(backoff * 2, MAX_RECONNECT_BACKOFF_SECONDS)
+                if retry_in:
+                    self._wait(retry_in)
 
     def _run_connection(self):
+        self._connection_was_established = False
         api_key = self._next_api_key()
         with websocket_connect(
             solana_tracker_rpc_websocket_url(api_key),
@@ -313,34 +402,62 @@ class SolanaTrackerRpcMigrationWorker:
                 self._socket = websocket
             backfill_stop = None
             try:
-                websocket.send(json.dumps({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "logsSubscribe",
-                    "params": [
-                        {"mentions": [PUMP_PROGRAM_ID]},
-                        {"commitment": "confirmed"},
-                    ],
-                }))
-                acknowledgement = json.loads(
-                    websocket.recv(timeout=SUBSCRIPTION_ACK_TIMEOUT_SECONDS)
-                )
-                if not isinstance(acknowledgement, dict):
-                    raise RuntimeError("Invalid logsSubscribe acknowledgement.")
-                if acknowledgement.get("error") is not None:
-                    error = acknowledgement["error"]
-                    code = error.get("code") if isinstance(error, dict) else None
-                    raise RuntimeError(
-                        f"logsSubscribe returned RPC error code {code}."
-                    )
-                if not isinstance(acknowledgement.get("result"), int):
-                    raise RuntimeError("logsSubscribe did not return a subscription ID.")
+                subscription_programs = {
+                    1: PUMP_PROGRAM_ID,
+                    2: RAYDIUM_LAUNCHLAB_PROGRAM_ID,
+                }
+                for request_id, program_id in subscription_programs.items():
+                    websocket.send(json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "method": "logsSubscribe",
+                        "params": [
+                            {"mentions": [program_id]},
+                            {"commitment": "confirmed"},
+                        ],
+                    }))
+                acknowledged_ids = set()
+                ack_deadline = time.monotonic() + SUBSCRIPTION_ACK_TIMEOUT_SECONDS
+                while len(acknowledged_ids) < len(subscription_programs):
+                    remaining = ack_deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            "Timed out waiting for all migration log subscriptions."
+                        )
+                    raw_ack = websocket.recv(timeout=remaining)
+                    try:
+                        acknowledgement = json.loads(raw_ack)
+                    except (TypeError, ValueError) as error:
+                        raise RuntimeError(
+                            "Invalid logsSubscribe acknowledgement."
+                        ) from error
+                    if not isinstance(acknowledgement, dict):
+                        raise RuntimeError("Invalid logsSubscribe acknowledgement.")
+                    request_id = acknowledgement.get("id")
+                    if request_id not in subscription_programs:
+                        # A migration notification can arrive while the second
+                        # subscription is being acknowledged. Handle it now.
+                        self._handle_message(raw_ack)
+                        continue
+                    if acknowledgement.get("error") is not None:
+                        error = acknowledgement["error"]
+                        code = error.get("code") if isinstance(error, dict) else None
+                        raise RuntimeError(
+                            f"logsSubscribe returned RPC error code {code} "
+                            f"for program {subscription_programs[request_id]}."
+                        )
+                    if not isinstance(acknowledgement.get("result"), int):
+                        raise RuntimeError(
+                            "logsSubscribe did not return a subscription ID "
+                            f"for program {subscription_programs[request_id]}."
+                        )
+                    acknowledged_ids.add(request_id)
                 self._connected.set()
-                self._last_subscription_at = time.monotonic()
+                self._connection_was_established = True
                 LOGGER.info(
-                    "Solana Tracker RPC migration subscription accepted "
-                    "program=%s commitment=confirmed",
-                    PUMP_PROGRAM_ID,
+                    "Solana Tracker RPC migration subscriptions accepted "
+                    "programs=%s commitment=confirmed",
+                    ",".join(subscription_programs.values()),
                 )
                 backfill_stop = threading.Event()
                 backfill_thread = threading.Thread(
@@ -377,10 +494,7 @@ class SolanaTrackerRpcMigrationWorker:
             notification["err"] is None
             and any(
                 isinstance(line, str)
-                and line.strip().casefold() in {
-                    "program log: instruction: migrate",
-                    "program log: instruction: migratev2",
-                }
+                and line.strip().casefold() in MIGRATION_LOG_LINES
                 for line in notification["logs"]
             )
         )
@@ -479,6 +593,48 @@ class SolanaTrackerRpcMigrationWorker:
             finally:
                 db.close()
 
+    def request_peer_gap_backfill(self, error=None):
+        """Catch up RPC migration logs around an independent PumpPortal gap."""
+        if not self.enabled or self._is_stopping():
+            return False
+        now = time.monotonic()
+        with self._peer_backfill_lock:
+            if (
+                self._last_peer_backfill_at is not None
+                and now - self._last_peer_backfill_at
+                < PEER_GAP_BACKFILL_MIN_INTERVAL_SECONDS
+            ):
+                LOGGER.info(
+                    "Solana Tracker RPC peer-disconnect backfill throttled "
+                    "retry_in_seconds=%.1f",
+                    PEER_GAP_BACKFILL_MIN_INTERVAL_SECONDS
+                    - (now - self._last_peer_backfill_at),
+                )
+                return False
+            if self._backfill_lock.locked():
+                LOGGER.info(
+                    "Solana Tracker RPC peer-disconnect backfill skipped; "
+                    "a backfill is already running."
+                )
+                return False
+            self._last_peer_backfill_at = now
+
+        trigger = "pumpportal_disconnect" if error is not None else "pumpportal_reconnected"
+        error_type = type(error).__name__ if error is not None else "none"
+        LOGGER.warning(
+            "Solana Tracker RPC starting peer-gap migration catch-up "
+            "trigger=%s error_type=%s",
+            trigger,
+            error_type,
+        )
+        threading.Thread(
+            target=self._backfill_recent_slots,
+            args=(threading.Event(),),
+            name="solana-tracker-rpc-peer-disconnect-backfill",
+            daemon=True,
+        ).start()
+        return True
+
     def _backfill_recent_slots(self, stop_event):
         if not self._backfill_lock.acquire(blocking=False):
             return
@@ -542,10 +698,7 @@ class SolanaTrackerRpcMigrationWorker:
                     logs = meta.get("logMessages")
                     if not isinstance(logs, list) or not any(
                         isinstance(line, str)
-                        and line.strip().casefold() in {
-                            "program log: instruction: migrate",
-                            "program log: instruction: migratev2",
-                        }
+                        and line.strip().casefold() in MIGRATION_LOG_LINES
                         for line in logs
                     ):
                         continue
@@ -738,12 +891,16 @@ class SolanaTrackerRpcMigrationWorker:
                 return
 
             verified = payload.get("verified_migration")
+            migration_pool = (
+                verified.get("pool", "pump-amm")
+                if isinstance(verified, dict) else None
+            )
             verified_event = (
                 {
                     "txType": "migrate",
                     "mint": verified.get("mint"),
                     "signature": signature,
-                    "pool": "pump-amm",
+                    "pool": migration_pool,
                 }
                 if isinstance(verified, dict)
                 else None
@@ -760,11 +917,24 @@ class SolanaTrackerRpcMigrationWorker:
                     signature,
                     fallback_only=tracker_cooldown_active,
                 )
-                base_mint, _quote_mint = _pump_swap_migration_mints(
-                    transaction, signature
-                )
+                try:
+                    base_mint, _quote_mint = _pump_swap_migration_mints(
+                        transaction, signature
+                    )
+                    migration_pool = "pump-amm"
+                except InvalidPumpMigration as pump_error:
+                    try:
+                        base_mint = _raydium_launchlab_cpswap_migration_mint(
+                            transaction, signature
+                        )
+                        migration_pool = "raydium-cpmm"
+                    except InvalidPumpMigration as launchlab_error:
+                        raise InvalidPumpMigration(
+                            f"{pump_error}; {launchlab_error}"
+                        ) from launchlab_error
                 verified = {
                     "mint": base_mint,
+                    "pool": migration_pool,
                     "timestamp": transaction.get("blockTime"),
                 }
                 payload["verified_migration"] = verified
@@ -778,6 +948,7 @@ class SolanaTrackerRpcMigrationWorker:
                     )
             else:
                 base_mint = verified["mint"]
+                migration_pool = verified_event["pool"]
 
             connection = connect_database(self.db_path)
             try:
@@ -787,7 +958,7 @@ class SolanaTrackerRpcMigrationWorker:
                         "txType": "migrate",
                         "mint": base_mint,
                         "signature": signature,
-                        "pool": "pump-amm",
+                        "pool": migration_pool,
                         "timestamp": verified.get("timestamp"),
                         "slot": payload.get("slot"),
                     },
@@ -798,9 +969,10 @@ class SolanaTrackerRpcMigrationWorker:
             path.unlink(missing_ok=True)
             LOGGER.info(
                 "Solana Tracker RPC migration verified signature=%s mint=%s "
-                "slot=%s inserted=%s",
+                "pool=%s slot=%s inserted=%s",
                 signature,
                 base_mint,
+                migration_pool,
                 payload.get("slot"),
                 inserted,
             )

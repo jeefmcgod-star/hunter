@@ -1575,7 +1575,7 @@ def _solana_tracker_risk_score_gate(connection, snapshot):
     )
     if as_of is None:
         return {
-            "status": "DEFER",
+            "status": "FAIL",
             "reason": "risk_score_decision_time_unavailable",
         }
     row = connection.execute(
@@ -1661,12 +1661,12 @@ def _kol_wallet_holder_gate(connection, snapshot):
     )
     if as_of is None:
         return {
-            "status": "DEFER",
+            "status": "FAIL",
             "reason": "kol_holder_decision_time_unavailable",
         }
     if connection is None:
         return {
-            "status": "DEFER",
+            "status": "FAIL",
             "reason": "kol_holder_tracking_database_unavailable",
         }
     required_tables = {
@@ -1683,7 +1683,7 @@ def _kol_wallet_holder_gate(connection, snapshot):
         "solana_tracker_kol_holder_scans",
     }:
         return {
-            "status": "DEFER",
+            "status": "FAIL",
             "reason": "kol_holder_scan_schema_unavailable",
             "missing_tables": sorted({
                 "tracked_kol_wallets",
@@ -1697,7 +1697,7 @@ def _kol_wallet_holder_gate(connection, snapshot):
     ]
     if not tracked_wallets:
         return {
-            "status": "DEFER",
+            "status": "FAIL",
             "reason": "tracked_kol_wallet_roster_unavailable",
             "observed_at": None,
             "distinct_tracked_holders": None,
@@ -1738,7 +1738,7 @@ def _kol_wallet_holder_gate(connection, snapshot):
         or any(not isinstance(wallet, str) for wallet in matches)
     ):
         return {
-            "status": "DEFER",
+            "status": "FAIL",
             "reason": "solana_tracker_holder_scan_incomplete_or_roster_changed",
             "observed_at": observed_at,
             "distinct_tracked_holders": None,
@@ -1747,7 +1747,7 @@ def _kol_wallet_holder_gate(connection, snapshot):
         }
     if scan_status in {"failed", "unavailable"}:
         return {
-            "status": "DEFER",
+            "status": "FAIL",
             "reason": "solana_tracker_holder_scan_failed",
             "observed_at": observed_at,
             "last_error": scan[6],
@@ -1760,10 +1760,7 @@ def _kol_wallet_holder_gate(connection, snapshot):
         (as_of - observed_time).total_seconds()
         if observed_time is not None else None
     )
-    if (
-        scan_status not in {"complete", "matched"}
-        or age_seconds is None or age_seconds < 0
-    ):
+    if scan_status not in {"complete", "matched"}:
         return {
             "status": "DEFER",
             "reason": "solana_tracker_holder_scan_pending",
@@ -1774,10 +1771,21 @@ def _kol_wallet_holder_gate(connection, snapshot):
             "pages_fetched": scan[2],
             "total_holders": scan[3],
         }
+    if age_seconds is None or age_seconds < 0:
+        return {
+            "status": "FAIL",
+            "reason": "solana_tracker_holder_scan_time_invalid",
+            "scan_status": scan_status,
+            "observed_at": observed_at,
+            "age_seconds": age_seconds,
+            "distinct_tracked_holders": None,
+            "pages_fetched": scan[2],
+            "total_holders": scan[3],
+        }
     distinct_holders = len(set(matches).intersection(tracked_wallets))
     passed = distinct_holders >= KOL_NORMAL_CONFIDENCE_MIN_BUYERS
     return {
-        "status": "PASS" if passed else "DEFER",
+        "status": "PASS" if passed else "FAIL",
         "source": "Solana Tracker first paginated token-holder page",
         "as_of": as_of.isoformat(),
         "observed_at": observed_at,
