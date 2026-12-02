@@ -599,8 +599,10 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
             }
             connection.execute(
                 """INSERT INTO solana_tracker_token_info_observations
-                (mint,snapshot_id,observed_at,status,token_profile_json)
-                VALUES (?,?,?,'success',?)""",
+                (mint,snapshot_id,observed_at,status,token_profile_json,
+                 risk_activity_json)
+                VALUES (?,?,?,'success',?,
+                        '{"status":"observed","score":0,"dev":{"percentage":0},"risks":[]}')""",
                 (mint, snapshot_id, snapshot_time, json.dumps(profile)),
             )
         if observed_status is not None:
@@ -619,8 +621,9 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
                 connection.execute(
                     """INSERT INTO solana_tracker_token_info_observations
                     (mint,snapshot_id,observed_at,status,risk_fee_total,
-                     risk_fees_json)
-                    VALUES (?,?,?,'success',?,'{"total":10}')""",
+                     risk_fees_json,risk_activity_json)
+                    VALUES (?,?,?,'success',?,'{"total":10}',
+                            '{"status":"observed","score":0,"dev":{"percentage":0},"risks":[]}')""",
                     (mint, snapshot_id, snapshot_time, fee_total),
                 )
             connection.execute(
@@ -1125,7 +1128,7 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
         zero_report = {
             "http_status": 200,
             "succeeded": True,
-            "report": {"totalMarketLiquidity": 0},
+            "report": {"totalMarketLiquidity": 0, "risks": []},
         }
         with patch.object(
             callouts,
@@ -1646,6 +1649,90 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
         ).fetchone()
         connection.close()
         self.assertEqual(created[0], "post-migration")
+
+    def test_solana_tracker_risk_score_blocks_only_scores_above_five(self):
+        boundary_snapshot_id = self._insert_candidate(
+            stage="post-migration",
+            market_cap=20_000,
+            mint="risk-score-boundary",
+            dex_id="pumpswap",
+            liquidity_usd=12_000,
+        )
+        high_snapshot_id = self._insert_candidate(
+            stage="post-migration",
+            market_cap=20_001,
+            mint="risk-score-high",
+            dex_id="pumpswap",
+            liquidity_usd=12_000,
+        )
+
+        connection = sqlite3.connect(self.database_path)
+        for snapshot_id, score in (
+            (boundary_snapshot_id, 5),
+            (high_snapshot_id, 5.01),
+        ):
+            connection.execute(
+                """UPDATE solana_tracker_token_info_observations
+                SET risk_activity_json=?
+                WHERE snapshot_id=?""",
+                (
+                    json.dumps({
+                        "status": "observed",
+                        "score": score,
+                        "dev": {"percentage": 0},
+                        "risks": [],
+                    }),
+                    snapshot_id,
+                ),
+            )
+        connection.commit()
+        connection.close()
+
+        with patch.object(
+            callouts,
+            "_final_rugcheck_liquidity_check",
+            return_value={
+                "status": "PASS",
+                "action": "allow",
+                "reason": "fixture_final_liquidity_pass",
+                "observed_value_usd": 12_000,
+                "required": {"operator": ">=", "value_usd": 11_000},
+            },
+        ):
+            self._scan()
+
+        connection = sqlite3.connect(self.database_path)
+        try:
+            for snapshot_id, expected_status, expected_decision in (
+                (boundary_snapshot_id, "PASS", None),
+                (high_snapshot_id, "DEFER", "PENDING"),
+            ):
+                for table in (
+                    "callout_eligibility_decisions",
+                    "test_only_callout_eligibility_decisions",
+                ):
+                    decision_status, checks_json = connection.execute(
+                        f"""SELECT decision_status,checks_json FROM {table}
+                        WHERE snapshot_id=?""",
+                        (snapshot_id,),
+                    ).fetchone()
+                    gate = json.loads(checks_json)[
+                        "solana_tracker_risk_score_gate"
+                    ]
+                    self.assertEqual(gate["status"], expected_status)
+                    if expected_decision is not None:
+                        self.assertEqual(decision_status, expected_decision)
+                    else:
+                        self.assertNotEqual(decision_status, "INELIGIBLE")
+
+            for table in ("automatic_callouts", "test_only_callouts"):
+                high_count = connection.execute(
+                    f"SELECT COUNT(*) FROM {table} WHERE mint=?",
+                    ("risk-score-high",),
+                ).fetchone()[0]
+                self.assertEqual(high_count, 0)
+        finally:
+            connection.close()
 
     def test_active_selection_uses_fresh_token_info_fee_proxy(self):
         self._insert_candidate(

@@ -22,6 +22,7 @@ from app.solana_tracker_collection import (
     _apply_authoritative_h24_stats,
     _solana_tracker_pool,
     _search_fee_result,
+    _token_activity_risk_summary,
     _token_authority_evidence,
     _token_profile_metadata,
 )
@@ -71,6 +72,9 @@ class FakeSolanaTrackerClient:
             }],
             "risk": {
                 "fees": {"total": 12.5, "network": 2},
+                "score": 0,
+                "dev": {"percentage": 0, "amount": 0},
+                "risks": [],
                 "bundlers": {
                     "count": 3, "totalBalance": 2500,
                     "totalPercentage": 8.25,
@@ -543,6 +547,24 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
                 },
             ],
         )
+
+    def test_activity_risk_summary_requires_score_dev_percentage_and_risks(self):
+        complete = _token_activity_risk_summary({
+            "score": 5,
+            "dev": {"percentage": 30.39, "amount": 303_900},
+            "risks": [],
+        })
+        self.assertEqual(complete["status"], "observed")
+        self.assertEqual(complete["score"], 5)
+        self.assertEqual(complete["dev"]["percentage"], 30.39)
+        self.assertEqual(complete["missing_fields"], [])
+
+        incomplete = _token_activity_risk_summary({
+            "score": 2,
+            "risks": [],
+        })
+        self.assertEqual(incomplete["status"], "incomplete")
+        self.assertEqual(incomplete["missing_fields"], ["dev.percentage"])
 
     def test_latest_token_discovery_stays_disabled(self):
         self.api.latest_payload = [{

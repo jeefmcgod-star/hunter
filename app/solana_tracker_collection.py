@@ -282,14 +282,26 @@ def _token_activity_risk_summary(risk):
             })
 
     score = _finite_number(risk.get("score"))
+    score = score if score is not None and 0 <= score <= 10 else None
+    missing_fields = []
+    if score is None:
+        missing_fields.append("score")
+    if (
+        not isinstance(dev_summary, dict)
+        or dev_summary.get("percentage") is None
+    ):
+        missing_fields.append("dev.percentage")
+    if risks is None:
+        missing_fields.append("risks")
     return {
-        "status": "observed" if risks is not None else "incomplete",
-        "score": score if score is not None and 0 <= score <= 10 else None,
+        "status": "observed" if not missing_fields else "incomplete",
+        "score": score,
         "snipers": group("snipers"),
         "insiders": group("insiders"),
         "bundlers": group("bundlers"),
         "dev": dev_summary,
         "risks": risks,
+        "missing_fields": missing_fields,
     }
 
 

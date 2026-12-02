@@ -77,6 +77,7 @@ CALLOUT_OUTCOME_MAX_GAP_MINUTES = 75
 CALLOUT_HIGH_VOLUME_TO_MARKET_CAP_PREFERENCE = 1.7
 CALLOUT_FEE_MAX_AGE = timedelta(hours=25)
 CALLOUT_SECURITY_MAX_AGE = timedelta(minutes=2)
+CALLOUT_SOLANA_TRACKER_MAX_RISK_SCORE = 5.0
 FINAL_RUGCHECK_RETRY_FLOOR_USD = 6000.0
 FINAL_RUGCHECK_RETRY_PASS_USD = 11000.0
 FINAL_RUGCHECK_RETRY_DELAY_SECONDS = 15
@@ -1034,6 +1035,9 @@ def _persist_eligibility_decision(
                 "no_exact_mint_rugcheck_observation_as_of_decision",
                 "rugcheck_observation_invalid_or_stale",
                 "holder_concentration_coverage_incomplete",
+                "rugcheck_risk_evidence_missing_or_malformed",
+                "rugcheck_risk_severity_missing_or_unrecognized",
+                "rugcheck_risk_counts_do_not_match_risk_list",
             }
         )
         if needs_fresh_rugcheck and isinstance(
@@ -1551,20 +1555,26 @@ def _tracker_fee_observation(connection, snapshot):
     )
 
 
-def _solana_tracker_activity_risk_gate(connection, snapshot):
-    """Veto provider-flagged launch activity using the existing token-info call."""
+def _solana_tracker_risk_score_gate(connection, snapshot):
+    """Require fresh Solana Tracker risk data and defer scores above the limit."""
     columns = {
         row[1] for row in connection.execute(
             "PRAGMA table_info(solana_tracker_token_info_observations)"
         )
     }
     if "risk_activity_json" not in columns:
-        return {"status": "UNSUPPORTED", "reason": "activity_risk_schema_unavailable"}
+        return {
+            "status": "DEFER",
+            "reason": "risk_score_schema_unavailable",
+        }
     as_of = _profile_time(
         snapshot.get("eligibility_as_of", snapshot.get("ts"))
     )
     if as_of is None:
-        return {"status": "UNSUPPORTED", "reason": "activity_risk_decision_time_unavailable"}
+        return {
+            "status": "DEFER",
+            "reason": "risk_score_decision_time_unavailable",
+        }
     row = connection.execute(
         """SELECT risk_activity_json,observed_at,status
         FROM solana_tracker_token_info_observations
@@ -1573,7 +1583,10 @@ def _solana_tracker_activity_risk_gate(connection, snapshot):
         (snapshot.get("mint"), as_of.isoformat()),
     ).fetchone()
     if row is None:
-        return {"status": "UNSUPPORTED", "reason": "activity_risk_observation_missing"}
+        return {
+            "status": "DEFER",
+            "reason": "risk_score_observation_missing",
+        }
     observed_at = _profile_time(row["observed_at"])
     age_seconds = (as_of - observed_at).total_seconds() if observed_at else None
     if (
@@ -1582,13 +1595,13 @@ def _solana_tracker_activity_risk_gate(connection, snapshot):
         or age_seconds > CALLOUT_SECURITY_MAX_AGE.total_seconds()
     ):
         return {
-            "status": "UNSUPPORTED", "observed_at": row["observed_at"],
+            "status": "DEFER", "observed_at": row["observed_at"],
             "age_seconds": age_seconds,
-            "reason": "activity_risk_observation_invalid_or_stale",
+            "reason": "risk_score_observation_invalid_or_stale",
         }
     try:
         activity = json.loads(row["risk_activity_json"] or "null")
-    except (TypeError, ValueError, json.JSONDecodeError):
+    except (TypeError, json.JSONDecodeError):
         activity = None
     if (
         not isinstance(activity, dict)
@@ -1596,71 +1609,44 @@ def _solana_tracker_activity_risk_gate(connection, snapshot):
         or not isinstance(activity.get("risks"), list)
     ):
         return {
-            "status": "UNSUPPORTED", "observed_at": row["observed_at"],
-            "reason": "activity_risk_fields_incomplete",
+            "status": "DEFER", "observed_at": row["observed_at"],
+            "reason": "risk_score_fields_incomplete",
+            "missing_fields": (
+                activity.get("missing_fields")
+                if isinstance(activity, dict) else None
+            ),
         }
-
-    flags = []
-    for item in activity["risks"]:
-        if not isinstance(item, dict):
-            continue
-        level = str(item.get("level") or "").casefold()
-        if level not in {"warning", "warn", "danger", "critical"}:
-            continue
-        name = str(item.get("name") or "")
-        detail = str(item.get("description") or "")
-        text = re.sub(r"[^a-z0-9]+", " ", f"{name} {detail}".casefold())
-        categories = []
-        if any(term in text for term in (
-            "suspicious volume", "fake volume", "artificial volume",
-            "volume manipulation", "possible manipulation",
-            "high percentage of buy transactions", "unusual buy sell ratio",
-            "suspicious trading", "wash trading", "wash trade", "spam trading",
-        )):
-            categories.append("provider_flagged_suspicious_volume")
-        if "sniper" in text:
-            categories.append("provider_flagged_sniper_activity")
-        flags.extend({
-            "signal": category, "name": name[:120], "level": level,
-            "value": item.get("value"),
-        } for category in dict.fromkeys(categories))
-
-    # Warning-level ownership cutoffs provide deterministic fallbacks if a
-    # corresponding risk label is omitted from the provider's response.
-    for key, threshold, signal in (
-        ("snipers", 20.0, "high_sniper_supply_share"),
-        ("insiders", 20.0, "high_insider_supply_share"),
-    ):
-        group = activity.get(key)
-        percentage = _number(
-            group.get("total_percentage") if isinstance(group, dict) else None
-        )
-        if percentage is not None and percentage >= threshold:
-            flags.append({
-                "signal": signal, "observed_percentage": percentage,
-                "threshold_percentage": threshold,
-            })
+    score = _number(activity.get("score"))
+    if score is None:
+        return {
+            "status": "DEFER", "observed_at": row["observed_at"],
+            "reason": "provider_risk_score_unavailable",
+        }
     dev = activity.get("dev")
-    dev_percentage = _number(
+    developer_holding_pct = _number(
         dev.get("percentage") if isinstance(dev, dict) else None
     )
-    if dev_percentage is not None and dev_percentage >= 10.0:
-        flags.append({
-            "signal": "high_developer_supply_share",
-            "observed_percentage": dev_percentage,
-            "threshold_percentage": 10.0,
-        })
+    if developer_holding_pct is None:
+        return {
+            "status": "DEFER", "observed_at": row["observed_at"],
+            "provider_risk_score": score,
+            "reason": "provider_developer_holding_unavailable",
+            "missing_fields": ["dev.percentage"],
+        }
+    passed = score <= CALLOUT_SOLANA_TRACKER_MAX_RISK_SCORE
     return {
-        "status": "FAIL" if flags else "PASS",
+        "status": "PASS" if passed else "DEFER",
         "source": "Solana Tracker existing GET /tokens/{mint} risk response",
         "observed_at": row["observed_at"],
-        "provider_risk_score": activity.get("score"),
-        "flags": flags,
-        "reason": "provider_activity_risk_flagged" if flags else "no_configured_activity_risk_flags",
-        "scope_note": (
-            "Provider risk signals screen suspicious volume and sniper activity; "
-            "developer, sniper, and insider ownership cutoffs are applied when "
-            "reported. This is not a complete per-wallet trade replay."
+        "provider_risk_score": score,
+        "developer_holding_pct": developer_holding_pct,
+        "required": {
+            "operator": "<=",
+            "value": CALLOUT_SOLANA_TRACKER_MAX_RISK_SCORE,
+        },
+        "reason": (
+            "provider_risk_score_at_or_below_maximum"
+            if passed else "provider_risk_score_above_maximum_deferred"
         ),
     }
 
@@ -1785,6 +1771,26 @@ def _fetch_final_rugcheck_report(mint, *, immediate=False):
     }
 
 
+def _rugcheck_report_warning_items(report):
+    if not isinstance(report, dict):
+        return None
+    risks = report.get("risks")
+    if not isinstance(risks, list):
+        return None
+    warning_items = []
+    for item in risks:
+        if not isinstance(item, dict):
+            return None
+        level = item.get("level")
+        if not isinstance(level, str) or level.strip().casefold() not in {
+            "danger", "warn", "info",
+        }:
+            return None
+        if level.strip().casefold() == "warn":
+            warning_items.append(item)
+    return warning_items
+
+
 def _final_rugcheck_liquidity_check(
     mint, *, retry_attempt=False, metric_set="main",
 ):
@@ -1837,6 +1843,34 @@ def _final_rugcheck_liquidity_check(
         report = result.get("report")
         error = result.get("error")
         if result.get("succeeded") and isinstance(report, dict):
+            warning_items = _rugcheck_report_warning_items(report)
+            if warning_items is None:
+                if attempt + 1 < max_attempts:
+                    LOGGER.warning(
+                        "Final RugCheck risk evidence was incomplete; "
+                        "retrying immediately mint=%s attempt=%s/%s",
+                        mint, attempt + 1, max_attempts,
+                    )
+                    continue
+                return {
+                    "status": "FAIL",
+                    "action": "block",
+                    "reason": "final_rugcheck_risk_evidence_unavailable",
+                    "attempts": attempt + 1,
+                    "required": required_liquidity,
+                }
+            if warning_items:
+                return {
+                    "status": "FAIL",
+                    "action": "block",
+                    "reason": "final_rugcheck_warning_present",
+                    "warn_risk_count": len(warning_items),
+                    "warn_risks": [
+                        item.get("name") for item in warning_items
+                    ],
+                    "attempts": attempt + 1,
+                    "required": required_liquidity,
+                }
             total_liquidity = _number(report.get("totalMarketLiquidity"))
             if total_liquidity is not None and total_liquidity >= 0:
                 break
@@ -1920,6 +1954,29 @@ def _final_rugcheck_liquidity_check(
                 "observed_value_usd": 0.0,
                 "attempts": attempt_count,
                 "source": "totalMarketLiquidity",
+                "required": required_liquidity,
+            }
+        warning_items = _rugcheck_report_warning_items(zero_retry_report)
+        if warning_items is None:
+            return {
+                "status": "FAIL",
+                "action": "block",
+                "reason": "final_rugcheck_risk_evidence_unavailable",
+                "observed_value_usd": 0.0,
+                "attempts": attempt_count,
+                "required": required_liquidity,
+            }
+        if warning_items:
+            return {
+                "status": "FAIL",
+                "action": "block",
+                "reason": "final_rugcheck_warning_present",
+                "warn_risk_count": len(warning_items),
+                "warn_risks": [
+                    item.get("name") for item in warning_items
+                ],
+                "observed_value_usd": 0.0,
+                "attempts": attempt_count,
                 "required": required_liquidity,
             }
         zero_retry_liquidity = _number(
@@ -2353,11 +2410,7 @@ def _rug_risk_gate(
         item for item, level in zip(risk_items, risk_levels)
         if level == "warn"
     ]
-    blocking_warn_items = [
-        item for item in warn_items
-        if str(item.get("name") or "").strip().casefold()
-        == "high market cap per holder"
-    ]
+    blocking_warn_items = warn_items
     risk_reasons = []
     if rugged in (1, True):
         risk_reasons.append("rugcheck_explicitly_marks_token_rugged")
@@ -2365,11 +2418,8 @@ def _rug_risk_gate(
         risk_reasons.append("rugcheck_reports_danger_level_risks")
     if blocking_warn_items:
         risk_reasons.append(
-            "rugcheck_reports_high_market_cap_per_holder_warning"
+            "rugcheck_reports_warning_level_risks"
         )
-    # Most RugCheck warnings remain informational. The high-market-cap-per-
-    # holder warning is a callout veto because its holder-count evidence may
-    # be incomplete or indicate an unusually concentrated/unsupported token.
     if risk_reasons:
         return {
             "status": "FAIL",
@@ -3020,12 +3070,9 @@ def _filter_profile_allows_snapshot(
             snapshot, tracker_liquidity_minimum
         )
     )
-    # Solana Tracker activity risk is recorded by the provider but does not
-    # block eligibility.
-    checks["solana_tracker_activity_risk_gate"] = {
-        "status": "NOT_CONFIGURED",
-        "reason": "solana_tracker_activity_risk_rule_removed",
-    }
+    checks["solana_tracker_risk_score_gate"] = (
+        _solana_tracker_risk_score_gate(connection, snapshot)
+    )
     previous_rug_risk_gate = previous_checks.get("rug_risk_gate")
     if (
         isinstance(previous_rug_risk_gate, dict)
@@ -3058,23 +3105,38 @@ def _filter_profile_allows_snapshot(
         in {"PASS", "NOT_CONFIGURED"}
         and checks["frozen_rule"]["status"] == "PASS"
         and checks["solana_tracker_exact_pool_liquidity_gate"]["status"] == "PASS"
-        # Activity-risk screening was removed as an eligibility rule; the
-        # retained NOT_CONFIGURED status must therefore remain non-blocking.
-        and checks["solana_tracker_activity_risk_gate"]["status"]
-        in {"PASS", "UNSUPPORTED", "NOT_CONFIGURED"}
+        and checks["solana_tracker_risk_score_gate"]["status"] == "PASS"
         and checks["rug_risk_gate"]["status"] == "PASS"
         and _holder_concentration_gate_allows_callout(holder_gate)
     )
+    risk_evidence_pending = (
+        checks["solana_tracker_risk_score_gate"]["status"] == "DEFER"
+        or checks["rug_risk_gate"]["status"] == "UNSUPPORTED"
+    )
     _persist_eligibility_decision(
-        connection, snapshot, stage, checks, metric_set=metric_set
+        connection,
+        snapshot,
+        stage,
+        checks,
+        decision_status=(
+            "PENDING"
+            if risk_evidence_pending and not _explicit_eligibility_failures(checks)
+            else None
+        ),
+        metric_set=metric_set,
     )
     if not eligible:
+        decision_status = (
+            "DEFERRED" if risk_evidence_pending else
+            "INELIGIBLE" if evaluation.status is OverallStatus.INELIGIBLE
+            else "BLOCKED"
+        )
         LOGGER.warning(
             "Hunter filter profile blocked snapshot_id=%s profile=%s "
             "status=%s checks=%s frozen_rule_checks=%s criteria=%s",
             snapshot.get("id"),
             _filter_profile_for_stage(stage),
-            "INELIGIBLE" if evaluation.status is OverallStatus.INELIGIBLE else "BLOCKED",
+            decision_status,
             _json(checks["profile"].get("criteria", {})),
             _json(checks["frozen_rule"].get("criteria", {})),
             _json(checks),

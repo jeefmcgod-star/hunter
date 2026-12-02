@@ -597,25 +597,20 @@ class RugCheckValidityTests(unittest.TestCase):
             over_top10["holder_concentration_gate"]["violations"],
         )
 
-    def test_holder_concentration_warning_below_caps_does_not_veto(self):
+    def test_any_warning_vetoes_even_below_holder_concentration_caps(self):
         result = self._insert_holder_gate_observation(
             9015,
             [20.53, 3.05, 2.48, 2.36, 2.23, 2.07, 1.92, 1.79, 1.69, 1.59],
             risks=[{"name": "Single holder ownership", "level": "warn"}],
         )
 
-        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["status"], "FAIL")
         self.assertEqual(
-            result["holder_concentration_gate"]["status"], "PASS"
+            result["reasons"], ["rugcheck_reports_warning_level_risks"]
         )
-        self.assertAlmostEqual(
-            result["concentration_pct"]["top1_nonpool_pct"], 20.53
-        )
-        self.assertAlmostEqual(
-            result["concentration_pct"]["top5_nonpool_pct"], 30.65
-        )
-        self.assertAlmostEqual(
-            result["concentration_pct"]["top10_nonpool_pct"], 39.71
+        self.assertEqual(
+            result["blocking_warn_risks"],
+            [{"name": "Single holder ownership", "level": "warn"}],
         )
 
     def test_identity_matched_partial_report_can_use_complete_holder_evidence(self):
@@ -1552,13 +1547,53 @@ class RugCheckValidityTests(unittest.TestCase):
 
 
 class FinalRugCheckLiquidityTests(unittest.TestCase):
+    def test_final_rugcheck_warning_blocks_even_when_liquidity_passes(self):
+        with patch(
+            "app.callouts._fetch_final_rugcheck_report",
+            return_value={
+                "http_status": 200,
+                "succeeded": True,
+                "report": {
+                    "totalMarketLiquidity": 12000.0,
+                    "risks": [
+                        {"name": "Single holder ownership", "level": "warn"}
+                    ],
+                },
+            },
+        ) as fetch:
+            result = callouts._final_rugcheck_liquidity_check("mint")
+
+        self.assertEqual(result["status"], "FAIL")
+        self.assertEqual(result["action"], "block")
+        self.assertEqual(result["reason"], "final_rugcheck_warning_present")
+        self.assertEqual(result["warn_risk_count"], 1)
+        fetch.assert_called_once()
+
+    def test_final_rugcheck_missing_risks_fails_closed(self):
+        with patch(
+            "app.callouts._fetch_final_rugcheck_report",
+            return_value={
+                "http_status": 200,
+                "succeeded": True,
+                "report": {"totalMarketLiquidity": 12000.0},
+            },
+        ) as fetch:
+            result = callouts._final_rugcheck_liquidity_check("mint")
+
+        self.assertEqual(result["status"], "FAIL")
+        self.assertEqual(result["action"], "block")
+        self.assertEqual(
+            result["reason"], "final_rugcheck_risk_evidence_unavailable"
+        )
+        self.assertEqual(fetch.call_count, 3)
+
     def test_main_initial_check_below_6000_blocks_confirmation(self):
         with patch(
             "app.callouts._fetch_final_rugcheck_report",
             return_value={
                 "http_status": 200,
                 "succeeded": True,
-                "report": {"totalMarketLiquidity": 5999.99},
+                "report": {"totalMarketLiquidity": 5999.99, "risks": []},
             },
         ):
             result = callouts._final_rugcheck_liquidity_check("mint")
@@ -1575,7 +1610,7 @@ class FinalRugCheckLiquidityTests(unittest.TestCase):
             return_value={
                 "http_status": 200,
                 "succeeded": True,
-                "report": {"totalMarketLiquidity": 6000.0},
+                "report": {"totalMarketLiquidity": 6000.0, "risks": []},
             },
         ) as fetch:
             result = callouts._final_rugcheck_liquidity_check("mint")
@@ -1593,7 +1628,7 @@ class FinalRugCheckLiquidityTests(unittest.TestCase):
             return_value={
                 "http_status": 200,
                 "succeeded": True,
-                "report": {"totalMarketLiquidity": 11000.0},
+                "report": {"totalMarketLiquidity": 11000.0, "risks": []},
             },
         ):
             result = callouts._final_rugcheck_liquidity_check(
@@ -1610,7 +1645,7 @@ class FinalRugCheckLiquidityTests(unittest.TestCase):
             return_value={
                 "http_status": 200,
                 "succeeded": True,
-                "report": {"totalMarketLiquidity": 10999.99},
+                "report": {"totalMarketLiquidity": 10999.99, "risks": []},
             },
         ):
             result = callouts._final_rugcheck_liquidity_check(
@@ -1626,7 +1661,7 @@ class FinalRugCheckLiquidityTests(unittest.TestCase):
             return_value={
                 "http_status": 200,
                 "succeeded": True,
-                "report": {"totalMarketLiquidity": 6000.0},
+                "report": {"totalMarketLiquidity": 6000.0, "risks": []},
             },
         ):
             initial = callouts._final_rugcheck_liquidity_check(
@@ -1640,7 +1675,7 @@ class FinalRugCheckLiquidityTests(unittest.TestCase):
             return_value={
                 "http_status": 200,
                 "succeeded": True,
-                "report": {"totalMarketLiquidity": 9999.99},
+                "report": {"totalMarketLiquidity": 9999.99, "risks": []},
             },
         ):
             below_threshold = callouts._final_rugcheck_liquidity_check(
@@ -1654,7 +1689,7 @@ class FinalRugCheckLiquidityTests(unittest.TestCase):
             return_value={
                 "http_status": 200,
                 "succeeded": True,
-                "report": {"totalMarketLiquidity": 10000.0},
+                "report": {"totalMarketLiquidity": 10000.0, "risks": []},
             },
         ):
             confirmation = callouts._final_rugcheck_liquidity_check(
@@ -1670,12 +1705,12 @@ class FinalRugCheckLiquidityTests(unittest.TestCase):
                 {
                     "http_status": 200,
                     "succeeded": True,
-                    "report": {"totalMarketLiquidity": 0},
+                    "report": {"totalMarketLiquidity": 0, "risks": []},
                 },
                 {
                     "http_status": 200,
                     "succeeded": True,
-                    "report": {"totalMarketLiquidity": 0},
+                    "report": {"totalMarketLiquidity": 0, "risks": []},
                 },
             ],
         ) as fetch:
@@ -1700,12 +1735,12 @@ class FinalRugCheckLiquidityTests(unittest.TestCase):
                 {
                     "http_status": 200,
                     "succeeded": True,
-                    "report": {"totalMarketLiquidity": 0},
+                    "report": {"totalMarketLiquidity": 0, "risks": []},
                 },
                 {
                     "http_status": 200,
                     "succeeded": True,
-                    "report": {"totalMarketLiquidity": 6000},
+                    "report": {"totalMarketLiquidity": 6000, "risks": []},
                 },
             ],
         ) as fetch:
@@ -1732,12 +1767,12 @@ class FinalRugCheckLiquidityTests(unittest.TestCase):
                 {
                     "http_status": 200,
                     "succeeded": True,
-                    "report": {"totalMarketLiquidity": 0},
+                    "report": {"totalMarketLiquidity": 0, "risks": []},
                 },
                 {
                     "http_status": 200,
                     "succeeded": True,
-                    "report": {"totalMarketLiquidity": 11000},
+                    "report": {"totalMarketLiquidity": 11000, "risks": []},
                 },
             ],
         ) as fetch:
@@ -1761,12 +1796,12 @@ class FinalRugCheckLiquidityTests(unittest.TestCase):
                 {
                     "http_status": 200,
                     "succeeded": True,
-                    "report": {"totalMarketLiquidity": 0},
+                    "report": {"totalMarketLiquidity": 0, "risks": []},
                 },
                 {
                     "http_status": 200,
                     "succeeded": True,
-                    "report": {"totalMarketLiquidity": 0},
+                    "report": {"totalMarketLiquidity": 0, "risks": []},
                 },
             ],
         ):
