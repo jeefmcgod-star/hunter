@@ -26,6 +26,7 @@ from app.pumpportal import (
     PumpPortalMigrationWorker,
     parse_migration_event,
 )
+from app.kol_wallet_tracker import KolWalletTrackerWorker
 from app.migration_enrichment import (
     record_stage_request,
     record_stage_result,
@@ -3279,6 +3280,22 @@ def load_market_data_provider():
     return provider
 
 
+def load_kol_wallet_tracker_enabled():
+    with (ROOT / "config" / "collection.json").open(
+        encoding="utf-8"
+    ) as config_file:
+        collection_config = json.load(config_file)
+    tracker_config = collection_config.get("kol_wallet_tracker")
+    if (
+        not isinstance(tracker_config, dict)
+        or not isinstance(tracker_config.get("enabled"), bool)
+    ):
+        raise ValueError(
+            "collection.json must contain a kol_wallet_tracker.enabled boolean."
+        )
+    return tracker_config["enabled"]
+
+
 def _run_forever(stop_event):
     connection = None
     snapshot_worker = None
@@ -3286,9 +3303,11 @@ def _run_forever(stop_event):
     solana_tracker_worker = None
     solana_tracker_rpc_worker = None
     mint_authority_worker = None
+    kol_wallet_tracker_worker = None
     try:
         market_features = load_market_feature_config()
         market_data_provider = load_market_data_provider()
+        kol_wallet_tracker_enabled = load_kol_wallet_tracker_enabled()
         tracker_keys = configured_solana_tracker_api_keys()
         if market_data_provider == "solana_tracker" and not tracker_keys:
             raise RuntimeError(
@@ -3305,6 +3324,12 @@ def _run_forever(stop_event):
             market_features,
             enabled=False,
         )
+        if kol_wallet_tracker_enabled:
+            kol_wallet_tracker_worker = KolWalletTrackerWorker(
+                db_path=DB_PATH,
+                stop_event=stop_event,
+            )
+            kol_wallet_tracker_worker.start()
         pumpportal_worker = PumpPortalMigrationWorker(
             stop_event=stop_event,
             on_migration_persisted=snapshot_worker.wake_for_new_token,
@@ -3333,7 +3358,10 @@ def _run_forever(stop_event):
                 flush=True,
             )
         # Solana Tracker RPC independently detects confirmed Pump.fun migrations.
-        # Its separate KOL Data Stream is not started by this collector.
+        kol_wallet_status = (
+            "enabled" if kol_wallet_tracker_worker is not None
+            else "disabled (config)"
+        )
         pumpportal_status = (
             "enabled" if pumpportal_worker.enabled
             else "disabled (API key missing)"
@@ -3343,7 +3371,7 @@ def _run_forever(stop_event):
             else "disabled (RPC API key missing)"
         )
         _safe_print(
-            "Solana Tracker KOL wallet streaming is disabled; "
+            f"Solana Tracker KOL wallet streaming is {kol_wallet_status}; "
             f"PumpPortal migration intake is {pumpportal_status}; "
             f"Solana Tracker RPC migration intake is {rpc_migration_status}.",
             flush=True,
@@ -3351,6 +3379,7 @@ def _run_forever(stop_event):
     except BaseException:
         stop_event.set()
         for worker in (
+            kol_wallet_tracker_worker,
             solana_tracker_rpc_worker,
             solana_tracker_worker,
             mint_authority_worker,
@@ -3511,6 +3540,7 @@ def _run_forever(stop_event):
         stop_event.set()
         clean_shutdown = True
         for worker in (
+            kol_wallet_tracker_worker,
             solana_tracker_rpc_worker,
             solana_tracker_worker,
             mint_authority_worker,

@@ -78,13 +78,14 @@ class CollectorObservationWatchTests(unittest.TestCase):
         self.connection.close()
         self.temp_dir.cleanup()
 
-    def test_kol_wallet_tracker_is_disabled_in_collection_config(self):
+    def test_kol_wallet_tracker_is_enabled_in_collection_config(self):
         config = json.loads(
             (collector.ROOT / "config" / "collection.json").read_text(
                 encoding="utf-8"
             )
         )
-        self.assertFalse(config["kol_wallet_tracker"]["enabled"])
+        self.assertTrue(config["kol_wallet_tracker"]["enabled"])
+        self.assertTrue(collector.load_kol_wallet_tracker_enabled())
 
     @staticmethod
     def _pair():

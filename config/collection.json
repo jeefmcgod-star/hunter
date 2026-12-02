@@ -37,7 +37,7 @@
     }
   },
   "kol_wallet_tracker": {
-    "enabled": false
+    "enabled": true
   },
   "security": {
     "minimum_observation_interval_minutes": 10

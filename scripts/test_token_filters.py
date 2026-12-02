@@ -520,6 +520,7 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
         lifecycle_launchpad="pump.fun",
         lifecycle_evidence=None,
         fee_total=10,
+        kol_holder_scan=True,
     ):
         snapshot_time = datetime.now(timezone.utc).isoformat()
         mint = mint or f"mint-{stage}-{market_cap}"
@@ -576,6 +577,29 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
             default_status if lifecycle_status is None else lifecycle_status
         )
         if observed_status == "MIGRATED_CONFIRMED":
+            tracked_wallets = [
+                f"fixture-kol-wallet-{index}" for index in (1, 2)
+            ]
+            for index in (1, 2):
+                wallet = f"fixture-kol-wallet-{index}"
+                connection.execute(
+                    """INSERT OR IGNORE INTO tracked_kol_wallets
+                    (address,name) VALUES (?,?)""",
+                    (wallet, f"Fixture KOL {index}"),
+                )
+            if kol_holder_scan:
+                connection.execute(
+                    """INSERT INTO solana_tracker_kol_holder_scans
+                    (mint,status,requested_at,next_attempt_at,observed_at,
+                     pages_fetched,total_holders,matched_wallets_json,
+                     tracked_wallets_json)
+                    VALUES (?,'matched',?,?,?,?,?,?,?)""",
+                    (
+                        mint, snapshot_time, snapshot_time, snapshot_time,
+                        1, 100, json.dumps(tracked_wallets),
+                        json.dumps(tracked_wallets),
+                    ),
+                )
             holder_rows = [
                 {"owner": f"owner-{index}", "pool": False, "pct": pct}
                 for index, pct in enumerate([20, 10, 8, 6, 5, 4, 3, 2, 1, 1])
@@ -689,6 +713,156 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
         connection.commit()
         connection.close()
         return snapshot_id
+
+    def test_kol_holder_gate_requires_two_distinct_tracked_wallets(self):
+        mint = "kol-distinct-holder-gate"
+        snapshot_id = self._insert_candidate(
+            stage="post-migration",
+            market_cap=20_000,
+            mint=mint,
+            kol_holder_scan=False,
+        )
+        connection = sqlite3.connect(self.database_path)
+        try:
+            snapshot = connection.execute(
+                "SELECT mint,ts FROM snapshots WHERE id=?",
+                (snapshot_id,),
+            ).fetchone()
+            tracked_wallets = [
+                "fixture-kol-wallet-1",
+                "fixture-kol-wallet-2",
+            ]
+            connection.execute(
+                """INSERT INTO solana_tracker_kol_holder_scans
+                (mint,status,requested_at,next_attempt_at,observed_at,
+                 pages_fetched,total_holders,matched_wallets_json,
+                 tracked_wallets_json)
+                VALUES (?,'matched',?,?,?,?,?,?,?)""",
+                (
+                    mint, snapshot[1], snapshot[1], snapshot[1],
+                    2, 100, json.dumps([tracked_wallets[0]]),
+                    json.dumps(tracked_wallets),
+                ),
+            )
+            connection.commit()
+
+            deferred = callouts._kol_wallet_holder_gate(
+                connection, {"mint": mint, "ts": snapshot[1]}
+            )
+            self.assertEqual(deferred["status"], "DEFER")
+            self.assertEqual(deferred["distinct_tracked_holders"], 1)
+
+            connection.execute(
+                """UPDATE solana_tracker_kol_holder_scans
+                SET matched_wallets_json=? WHERE mint=?""",
+                (json.dumps(tracked_wallets), mint),
+            )
+            connection.commit()
+            passed = callouts._kol_wallet_holder_gate(
+                connection, {"mint": mint, "ts": snapshot[1]}
+            )
+            self.assertEqual(passed["status"], "PASS")
+            self.assertEqual(passed["distinct_tracked_holders"], 2)
+        finally:
+            connection.close()
+
+    def test_kol_holder_gate_defers_and_rechecks_full_holder_scan(self):
+        mint = "kol-pending-recheck"
+        snapshot_id = self._insert_candidate(
+            stage="post-migration",
+            market_cap=20_000,
+            mint=mint,
+            liquidity_usd=15_000,
+            kol_holder_scan=False,
+        )
+        connection = sqlite3.connect(self.database_path)
+        connection.commit()
+        connection.close()
+
+        self.assertEqual(self._scan(), 0)
+        connection = sqlite3.connect(self.database_path)
+        try:
+            decisions = connection.execute(
+                """SELECT decision_status,checks_json
+                FROM callout_eligibility_decisions
+                WHERE snapshot_id=?""",
+                (snapshot_id,),
+            ).fetchone()
+            recheck = connection.execute(
+                """SELECT reason,next_attempt_at FROM callout_snapshot_rechecks
+                WHERE snapshot_id=?""",
+                (snapshot_id,),
+            ).fetchone()
+            holder_scan = connection.execute(
+                """SELECT status,tracked_wallets_json
+                FROM solana_tracker_kol_holder_scans WHERE mint=?""",
+                (mint,),
+            ).fetchone()
+        finally:
+            connection.close()
+        self.assertEqual(decisions[0], "PENDING")
+        self.assertEqual(
+            json.loads(decisions[1])["kol_wallet_holder_gate"]["status"],
+            "DEFER",
+        )
+        self.assertIsNotNone(recheck)
+        self.assertEqual(recheck[0], "kol_wallet_holder_threshold")
+        self.assertIsNotNone(recheck[1])
+        self.assertEqual(holder_scan[0], "pending")
+        self.assertEqual(
+            json.loads(holder_scan[1]),
+            ["fixture-kol-wallet-1", "fixture-kol-wallet-2"],
+        )
+
+        connection = sqlite3.connect(self.database_path)
+        now = datetime.now(timezone.utc).isoformat()
+        connection.execute(
+            """UPDATE solana_tracker_kol_holder_scans
+            SET status='matched',observed_at=?,pages_fetched=1,
+                total_holders=100,matched_wallets_json=?
+            WHERE mint=?""",
+            (
+                now,
+                json.dumps([
+                    "fixture-kol-wallet-1",
+                    "fixture-kol-wallet-2",
+                ]),
+                mint,
+            ),
+        )
+        connection.execute(
+            "UPDATE snapshots SET volume_h24_usd=0 WHERE id=?",
+            (snapshot_id,),
+        )
+        connection.execute(
+            """UPDATE callout_snapshot_rechecks
+            SET next_attempt_at='2000-01-01T00:00:00+00:00'
+            WHERE snapshot_id=?""",
+            (snapshot_id,),
+        )
+        connection.commit()
+        connection.close()
+
+        self.assertEqual(self._scan(), 0)
+        connection = sqlite3.connect(self.database_path)
+        try:
+            refreshed = connection.execute(
+                """SELECT decision_status,checks_json
+                FROM callout_eligibility_decisions WHERE snapshot_id=?""",
+                (snapshot_id,),
+            ).fetchone()
+            remaining_rechecks = connection.execute(
+                "SELECT COUNT(*) FROM callout_snapshot_rechecks WHERE snapshot_id=?",
+                (snapshot_id,),
+            ).fetchone()[0]
+        finally:
+            connection.close()
+        self.assertEqual(refreshed[0], "INELIGIBLE")
+        self.assertEqual(
+            json.loads(refreshed[1])["kol_wallet_holder_gate"]["status"],
+            "PASS",
+        )
+        self.assertEqual(remaining_rechecks, 0)
 
     def _scan(
         self, *, mint_status="absent", freeze_status="absent",

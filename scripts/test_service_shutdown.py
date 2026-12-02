@@ -48,6 +48,9 @@ class ServiceShutdownTests(unittest.TestCase):
             def start(self):
                 return None
 
+            def wake_for_new_token(self):
+                return None
+
             def close(self):
                 return True
 
@@ -62,11 +65,17 @@ class ServiceShutdownTests(unittest.TestCase):
                 stop_event.set()
                 return True
 
+        class FakeKolWalletTrackerWorker(FakeWorker):
+            def start(self):
+                events.append("kol-tracker-started")
+
         connection = collector.sqlite3.connect(":memory:")
         with patch.object(
             collector, "load_market_feature_config", return_value={}
         ), patch.object(
             collector, "load_market_data_provider", return_value="solana_tracker"
+        ), patch.object(
+            collector, "load_kol_wallet_tracker_enabled", return_value=True
         ), patch.object(
             collector, "configured_solana_tracker_api_keys",
             return_value=("fixture-key",),
@@ -81,6 +90,8 @@ class ServiceShutdownTests(unittest.TestCase):
         ), patch.object(
             collector, "MintAuthorityWorker", FakeWorker
         ), patch.object(
+            collector, "KolWalletTrackerWorker", FakeKolWalletTrackerWorker
+        ), patch.object(
             collector, "SolanaTrackerCollectionWorker", FakeWorker
         ), patch.object(
             collector, "_safe_print",
@@ -91,6 +102,10 @@ class ServiceShutdownTests(unittest.TestCase):
         self.assertLess(
             events.index("subscriptions-accepted"),
             events.index("Collector ready."),
+        )
+        self.assertLess(
+            events.index("kol-tracker-started"),
+            events.index("subscriptions-accepted"),
         )
 
     def test_collector_early_startup_sigint_and_entrypoint_ctrl_break(self):

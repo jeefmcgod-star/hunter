@@ -55,6 +55,7 @@ from app.token_creation import is_solana_public_key
 from app.rule_schedule import apply_volume_schedule
 from app.frozen_rule_fields import validate_frozen_rule_fields
 from app.token_analysis import (
+    KOL_NORMAL_CONFIDENCE_MIN_BUYERS,
     METRIC_GROUPS,
     kol_wallet_confidence_band,
     _pairing_context,
@@ -78,6 +79,8 @@ CALLOUT_HIGH_VOLUME_TO_MARKET_CAP_PREFERENCE = 1.7
 CALLOUT_FEE_MAX_AGE = timedelta(hours=25)
 CALLOUT_SECURITY_MAX_AGE = timedelta(minutes=2)
 CALLOUT_SOLANA_TRACKER_MAX_RISK_SCORE = 5.0
+KOL_HOLDER_SCAN_MAX_AGE = timedelta(minutes=2)
+KOL_HOLDER_SCAN_REFRESH_SECONDS = 60
 FINAL_RUGCHECK_RETRY_FLOOR_USD = 6000.0
 FINAL_RUGCHECK_RETRY_PASS_USD = 11000.0
 FINAL_RUGCHECK_RETRY_DELAY_SECONDS = 15
@@ -1651,6 +1654,213 @@ def _solana_tracker_risk_score_gate(connection, snapshot):
     }
 
 
+def _kol_wallet_holder_gate(connection, snapshot):
+    """Require two tracked KOL wallets in a recent full holder scan."""
+    as_of = _profile_time(
+        snapshot.get("eligibility_as_of", snapshot.get("ts"))
+    )
+    if as_of is None:
+        return {
+            "status": "DEFER",
+            "reason": "kol_holder_decision_time_unavailable",
+        }
+    if connection is None:
+        return {
+            "status": "DEFER",
+            "reason": "kol_holder_tracking_database_unavailable",
+        }
+    required_tables = {
+        row[0] for row in connection.execute(
+            """SELECT name FROM sqlite_master WHERE type='table'
+            AND name IN (
+                'tracked_kol_wallets',
+                'solana_tracker_kol_holder_scans'
+            )"""
+        )
+    }
+    if required_tables != {
+        "tracked_kol_wallets",
+        "solana_tracker_kol_holder_scans",
+    }:
+        return {
+            "status": "DEFER",
+            "reason": "kol_holder_scan_schema_unavailable",
+            "missing_tables": sorted({
+                "tracked_kol_wallets",
+                "solana_tracker_kol_holder_scans",
+            } - required_tables),
+        }
+    tracked_wallets = [
+        row[0] for row in connection.execute(
+            "SELECT address FROM tracked_kol_wallets ORDER BY address"
+        )
+    ]
+    if not tracked_wallets:
+        return {
+            "status": "DEFER",
+            "reason": "tracked_kol_wallet_roster_unavailable",
+            "observed_at": None,
+            "distinct_tracked_holders": None,
+            "required": {
+                "operator": ">=",
+                "value": KOL_NORMAL_CONFIDENCE_MIN_BUYERS,
+            },
+        }
+    scan = connection.execute(
+        """SELECT status,observed_at,pages_fetched,total_holders,
+                  matched_wallets_json,tracked_wallets_json,last_error
+        FROM solana_tracker_kol_holder_scans WHERE mint=?""",
+        (snapshot.get("mint"),),
+    ).fetchone()
+    if scan is None:
+        return {
+            "status": "DEFER",
+            "reason": "solana_tracker_holder_scan_not_available",
+            "observed_at": None,
+            "distinct_tracked_holders": None,
+            "required": {
+                "operator": ">=",
+                "value": KOL_NORMAL_CONFIDENCE_MIN_BUYERS,
+            },
+        }
+    scan_status = scan[0]
+    observed_at = scan[1]
+    try:
+        matches = json.loads(scan[4] or "null")
+        scan_wallets = json.loads(scan[5] or "null")
+    except (TypeError, json.JSONDecodeError):
+        matches = None
+        scan_wallets = None
+    if (
+        not isinstance(matches, list)
+        or not isinstance(scan_wallets, list)
+        or scan_wallets != tracked_wallets
+        or any(not isinstance(wallet, str) for wallet in matches)
+    ):
+        return {
+            "status": "DEFER",
+            "reason": "solana_tracker_holder_scan_incomplete_or_roster_changed",
+            "observed_at": observed_at,
+            "distinct_tracked_holders": None,
+            "pages_fetched": scan[2],
+            "total_holders": scan[3],
+        }
+    observed_time = _profile_time(observed_at)
+    age_seconds = (
+        (as_of - observed_time).total_seconds()
+        if observed_time is not None else None
+    )
+    if (
+        scan_status not in {"complete", "matched"}
+        or age_seconds is None or age_seconds < 0
+        or age_seconds > KOL_HOLDER_SCAN_MAX_AGE.total_seconds()
+    ):
+        return {
+            "status": "DEFER",
+            "reason": (
+                "solana_tracker_holder_scan_stale"
+                if scan_status in {"complete", "matched"}
+                else "solana_tracker_holder_scan_pending"
+            ),
+            "scan_status": scan_status,
+            "observed_at": observed_at,
+            "age_seconds": age_seconds,
+            "distinct_tracked_holders": None,
+            "pages_fetched": scan[2],
+            "total_holders": scan[3],
+        }
+    distinct_holders = len(set(matches).intersection(tracked_wallets))
+    passed = distinct_holders >= KOL_NORMAL_CONFIDENCE_MIN_BUYERS
+    return {
+        "status": "PASS" if passed else "DEFER",
+        "source": "Solana Tracker full paginated token-holder list",
+        "as_of": as_of.isoformat(),
+        "observed_at": observed_at,
+        "age_seconds": age_seconds,
+        "scan_status": scan_status,
+        "distinct_tracked_holders": distinct_holders,
+        "required": {
+            "operator": ">=",
+            "value": KOL_NORMAL_CONFIDENCE_MIN_BUYERS,
+        },
+        "pages_fetched": scan[2],
+        "total_holders": scan[3],
+        "reason": (
+            "minimum_tracked_kol_holders_met"
+            if passed else "minimum_tracked_kol_holders_not_met"
+        ),
+    }
+
+
+def _queue_kol_holder_scan(connection, mint, now):
+    tracked_wallets = [
+        row[0] for row in connection.execute(
+            "SELECT address FROM tracked_kol_wallets ORDER BY address"
+        )
+    ]
+    if not tracked_wallets:
+        return False
+    tracked_wallets_json = _json(tracked_wallets)
+    row = connection.execute(
+        """SELECT status,observed_at,next_attempt_at,tracked_wallets_json
+        FROM solana_tracker_kol_holder_scans WHERE mint=?""",
+        (mint,),
+    ).fetchone()
+    now_text = now.isoformat()
+    if row is None:
+        connection.execute(
+            """INSERT INTO solana_tracker_kol_holder_scans
+            (mint,status,requested_at,next_attempt_at,tracked_wallets_json)
+            VALUES (?,'pending',?,?,?)""",
+            (mint, now_text, now_text, tracked_wallets_json),
+        )
+        return True
+
+    status, observed_at, next_attempt_at, existing_wallets_json = row
+    try:
+        existing_wallets = json.loads(existing_wallets_json or "null")
+    except (TypeError, json.JSONDecodeError):
+        existing_wallets = None
+    if existing_wallets != tracked_wallets:
+        reset_scan = True
+    elif status in {"pending", "failed"}:
+        retry_at = _profile_time(next_attempt_at)
+        if status == "pending" or (retry_at is not None and now < retry_at):
+            return False
+        reset_scan = False
+    else:
+        observed_time = _profile_time(observed_at)
+        age_seconds = (
+            (now - observed_time).total_seconds()
+            if observed_time is not None else None
+        )
+        if (
+            age_seconds is not None and 0 <= age_seconds
+            < KOL_HOLDER_SCAN_REFRESH_SECONDS
+        ):
+            return False
+        reset_scan = True
+
+    if reset_scan:
+        connection.execute(
+            """UPDATE solana_tracker_kol_holder_scans
+            SET status='pending',requested_at=?,next_attempt_at=?,
+                observed_at=NULL,cursor=NULL,pages_fetched=0,total_holders=NULL,
+                matched_wallets_json='[]',tracked_wallets_json=?,
+                attempts=0,last_error=NULL
+            WHERE mint=?""",
+            (now_text, now_text, tracked_wallets_json, mint),
+        )
+    else:
+        connection.execute(
+            """UPDATE solana_tracker_kol_holder_scans
+            SET status='pending',requested_at=?,next_attempt_at=?,last_error=NULL
+            WHERE mint=?""",
+            (now_text, now_text, mint),
+        )
+    return True
+
+
 _POOL_SCOPED_RUGCHECK_DANGER_NAMES = frozenset({
     "large amount of lp unlocked",
     "low liquidity",
@@ -3101,6 +3311,9 @@ def _filter_profile_allows_snapshot(
     checks["solana_tracker_risk_score_gate"] = (
         _solana_tracker_risk_score_gate(connection, snapshot)
     )
+    checks["kol_wallet_holder_gate"] = _kol_wallet_holder_gate(
+        connection, snapshot
+    )
     previous_rug_risk_gate = previous_checks.get("rug_risk_gate")
     if (
         isinstance(previous_rug_risk_gate, dict)
@@ -3134,11 +3347,13 @@ def _filter_profile_allows_snapshot(
         and checks["frozen_rule"]["status"] == "PASS"
         and checks["solana_tracker_exact_pool_liquidity_gate"]["status"] == "PASS"
         and checks["solana_tracker_risk_score_gate"]["status"] == "PASS"
+        and checks["kol_wallet_holder_gate"]["status"] == "PASS"
         and checks["rug_risk_gate"]["status"] == "PASS"
         and _holder_concentration_gate_allows_callout(holder_gate)
     )
-    risk_evidence_pending = (
+    eligibility_evidence_pending = (
         checks["solana_tracker_risk_score_gate"]["status"] == "DEFER"
+        or checks["kol_wallet_holder_gate"]["status"] == "DEFER"
         or checks["rug_risk_gate"]["status"] == "UNSUPPORTED"
     )
     _persist_eligibility_decision(
@@ -3148,14 +3363,15 @@ def _filter_profile_allows_snapshot(
         checks,
         decision_status=(
             "PENDING"
-            if risk_evidence_pending and not _explicit_eligibility_failures(checks)
+            if eligibility_evidence_pending
+            and not _explicit_eligibility_failures(checks)
             else None
         ),
         metric_set=metric_set,
     )
     if not eligible:
         decision_status = (
-            "DEFERRED" if risk_evidence_pending else
+            "DEFERRED" if eligibility_evidence_pending else
             "INELIGIBLE" if evaluation.status is OverallStatus.INELIGIBLE
             else "BLOCKED"
         )
@@ -4523,7 +4739,57 @@ def scan_new_snapshots(*, historical_snapshot_id=None):
                     metric_set="test_only",
                 )
                 if not main_eligible and not test_only_eligible:
-                    if is_recheck:
+                    kol_gate_pending = False
+                    for metric_set in ("main", "test_only"):
+                        decision_row = connection.execute(
+                            f"SELECT decision_status,checks_json "
+                            f"FROM {_eligibility_decision_table(metric_set)} "
+                            "WHERE snapshot_id=?",
+                            (snapshot["id"],),
+                        ).fetchone()
+                        if (
+                            decision_row is None
+                            or decision_row["decision_status"] != "PENDING"
+                        ):
+                            continue
+                        decision_checks = _decoded_json(
+                            decision_row["checks_json"]
+                        )
+                        kol_check = (
+                            decision_checks.get("kol_wallet_holder_gate", {})
+                            if isinstance(decision_checks, dict) else {}
+                        )
+                        if (
+                            isinstance(kol_check, dict)
+                            and kol_check.get("status") == "DEFER"
+                        ):
+                            kol_gate_pending = True
+                            break
+                    if kol_gate_pending:
+                        next_attempt_at = (
+                            datetime.now(UTC)
+                            + timedelta(seconds=FINAL_RUGCHECK_RETRY_DELAY_SECONDS)
+                        ).isoformat()
+                        scan_time = _profile_time(scan_now) or datetime.now(UTC)
+                        def schedule_kol_holder_recheck():
+                            _queue_kol_holder_scan(
+                                connection, snapshot["mint"], scan_time
+                            )
+                            _schedule_callout_snapshot_recheck(
+                                connection,
+                                snapshot["id"],
+                                snapshot["mint"],
+                                next_attempt_at,
+                                reason="kol_wallet_holder_threshold",
+                            )
+
+                        run_write_transaction(
+                            connection,
+                            "schedule_kol_wallet_holder_recheck",
+                            schedule_kol_holder_recheck,
+                            component="callout_scan",
+                        )
+                    elif is_recheck:
                         clear_callout_recheck(snapshot["id"])
                     continue
                 # Callout timing now checks only market-data freshness and

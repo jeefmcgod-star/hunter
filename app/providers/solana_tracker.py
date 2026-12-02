@@ -31,6 +31,7 @@ DEFAULT_429_COOLDOWN_SECONDS = 1.0
 MAX_RETRY_AFTER_SECONDS = 24 * 60 * 60
 MAX_KEY_FAILOVERS_PER_REQUEST = 1
 MAX_KEY_ATTEMPTS_PER_REQUEST = 1 + MAX_KEY_FAILOVERS_PER_REQUEST
+MAX_TOKEN_HOLDER_PAGE_SIZE = 5000
 # A request may try one alternate configured key. It ends on the first usable
 # response or after its two-attempt limit.
 FORBIDDEN_KEY_QUARANTINE_SECONDS = 24 * 60 * 60
@@ -112,6 +113,11 @@ def _endpoint_name(path):
         return "latest_tokens"
     if parts == ["search"]:
         return "token_search"
+    if (
+        len(parts) == 4 and parts[0] == "tokens"
+        and parts[2:] == ["holders", "paginated"]
+    ):
+        return "token_holders_paginated"
     if len(parts) == 2 and parts[0] == "tokens":
         return "token_info"
     return "other"
@@ -1032,6 +1038,60 @@ class SolanaTrackerClient:
         if not isinstance(payload, dict):
             raise SolanaTrackerError(
                 "Solana Tracker token-info response was not an object."
+            )
+        return payload
+
+    def get_token_holders_page(self, token, *, limit=MAX_TOKEN_HOLDER_PAGE_SIZE,
+                               cursor=None):
+        """Fetch one cursor page from the full token-holder list."""
+        if not isinstance(token, str) or not token:
+            raise ValueError("Solana Tracker token address must be a non-empty string.")
+        if (
+            isinstance(limit, bool) or not isinstance(limit, int)
+            or not 1 <= limit <= MAX_TOKEN_HOLDER_PAGE_SIZE
+        ):
+            raise ValueError(
+                "Solana Tracker token-holder page size must be from 1 to "
+                f"{MAX_TOKEN_HOLDER_PAGE_SIZE}."
+            )
+        if cursor is not None and (
+            not isinstance(cursor, str) or not cursor.strip()
+        ):
+            raise ValueError(
+                "Solana Tracker token-holder cursor must be a non-empty string."
+            )
+
+        def is_holder_page(value):
+            return (
+                isinstance(value, dict)
+                and isinstance(value.get("accounts"), list)
+                and isinstance(value.get("total"), int)
+                and not isinstance(value.get("total"), bool)
+                and value.get("total") >= 0
+                and isinstance(value.get("hasMore"), bool)
+                and "cursor" in value
+                and (
+                    value.get("cursor") is None
+                    or (
+                        isinstance(value.get("cursor"), str)
+                        and bool(value["cursor"].strip())
+                    )
+                )
+                and isinstance(value.get("limit"), int)
+                and not isinstance(value.get("limit"), bool)
+            )
+
+        params = {"limit": limit}
+        if cursor is not None:
+            params["cursor"] = cursor
+        payload = self.get_json(
+            f"/tokens/{token}/holders/paginated",
+            params=params,
+            _response_is_usable=is_holder_page,
+        )
+        if not is_holder_page(payload):
+            raise SolanaTrackerError(
+                "Solana Tracker token-holder response did not contain a valid page."
             )
         return payload
 

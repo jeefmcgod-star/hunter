@@ -728,6 +728,7 @@ def _validate_runtime_schema(connection):
         "tracked_kol_wallets",
         "kol_wallet_trade_observations",
         "kol_wallet_stream_state",
+        "solana_tracker_kol_holder_scans",
         "groq_key_rotation_state",
         "groq_key_health",
         "groq_key_quota_state",
@@ -846,7 +847,7 @@ id=1),
 
 
 def initialize_solana_tracker_token_info_schema(connection):
-    """Create bounded token-risk fee and authority evidence storage."""
+    """Create token-info observations and KOL holder-scan state."""
     connection.executescript(
         """
         CREATE TABLE IF NOT EXISTS solana_tracker_token_info_observations (
@@ -881,6 +882,22 @@ def initialize_solana_tracker_token_info_schema(connection):
             ON solana_tracker_token_info_observations(mint,observed_at DESC);
         CREATE INDEX IF NOT EXISTS idx_sol_tracker_token_info_next_attempt
             ON solana_tracker_token_info_schedule(next_attempt_at,mint);
+        CREATE TABLE IF NOT EXISTS solana_tracker_kol_holder_scans (
+            mint TEXT PRIMARY KEY,
+            status TEXT NOT NULL,
+            requested_at TEXT NOT NULL,
+            next_attempt_at TEXT NOT NULL,
+            observed_at TEXT,
+            cursor TEXT,
+            pages_fetched INTEGER NOT NULL DEFAULT 0,
+            total_holders INTEGER,
+            matched_wallets_json TEXT NOT NULL DEFAULT '[]',
+            tracked_wallets_json TEXT NOT NULL DEFAULT '[]',
+            attempts INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_sol_tracker_kol_holders_due
+            ON solana_tracker_kol_holder_scans(status,next_attempt_at,mint);
         """
     )
     columns = {

@@ -120,6 +120,61 @@ class SolanaTrackerProviderTests(unittest.TestCase):
         self.assertEqual(requests[0].url.params["maxFeesTotal"], "2.7")
         client.close()
 
+    def test_paginated_token_holders_uses_documented_cursor_endpoint(self):
+        requests = []
+
+        def handler(request):
+            requests.append(request)
+            return httpx.Response(
+                200,
+                json={
+                    "total": 42,
+                    "accounts": [{"wallet": "holder-1", "amount": 1}],
+                    "cursor": "cursor-next",
+                    "hasMore": True,
+                    "limit": 5000,
+                },
+            )
+
+        client = self.make_client(
+            api_keys=("key-a",),
+            client=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
+        page = client.get_token_holders_page(
+            "mint-1", limit=5000, cursor="cursor-prev"
+        )
+
+        self.assertEqual(page["total"], 42)
+        self.assertEqual(requests[0].url.path, "/tokens/mint-1/holders/paginated")
+        self.assertEqual(requests[0].url.params["limit"], "5000")
+        self.assertEqual(requests[0].url.params["cursor"], "cursor-prev")
+        self.assertEqual(
+            requests[0].headers["x-api-key"],
+            "key-a",
+        )
+        client.close()
+
+    def test_paginated_token_holders_rejects_bad_page_size_and_response(self):
+        requests = []
+        client = self.make_client(
+            api_keys=("key-a",),
+            client=httpx.Client(
+                transport=httpx.MockTransport(
+                    lambda request: (
+                        requests.append(request)
+                        or httpx.Response(200, json={"accounts": []})
+                    )
+                )
+            ),
+        )
+        with self.assertRaises(ValueError):
+            client.get_token_holders_page("mint-1", limit=5001)
+        self.assertEqual(requests, [])
+        with self.assertRaises(SolanaTrackerError):
+            client.get_token_holders_page("mint-1")
+        self.assertEqual(len(requests), 1)
+        client.close()
+
     def test_pool_chart_extracts_candles_from_oclhv_response(self):
         candles = [{"time": 1795198500, "close": 0.00004}]
         client = self.make_client(
