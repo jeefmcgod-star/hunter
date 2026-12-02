@@ -49,6 +49,7 @@ class FakeSolanaTrackerClient:
         self.pool_stats_error = None
         self.pool_stats_payload = {}
         self.holder_pages = {}
+        self.holder_error = None
         self.token_info_payload = {
             "token": {
                 "mint": "mint-1",
@@ -108,6 +109,8 @@ class FakeSolanaTrackerClient:
 
     def get_token_holders_page(self, mint, *, limit=5000, cursor=None):
         self.calls.append(("holders", mint, limit, cursor))
+        if self.holder_error is not None:
+            raise self.holder_error
         return self.holder_pages[(mint, cursor)]
 
     def search_tokens(self, query, *, max_fees_total=None, limit=100):
@@ -120,7 +123,7 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         self.assertEqual(CALLOUT_WATCH_INTERVAL_SECONDS, 60 * 60)
         self.assertEqual(MAX_CALLOUT_WATCH_TOKEN_INFO_ATTEMPTS_PER_MINT, 0)
 
-    def test_kol_holder_scan_paginates_until_two_tracked_wallets_are_found(self):
+    def test_kol_holder_scan_requests_one_page_when_two_wallets_are_found(self):
         wallets = [
             "5o5P6jK1suNxykvh8Rj8JLYCPTi5HRNrpTvRmHw9iZsC",
             "So11111111111111111111111111111111111111112",
@@ -145,15 +148,11 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         connection.close()
         self.api.holder_pages[(self.mint, None)] = {
             "total": 12000,
-            "accounts": [{"wallet": wallets[0], "amount": 1}],
+            "accounts": [
+                {"wallet": wallets[0], "amount": 1},
+                {"wallet": wallets[1], "amount": 2},
+            ],
             "cursor": "page-2",
-            "hasMore": True,
-            "limit": 5000,
-        }
-        self.api.holder_pages[(self.mint, "page-2")] = {
-            "total": 12000,
-            "accounts": [{"wallet": wallets[1], "amount": 2}],
-            "cursor": "page-3",
             "hasMore": True,
             "limit": 5000,
         }
@@ -165,7 +164,7 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
             self.worker._request_kol_holder_scan_page(
                 self.now + timedelta(seconds=1)
             ),
-            1,
+            0,
         )
 
         connection = connect(self.db_path)
@@ -176,14 +175,14 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         ).fetchone()
         connection.close()
         self.assertEqual(scan[0], "matched")
-        self.assertEqual(scan[1], 2)
+        self.assertEqual(scan[1], 1)
         self.assertEqual(json.loads(scan[2]), sorted(wallets))
         self.assertEqual(
             [call[3] for call in self.api.calls if call[0] == "holders"],
-            [None, "page-2"],
+            [None],
         )
 
-    def test_kol_holder_scan_exhausts_pages_before_defer_result(self):
+    def test_kol_holder_scan_defers_after_one_page_without_two_wallets(self):
         wallet = "5o5P6jK1suNxykvh8Rj8JLYCPTi5HRNrpTvRmHw9iZsC"
         connection = connect(self.db_path)
         connection.execute(
@@ -209,17 +208,14 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
             "hasMore": True,
             "limit": 5000,
         }
-        self.api.holder_pages[("mint-no-two", "page-2")] = {
-            "total": 6000,
-            "accounts": [{"wallet": "11111111111111111111111111111111", "amount": 1}],
-            "cursor": None,
-            "hasMore": False,
-            "limit": 1000,
-        }
-
-        self.worker._request_kol_holder_scan_page(self.now)
-        self.worker._request_kol_holder_scan_page(
-            self.now + timedelta(seconds=1)
+        self.assertEqual(
+            self.worker._request_kol_holder_scan_page(self.now), 1
+        )
+        self.assertEqual(
+            self.worker._request_kol_holder_scan_page(
+                self.now + timedelta(seconds=1)
+            ),
+            0,
         )
 
         connection = connect(self.db_path)
@@ -229,8 +225,12 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         ).fetchone()
         connection.close()
         self.assertEqual(scan[0], "complete")
-        self.assertEqual(scan[1], 2)
+        self.assertEqual(scan[1], 1)
         self.assertEqual(json.loads(scan[2]), [])
+        self.assertEqual(
+            [call[3] for call in self.api.calls if call[0] == "holders"],
+            [None],
+        )
 
     def test_kol_holder_scan_recovers_from_malformed_persisted_matches(self):
         wallet = "5o5P6jK1suNxykvh8Rj8JLYCPTi5HRNrpTvRmHw9iZsC"
@@ -274,6 +274,49 @@ class SolanaTrackerCollectionTests(unittest.TestCase):
         self.assertEqual(scan[0], "complete")
         self.assertEqual(scan[1], 1)
         self.assertEqual(json.loads(scan[2]), [])
+        self.assertEqual(
+            [call[3] for call in self.api.calls if call[0] == "holders"],
+            [None],
+        )
+
+    def test_kol_holder_scan_does_not_retry_a_failed_request(self):
+        wallet = "5o5P6jK1suNxykvh8Rj8JLYCPTi5HRNrpTvRmHw9iZsC"
+        connection = connect(self.db_path)
+        connection.execute(
+            "INSERT INTO tracked_kol_wallets(address,name) VALUES (?,?)",
+            (wallet, "Tracked KOL"),
+        )
+        connection.execute(
+            """INSERT INTO solana_tracker_kol_holder_scans
+            (mint,status,requested_at,next_attempt_at,tracked_wallets_json)
+            VALUES ('mint-failed-once','pending',?,?,?)""",
+            (
+                self.now.isoformat(),
+                (self.now - timedelta(seconds=1)).isoformat(),
+                json.dumps([wallet]),
+            ),
+        )
+        connection.commit()
+        connection.close()
+        self.api.holder_error = SolanaTrackerError("temporary API failure")
+
+        self.assertEqual(
+            self.worker._request_kol_holder_scan_page(self.now), 1
+        )
+        self.assertEqual(
+            self.worker._request_kol_holder_scan_page(
+                self.now + timedelta(minutes=5)
+            ),
+            0,
+        )
+
+        connection = connect(self.db_path)
+        status = connection.execute(
+            """SELECT status FROM solana_tracker_kol_holder_scans
+            WHERE mint='mint-failed-once'"""
+        ).fetchone()[0]
+        connection.close()
+        self.assertEqual(status, "unavailable")
         self.assertEqual(
             [call[3] for call in self.api.calls if call[0] == "holders"],
             [None],

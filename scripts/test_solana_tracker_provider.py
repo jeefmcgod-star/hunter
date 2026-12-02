@@ -175,6 +175,24 @@ class SolanaTrackerProviderTests(unittest.TestCase):
         self.assertEqual(len(requests), 1)
         client.close()
 
+    def test_paginated_token_holders_does_not_fail_over_to_another_key(self):
+        requests = []
+
+        def handler(request):
+            requests.append(request)
+            return httpx.Response(403, json={"error": "forbidden"})
+
+        client = self.make_client(
+            api_keys=("key-a", "key-b"),
+            client=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
+        with self.assertRaises(SolanaTrackerError):
+            client.get_token_holders_page("mint-1")
+
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0].headers["x-api-key"], "key-a")
+        client.close()
+
     def test_pool_chart_extracts_candles_from_oclhv_response(self):
         candles = [{"time": 1795198500, "close": 0.00004}]
         client = self.make_client(

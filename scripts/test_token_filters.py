@@ -766,7 +766,7 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
         finally:
             connection.close()
 
-    def test_kol_holder_gate_defers_and_rechecks_full_holder_scan(self):
+    def test_kol_holder_gate_defers_and_rechecks_one_page_scan(self):
         mint = "kol-pending-recheck"
         snapshot_id = self._insert_candidate(
             stage="post-migration",
@@ -863,6 +863,59 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
             "PASS",
         )
         self.assertEqual(remaining_rechecks, 0)
+
+    def test_completed_kol_holder_scan_only_restarts_for_roster_changes(self):
+        mint = "kol-one-page-per-roster"
+        self._insert_candidate(
+            stage="post-migration",
+            market_cap=20_000,
+            mint=mint,
+        )
+        now = datetime.now(timezone.utc)
+        connection = sqlite3.connect(self.database_path)
+        connection.execute(
+            """UPDATE solana_tracker_kol_holder_scans
+            SET observed_at='2000-01-01T00:00:00+00:00'
+            WHERE mint=?""",
+            (mint,),
+        )
+        snapshot = connection.execute(
+            "SELECT mint,ts FROM snapshots WHERE mint=?",
+            (mint,),
+        ).fetchone()
+
+        self.assertEqual(
+            callouts._kol_wallet_holder_gate(
+                connection, {"mint": snapshot[0], "ts": snapshot[1]}
+            )["status"],
+            "PASS",
+        )
+        self.assertFalse(callouts._queue_kol_holder_scan(connection, mint, now))
+        connection.execute(
+            """INSERT INTO tracked_kol_wallets(address,name)
+            VALUES ('fixture-kol-wallet-3','Fixture KOL 3')"""
+        )
+        self.assertTrue(callouts._queue_kol_holder_scan(connection, mint, now))
+        scan = connection.execute(
+            """SELECT status,pages_fetched,observed_at,matched_wallets_json,
+                      tracked_wallets_json
+            FROM solana_tracker_kol_holder_scans WHERE mint=?""",
+            (mint,),
+        ).fetchone()
+        connection.close()
+
+        self.assertEqual(scan[0], "pending")
+        self.assertEqual(scan[1], 0)
+        self.assertIsNone(scan[2])
+        self.assertEqual(json.loads(scan[3]), [])
+        self.assertEqual(
+            json.loads(scan[4]),
+            [
+                "fixture-kol-wallet-1",
+                "fixture-kol-wallet-2",
+                "fixture-kol-wallet-3",
+            ],
+        )
 
     def _scan(
         self, *, mint_status="absent", freeze_status="absent",
@@ -1824,7 +1877,7 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
         connection.close()
         self.assertEqual(created[0], "post-migration")
 
-    def test_solana_tracker_risk_score_blocks_only_scores_above_five(self):
+    def test_solana_tracker_risk_score_blocks_only_scores_above_eight(self):
         boundary_snapshot_id = self._insert_candidate(
             stage="post-migration",
             market_cap=20_000,
@@ -1842,8 +1895,8 @@ class ActiveCalloutProfileIntegrationTests(unittest.TestCase):
 
         connection = sqlite3.connect(self.database_path)
         for snapshot_id, score in (
-            (boundary_snapshot_id, 5),
-            (high_snapshot_id, 5.01),
+            (boundary_snapshot_id, 8),
+            (high_snapshot_id, 8.01),
         ):
             connection.execute(
                 """UPDATE solana_tracker_token_info_observations

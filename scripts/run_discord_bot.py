@@ -483,124 +483,65 @@ def _callout_report_csv(records):
     return output.getvalue()
 
 
-_TEK_UTILITY_CALL_PATTERN = re.compile(
-    r"\b(?:tek|tech(?:nical|nology|nologies)?|utility|dexs?|"
-    r"launch\s*pads?|launchpads?|exchanges?|cexs?|"
-    r"compute(?:r|d|s|ing|ational)?|gpu|h100|"
-    r"inference|software|developer|api|ai|robotics|automation|"
-    r"semiconductor|chip|agentic)\b"
-    r"|\b(?:decentralized|decentralised) exchange\b"
-    r"|\bmachine learning\b|\bartificial intelligence\b"
-    r"|\bcloud computing\b|\bdata center\b|\bdata centre\b"
-    r"|\btrading platform\b|\border book\b|\baggregator\b|\bamm\b"
-    r"|\blaunch(?:ing|ed)?\s+(?:a\s+)?"
-    r"(?:launch\s*pad|launchpad|exchange|dex|cex)\b",
+_TEK_PRODUCT_LINK_PATTERN = re.compile(
+    r"(?:launch(?:pad|pads|anything|app|platform)?|"
+    r"dex|swap|exchange|trading|terminal|protocol|platform|"
+    r"technology|tech|software|developer|api|sdk|compute|inference|"
+    r"cloud|robotics|automation|semiconductor|gpu|artificialintelligence|"
+    r"machinelearning|data[-.]?center)",
     re.IGNORECASE,
 )
-_TEK_SOCIAL_HANDLE_PATTERN = re.compile(
-    r"exchanges?|launch\s*pads?|launchpads?|cexs?|(?<!in)dexs?",
-    re.IGNORECASE,
-)
-_TEK_COIN_MINT_OVERRIDES = frozenset({
-    "7au7hZMSaKbdzqV3tTLMe9tLbED1GCpxdDrR9cbpump",
+_SOCIAL_LINK_HOSTS = frozenset({
+    "x.com", "twitter.com", "t.me", "telegram.me", "discord.com",
+    "discord.gg", "youtube.com", "youtu.be", "instagram.com",
+    "tiktok.com", "facebook.com", "reddit.com", "medium.com",
 })
 
 
-def _split_compound_words(value):
-    value = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", value)
-    return re.sub(r"([A-Z])([A-Z][a-z])", r"\1 \2", value)
+def _is_tek_product_link(value):
+    if not isinstance(value, str) or not value.strip():
+        return False
+    try:
+        parsed = urlparse(value.strip() if "://" in value else f"https://{value.strip()}")
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host or any(
+        host == social_host or host.endswith(f".{social_host}")
+        for social_host in _SOCIAL_LINK_HOSTS
+    ):
+        return False
+    # A general website is not enough: the link itself must identify a
+    # technology product, launchpad, or platform.
+    return bool(_TEK_PRODUCT_LINK_PATTERN.search(f"{host} {parsed.path}"))
 
 
-def _is_tek_or_utility_coin(
-    mint, token_name, token_symbol, profile, assessment,
-):
-    if mint in _TEK_COIN_MINT_OVERRIDES:
-        return True
-    identity_parts = [token_name, token_symbol]
-    social_handles = []
+def _has_tek_product_link(profile, assessment):
+    links = []
     for source in (profile, assessment):
         if not isinstance(source, dict):
             continue
-        for field in (
-            "description", "category", "token_category", "token_type",
-            "project_type", "use_case", "utility", "narrative_category",
-            "narrative_summary",
-        ):
-            value = source.get(field)
+        for key in ("website", "website_url", "external_url", "app_url", "launchpad_url"):
+            value = source.get(key)
             if isinstance(value, str):
-                identity_parts.append(value)
-            elif isinstance(value, list):
-                identity_parts.extend(
-                    item for item in value if isinstance(item, str)
-                )
+                links.append(value)
+        custom_social = source.get("custom_social_description")
+        if isinstance(custom_social, dict):
+            value = custom_social.get("url")
+            if isinstance(value, str):
+                links.append(value)
         social_links = source.get("social_links")
         if isinstance(social_links, list):
             for item in social_links:
                 if not isinstance(item, dict):
                     continue
-                for key in ("url", "handle", "username", "screen_name"):
-                    value = item.get(key)
-                    if isinstance(value, str):
-                        social_handles.append(value)
-                        if key == "url":
-                            try:
-                                social_handles.extend(
-                                    part for part in urlparse(value).path.split("/")
-                                    if part
-                                )
-                            except ValueError:
-                                pass
-
-    # Social analysis and post-callout thesis objects keep account handles at
-    # varying nesting levels. Inspect only fields explicitly named as handles.
-    def collect_handles(value):
-        if isinstance(value, dict):
-            for key, child in value.items():
-                if (
-                    key.casefold() in {
-                        "handle", "username", "screen_name", "user_name",
-                    }
-                    and isinstance(child, str)
-                ):
-                    social_handles.append(child)
-                collect_handles(child)
-        elif isinstance(value, list):
-            for child in value:
-                collect_handles(child)
-
-    collect_handles(assessment)
-    narrative = assessment.get("narrative_analysis")
-    if isinstance(narrative, dict):
-        for field in ("narrative_category", "narrative_summary"):
-            value = narrative.get(field)
-            if isinstance(value, str):
-                identity_parts.append(value)
-    thesis = assessment.get("groq_post_callout_thesis")
-    if isinstance(thesis, dict):
-        thesis_analysis = thesis.get("analysis")
-        if isinstance(thesis_analysis, dict):
-            core_thesis = thesis_analysis.get("core_thesis")
-            if isinstance(core_thesis, dict):
-                value = core_thesis.get("text")
+                platform = str(item.get("platform", "")).casefold()
+                if platform in {"twitter", "x", "telegram", "discord", "youtube", "instagram", "tiktok"}:
+                    continue
+                value = item.get("url")
                 if isinstance(value, str):
-                    identity_parts.append(value)
-            positive_points = thesis_analysis.get("positive_points")
-            if isinstance(positive_points, list):
-                identity_parts.extend(
-                    item["text"] for item in positive_points
-                    if isinstance(item, dict)
-                    and isinstance(item.get("text"), str)
-                )
-    return any(
-        _TEK_UTILITY_CALL_PATTERN.search(_split_compound_words(value))
-        for value in identity_parts
-        if isinstance(value, str) and value
-    ) or any(
-        _TEK_SOCIAL_HANDLE_PATTERN.search(
-            _split_compound_words(value).casefold()
-        )
-        for value in social_handles if value
-    )
+                    links.append(value)
+    return any(_is_tek_product_link(link) for link in links)
 
 
 def _callout_embed(callout):
@@ -654,17 +595,19 @@ def _callout_embed(callout):
         token_title = f"${token_symbol}"
     else:
         token_title = f"Token {mint[:8]}" if isinstance(mint, str) else "Token"
+    custom_title = assessment.get("callout_title")
+    if isinstance(custom_title, str) and custom_title.strip():
+        token_title = custom_title.strip()
 
-    is_tek_coin = _is_tek_or_utility_coin(
-        mint, token_name, token_symbol, profile, assessment
-    )
+    is_tek_coin = _has_tek_product_link(profile, assessment)
+    display_title = f"TEK COIN: {token_title}" if is_tek_coin else token_title
 
     dexscreener_url = f"https://dexscreener.com/solana/{mint}"
     token_heading = (
         f"[{token_title}]({dexscreener_url})" if is_tek_coin else token_title
     )
     embed = discord.Embed(
-        title=token_title[:256],
+        title=display_title[:256],
         description=(
             f"**{token_heading}**\n**Mint:** `{mint}`"
             if is_tek_coin else f"**Mint:** `{mint}`"
@@ -676,6 +619,7 @@ def _callout_embed(callout):
     if isinstance(image_url, str) and image_url.startswith("https://"):
         embed.set_image(url=image_url)
     thesis = assessment.get("groq_post_callout_thesis")
+    custom_social_description = assessment.get("custom_social_description")
     thesis_generated = (
         isinstance(thesis, dict) and thesis.get("status") == "generated"
     )
@@ -696,7 +640,19 @@ def _callout_embed(callout):
         confidence_text = "LOW CONFIDENCE / HIGH RISK"
     embed.add_field(name="Confidence", value=confidence_text[:1024], inline=False)
 
-    if thesis_generated:
+    if isinstance(custom_social_description, dict):
+        social_text = custom_social_description.get("text")
+        social_url = custom_social_description.get("url")
+        if isinstance(social_text, str) and social_text.strip():
+            thesis_text = f"**Social read**\n> {social_text.strip()}"
+            if isinstance(social_url, str) and social_url.startswith("https://"):
+                social_label = custom_social_description.get("label")
+                if not isinstance(social_label, str) or not social_label.strip():
+                    social_label = "Website"
+                thesis_text += f"\n\n[{social_label.strip()}]({social_url})"
+        else:
+            custom_social_description = None
+    if custom_social_description is None and thesis_generated:
         positive_points = analysis.get("positive_points")
         thesis_social = thesis.get("social_evidence", {})
         thesis_social = thesis_social if isinstance(thesis_social, dict) else {}
@@ -784,6 +740,8 @@ def _callout_embed(callout):
             thesis_text += f"*Social evidence: {evidence_note}*"
         if not thesis_text:
             thesis_text = "Thesis text unavailable."
+    elif custom_social_description is not None:
+        pass
     elif callout.get("narrative_status") == "failed":
         thesis_text = "Thesis unavailable after bounded retries."
     else:

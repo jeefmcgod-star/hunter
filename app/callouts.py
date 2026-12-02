@@ -78,9 +78,9 @@ CALLOUT_OUTCOME_MAX_GAP_MINUTES = 75
 CALLOUT_HIGH_VOLUME_TO_MARKET_CAP_PREFERENCE = 1.7
 CALLOUT_FEE_MAX_AGE = timedelta(hours=25)
 CALLOUT_SECURITY_MAX_AGE = timedelta(minutes=2)
-CALLOUT_SOLANA_TRACKER_MAX_RISK_SCORE = 5.0
-KOL_HOLDER_SCAN_MAX_AGE = timedelta(minutes=2)
-KOL_HOLDER_SCAN_REFRESH_SECONDS = 60
+CALLOUT_SOLANA_TRACKER_MAX_RISK_SCORE = 8.0
+INSTANT_VOLUME_CALL_MIN_RATIO = 0.30
+INSTANT_VOLUME_CALL_MIN_LIQUIDITY_USD = 12000.0
 FINAL_RUGCHECK_RETRY_FLOOR_USD = 6000.0
 FINAL_RUGCHECK_RETRY_PASS_USD = 11000.0
 FINAL_RUGCHECK_RETRY_DELAY_SECONDS = 15
@@ -1655,7 +1655,7 @@ def _solana_tracker_risk_score_gate(connection, snapshot):
 
 
 def _kol_wallet_holder_gate(connection, snapshot):
-    """Require two tracked KOL wallets in a recent full holder scan."""
+    """Require two tracked KOL wallets in the first holder page."""
     as_of = _profile_time(
         snapshot.get("eligibility_as_of", snapshot.get("ts"))
     )
@@ -1745,6 +1745,16 @@ def _kol_wallet_holder_gate(connection, snapshot):
             "pages_fetched": scan[2],
             "total_holders": scan[3],
         }
+    if scan_status in {"failed", "unavailable"}:
+        return {
+            "status": "DEFER",
+            "reason": "solana_tracker_holder_scan_failed",
+            "observed_at": observed_at,
+            "last_error": scan[6],
+            "distinct_tracked_holders": None,
+            "pages_fetched": scan[2],
+            "total_holders": scan[3],
+        }
     observed_time = _profile_time(observed_at)
     age_seconds = (
         (as_of - observed_time).total_seconds()
@@ -1753,15 +1763,10 @@ def _kol_wallet_holder_gate(connection, snapshot):
     if (
         scan_status not in {"complete", "matched"}
         or age_seconds is None or age_seconds < 0
-        or age_seconds > KOL_HOLDER_SCAN_MAX_AGE.total_seconds()
     ):
         return {
             "status": "DEFER",
-            "reason": (
-                "solana_tracker_holder_scan_stale"
-                if scan_status in {"complete", "matched"}
-                else "solana_tracker_holder_scan_pending"
-            ),
+            "reason": "solana_tracker_holder_scan_pending",
             "scan_status": scan_status,
             "observed_at": observed_at,
             "age_seconds": age_seconds,
@@ -1773,7 +1778,7 @@ def _kol_wallet_holder_gate(connection, snapshot):
     passed = distinct_holders >= KOL_NORMAL_CONFIDENCE_MIN_BUYERS
     return {
         "status": "PASS" if passed else "DEFER",
-        "source": "Solana Tracker full paginated token-holder list",
+        "source": "Solana Tracker first paginated token-holder page",
         "as_of": as_of.isoformat(),
         "observed_at": observed_at,
         "age_seconds": age_seconds,
@@ -1802,7 +1807,7 @@ def _queue_kol_holder_scan(connection, mint, now):
         return False
     tracked_wallets_json = _json(tracked_wallets)
     row = connection.execute(
-        """SELECT status,observed_at,next_attempt_at,tracked_wallets_json
+        """SELECT tracked_wallets_json
         FROM solana_tracker_kol_holder_scans WHERE mint=?""",
         (mint,),
     ).fetchone()
@@ -1816,48 +1821,23 @@ def _queue_kol_holder_scan(connection, mint, now):
         )
         return True
 
-    status, observed_at, next_attempt_at, existing_wallets_json = row
+    existing_wallets_json = row[0]
     try:
         existing_wallets = json.loads(existing_wallets_json or "null")
     except (TypeError, json.JSONDecodeError):
         existing_wallets = None
-    if existing_wallets != tracked_wallets:
-        reset_scan = True
-    elif status in {"pending", "failed"}:
-        retry_at = _profile_time(next_attempt_at)
-        if status == "pending" or (retry_at is not None and now < retry_at):
-            return False
-        reset_scan = False
-    else:
-        observed_time = _profile_time(observed_at)
-        age_seconds = (
-            (now - observed_time).total_seconds()
-            if observed_time is not None else None
-        )
-        if (
-            age_seconds is not None and 0 <= age_seconds
-            < KOL_HOLDER_SCAN_REFRESH_SECONDS
-        ):
-            return False
-        reset_scan = True
+    if existing_wallets == tracked_wallets:
+        return False
 
-    if reset_scan:
-        connection.execute(
-            """UPDATE solana_tracker_kol_holder_scans
-            SET status='pending',requested_at=?,next_attempt_at=?,
-                observed_at=NULL,cursor=NULL,pages_fetched=0,total_holders=NULL,
-                matched_wallets_json='[]',tracked_wallets_json=?,
-                attempts=0,last_error=NULL
-            WHERE mint=?""",
-            (now_text, now_text, tracked_wallets_json, mint),
-        )
-    else:
-        connection.execute(
-            """UPDATE solana_tracker_kol_holder_scans
-            SET status='pending',requested_at=?,next_attempt_at=?,last_error=NULL
-            WHERE mint=?""",
-            (now_text, now_text, mint),
-        )
+    connection.execute(
+        """UPDATE solana_tracker_kol_holder_scans
+        SET status='pending',requested_at=?,next_attempt_at=?,
+            observed_at=NULL,cursor=NULL,pages_fetched=0,total_holders=NULL,
+            matched_wallets_json='[]',tracked_wallets_json=?,
+            attempts=0,last_error=NULL
+        WHERE mint=?""",
+        (now_text, now_text, tracked_wallets_json, mint),
+    )
     return True
 
 
@@ -3067,6 +3047,18 @@ def _filter_profile_allows_snapshot(
     else:
         initial_liquidity_minimum = TEST_ONLY_FINAL_RUGCHECK_RETRY_FLOOR_USD
         tracker_liquidity_minimum = TEST_ONLY_SOLANA_TRACKER_MIN_LIQUIDITY_USD
+    rule_values = _rule_values(snapshot)
+    instant_volume_ratio = _number(
+        rule_values.get("volume_to_market_cap_h24")
+    )
+    instant_liquidity_check = _solana_tracker_exact_pool_liquidity_gate(
+        snapshot, INSTANT_VOLUME_CALL_MIN_LIQUIDITY_USD
+    )
+    instant_volume_call = (
+        instant_volume_ratio is not None
+        and instant_volume_ratio > INSTANT_VOLUME_CALL_MIN_RATIO
+        and instant_liquidity_check.get("status") == "PASS"
+    )
     checks = {
         "verified_pump_migration": {
             "status": (
@@ -3143,7 +3135,7 @@ def _filter_profile_allows_snapshot(
             and snapshot.get("recheck_reason")
             == "final_rugcheck_liquidity_confirmation"
         )
-        if previous_final_status == "RETRY":
+        if previous_final_status == "RETRY" and not instant_volume_call:
             previous_value = _number(
                 previous_final_liquidity.get("observed_value_usd")
             )
@@ -3179,7 +3171,11 @@ def _filter_profile_allows_snapshot(
                 },
             }
             checks["final_rugcheck_liquidity"] = previous_final_liquidity
-        if previous_final_status == "RETRY" and not confirmation_recheck_due:
+        if (
+            previous_final_status == "RETRY"
+            and not instant_volume_call
+            and not confirmation_recheck_due
+        ):
             # Wait for the scheduled confirmation instead of
             # making extra RugCheck requests on unrelated scans.
             checks["final_rugcheck_liquidity"] = previous_final_liquidity
@@ -3285,22 +3281,48 @@ def _filter_profile_allows_snapshot(
         },
     }
     rule = _read_rule(metric_set)
-    rule_values = _rule_values(snapshot)
     frozen_results = _mandatory_rule_checks(rule, rule_values)
     frozen_statuses = [
         result["status"] for result in frozen_results.values()
     ]
+    standard_frozen_status = (
+        "PASS" if all(
+            status in {"PASS", "NOT_CONFIGURED", "NOT_APPLICABLE"}
+            for status in frozen_statuses
+        )
+        else "FAIL" if "FAIL" in frozen_statuses
+        else "UNSUPPORTED"
+    )
+    if instant_volume_call and standard_frozen_status != "PASS":
+        for result in frozen_results.values():
+            if result.get("status") != "PASS":
+                result["standard_status"] = result["status"]
+                result["status"] = "PASS"
+                result["reason"] = "overridden_by_instant_volume_liquidity_rule"
+    checks["instant_volume_call_gate"] = {
+        "status": "PASS" if instant_volume_call else "NOT_APPLICABLE",
+        "observed_volume_to_market_cap": instant_volume_ratio,
+        "required_volume_to_market_cap": {
+            "operator": ">", "value": INSTANT_VOLUME_CALL_MIN_RATIO,
+        },
+        "observed_solana_tracker_liquidity_usd": (
+            instant_liquidity_check.get("observed_value_usd")
+        ),
+        "required_solana_tracker_liquidity_usd": {
+            "operator": ">=", "value_usd":
+                INSTANT_VOLUME_CALL_MIN_LIQUIDITY_USD,
+        },
+        "reason": (
+            "instant_volume_and_liquidity_thresholds_met"
+            if instant_volume_call else "instant_volume_and_liquidity_thresholds_not_met"
+        ),
+    }
     checks["frozen_rule"] = {
         "name": rule.get("name"),
         "volume_threshold_schedule": rule.get("volume_threshold_schedule"),
-        "status": (
-            "PASS" if all(
-                status in {"PASS", "NOT_CONFIGURED", "NOT_APPLICABLE"}
-                for status in frozen_statuses
-            )
-            else "FAIL" if "FAIL" in frozen_statuses
-            else "UNSUPPORTED"
-        ),
+        "status": "PASS" if instant_volume_call else standard_frozen_status,
+        "standard_status": standard_frozen_status,
+        "override": "instant_volume_call" if instant_volume_call else None,
         "criteria": frozen_results,
     }
     checks["solana_tracker_exact_pool_liquidity_gate"] = (
@@ -4792,13 +4814,37 @@ def scan_new_snapshots(*, historical_snapshot_id=None):
                     elif is_recheck:
                         clear_callout_recheck(snapshot["id"])
                     continue
-                # Callout timing now checks only market-data freshness and
-                # configured pool age. Price momentum never gates delivery.
+                main_saved_checks = _read_eligibility_checks(
+                    connection, snapshot["id"], "main"
+                )
+                test_saved_checks = _read_eligibility_checks(
+                    connection, snapshot["id"], "test_only"
+                )
+                instant_callout = (
+                    main_eligible
+                    and main_saved_checks.get(
+                        "instant_volume_call_gate", {}
+                    ).get("status") == "PASS"
+                ) or (
+                    test_only_eligible
+                    and test_saved_checks.get(
+                        "instant_volume_call_gate", {}
+                    ).get("status") == "PASS"
+                )
+                # Callout timing normally checks market-data freshness and
+                # pool age. The explicit instant path dispatches immediately.
                 timing_config = _load_callout_timing_config()
-                timing = _pre_dispatch_timing_assessment(
-                    snapshot,
-                    {},
-                    config=timing_config,
+                timing = (
+                    {
+                        "status": "pass",
+                        "reason": "instant_volume_liquidity_rule",
+                    }
+                    if instant_callout else
+                    _pre_dispatch_timing_assessment(
+                        snapshot,
+                        {},
+                        config=timing_config,
+                    )
                 )
                 held_row = connection.execute(
                     "SELECT first_deferred_at FROM callout_timing_holds WHERE mint=?",
@@ -4903,11 +4949,8 @@ def scan_new_snapshots(*, historical_snapshot_id=None):
                     persist_timing_pass,
                     component="callout_scan",
                 )
-                # This is the final eligibility gate: exact-pair, fee,
-                # profile, frozen-rule, activity, RugCheck risk, and timing
-                # checks have all passed before the initial liquidity read.
-                # A passing initial read only schedules confirmation; neither
-                # read can create a callout until both liquidity checks pass.
+                # The instant-volume path skips only RugCheck liquidity
+                # confirmation; its saved RugCheck risk gate must still pass.
                 if not main_eligible:
                     test_checks = _read_eligibility_checks(
                         connection, snapshot["id"], "test_only"
@@ -4922,10 +4965,23 @@ def scan_new_snapshots(*, historical_snapshot_id=None):
                         and isinstance(previous_test_final, dict)
                         and previous_test_final.get("status") == "RETRY"
                     )
-                    test_final_check = _final_rugcheck_liquidity_check(
-                        snapshot["mint"],
-                        retry_attempt=test_retry_attempt,
-                        metric_set="test_only",
+                    test_instant_callout = (
+                        test_checks.get("instant_volume_call_gate", {}).get(
+                            "status"
+                        ) == "PASS"
+                    )
+                    test_final_check = (
+                        {
+                            "status": "PASS",
+                            "action": "allow",
+                            "reason": "instant_volume_liquidity_rule",
+                        }
+                        if test_instant_callout else
+                        _final_rugcheck_liquidity_check(
+                            snapshot["mint"],
+                            retry_attempt=test_retry_attempt,
+                            metric_set="test_only",
+                        )
                     )
                     test_checks, test_decision_status = (
                         _record_final_rugcheck_decision(
@@ -4993,9 +5049,22 @@ def scan_new_snapshots(*, historical_snapshot_id=None):
                     and isinstance(previous_main_final, dict)
                     and previous_main_final.get("status") == "RETRY"
                 )
-                final_rugcheck_check = _final_rugcheck_liquidity_check(
-                    snapshot["mint"],
-                    retry_attempt=main_retry_attempt,
+                main_instant_callout = (
+                    main_saved_checks.get("instant_volume_call_gate", {}).get(
+                        "status"
+                    ) == "PASS"
+                )
+                final_rugcheck_check = (
+                    {
+                        "status": "PASS",
+                        "action": "allow",
+                        "reason": "instant_volume_liquidity_rule",
+                    }
+                    if main_instant_callout else
+                    _final_rugcheck_liquidity_check(
+                        snapshot["mint"],
+                        retry_attempt=main_retry_attempt,
+                    )
                 )
                 test_checks_before_final = _read_eligibility_checks(
                     connection, snapshot["id"], "test_only"

@@ -1087,6 +1087,7 @@ class SolanaTrackerClient:
         payload = self.get_json(
             f"/tokens/{token}/holders/paginated",
             params=params,
+            _allow_key_failover=False,
             _response_is_usable=is_holder_page,
         )
         if not is_holder_page(payload):

@@ -54,8 +54,6 @@ DISCOVERY_FAILURE_RETRY_MAX_SECONDS = 5 * 60
 # the old two-second idle wait added latency when migration jobs were queued.
 TOKEN_INFO_CHECK_INTERVAL_SECONDS = 1
 KOL_HOLDER_PAGE_SIZE = 5000
-KOL_HOLDER_SCAN_RETRY_BASE_SECONDS = 30
-KOL_HOLDER_SCAN_RETRY_MAX_SECONDS = 300
 POST_FEE_STATS_SETTLE_SECONDS = 4
 RUGCHECK_UNAVAILABLE_RETRY_SECONDS = 60
 MIGRATION_FEE_SEARCH_MAX_WAIT_SECONDS = 60
@@ -3010,7 +3008,7 @@ class SolanaTrackerCollectionWorker:
                 """SELECT mint,status,cursor,pages_fetched,total_holders,
                           matched_wallets_json,tracked_wallets_json,attempts
                 FROM solana_tracker_kol_holder_scans
-                WHERE status IN ('pending','failed')
+                WHERE status='pending'
                   AND datetime(next_attempt_at)<=datetime(?)
                 ORDER BY datetime(next_attempt_at),requested_at,mint
                 LIMIT 1""",
@@ -3029,53 +3027,46 @@ class SolanaTrackerCollectionWorker:
                 not tracked_wallets
                 or any(not is_solana_public_key(wallet) for wallet in tracked_wallets)
             ):
-                roster_error = "tracked KOL wallet roster is unavailable or invalid."
-                cursor = job["cursor"]
-                mint = job["mint"]
-                attempt_count = int(job["attempts"] or 0)
-                next_attempt_at = (
-                    now + timedelta(seconds=KOL_HOLDER_SCAN_RETRY_BASE_SECONDS)
-                ).isoformat()
+                error = "tracked KOL wallet roster is unavailable or invalid."
                 run_write_transaction(
                     connection,
                     "defer_kol_holder_scan_without_roster",
                     lambda: connection.execute(
                         """UPDATE solana_tracker_kol_holder_scans
-                        SET status='failed',attempts=attempts+1,
-                            next_attempt_at=?,last_error=?
-                        WHERE mint=? AND status IN ('pending','failed')
+                        SET status='unavailable',last_error=?
+                        WHERE mint=? AND status='pending'
                           AND cursor IS ? AND tracked_wallets_json=?""",
-                        (
-                            next_attempt_at, roster_error, mint, cursor,
-                            original_wallets_json,
-                        ),
+                        (error, job["mint"], job["cursor"], original_wallets_json),
                     ),
                     component="solana_tracker_collection",
                 )
                 LOGGER.warning(
                     "Solana Tracker KOL holder scan deferred mint=%s "
-                    "reason=tracked_kol_roster_unavailable attempts=%s",
-                    mint, attempt_count + 1,
+                    "reason=tracked_kol_roster_unavailable",
+                    job["mint"],
                 )
                 return 1
             mint = job["mint"]
             state_cursor = job["cursor"]
-            cursor = state_cursor
             pages_fetched = int(job["pages_fetched"] or 0)
             total_holders = job["total_holders"]
             attempt_count = int(job["attempts"] or 0)
-            prior_status = job["status"]
             try:
                 previous_matches = json.loads(
                     job["matched_wallets_json"] or "[]"
                 )
             except (TypeError, json.JSONDecodeError):
                 previous_matches = None
-            if (
-                original_wallets_json != tracked_wallets_json
-                or not isinstance(previous_matches, list)
-                or any(wallet not in tracked_wallets for wallet in previous_matches)
-            ):
+
+            roster_changed = original_wallets_json != tracked_wallets_json
+            matches_valid = (
+                isinstance(previous_matches, list)
+                and all(
+                    isinstance(wallet, str) and wallet in tracked_wallets
+                    for wallet in previous_matches
+                )
+            )
+            if roster_changed:
                 def reset_holder_scan_state():
                     cursor_result = connection.execute(
                         """UPDATE solana_tracker_kol_holder_scans
@@ -3083,7 +3074,7 @@ class SolanaTrackerCollectionWorker:
                             matched_wallets_json='[]',tracked_wallets_json=?,
                             requested_at=?,next_attempt_at=?,attempts=0,
                             last_error=NULL
-                        WHERE mint=? AND status IN ('pending','failed')
+                        WHERE mint=? AND status='pending'
                           AND cursor IS ? AND tracked_wallets_json=?""",
                         (
                             tracked_wallets_json, now.isoformat(),
@@ -3102,22 +3093,113 @@ class SolanaTrackerCollectionWorker:
                 if reset_rows != 1:
                     return 0
                 state_cursor = None
-                cursor = None
                 pages_fetched = 0
                 total_holders = None
                 previous_matches = []
-                attempt_count = 0
                 LOGGER.info(
                     "Solana Tracker KOL holder scan restarted with current "
                     "roster mint=%s",
                     mint,
                 )
+                matches_valid = True
+                attempt_count = 0
+            elif pages_fetched > 0:
+                status = (
+                    "matched"
+                    if matches_valid and len(set(previous_matches)) >= 2
+                    else "complete" if matches_valid
+                    else "unavailable"
+                )
+                observed_at = now.isoformat() if status != "unavailable" else None
+                error = (
+                    None if matches_valid
+                    else "Stored holder scan results are malformed."
+                )
+                run_write_transaction(
+                    connection,
+                    "finalize_existing_kol_holder_scan",
+                    lambda: connection.execute(
+                        """UPDATE solana_tracker_kol_holder_scans
+                        SET status=?,observed_at=?,cursor=NULL,
+                            matched_wallets_json=?,tracked_wallets_json=?,
+                            last_error=?
+                        WHERE mint=? AND status='pending'
+                          AND cursor IS ? AND tracked_wallets_json=?""",
+                        (
+                            status, observed_at,
+                            _json(sorted(set(previous_matches)))
+                            if matches_valid else "[]",
+                            tracked_wallets_json, error, mint, state_cursor,
+                            original_wallets_json,
+                        ),
+                    ),
+                    component="solana_tracker_collection",
+                )
+                LOGGER.info(
+                    "Solana Tracker KOL holder scan finalized without another "
+                    "request mint=%s status=%s",
+                    mint, status,
+                )
+                return 1
+            elif attempt_count > 0:
+                error = "A previous holder request failed; it will not be retried."
+                run_write_transaction(
+                    connection,
+                    "finalize_failed_kol_holder_scan",
+                    lambda: connection.execute(
+                        """UPDATE solana_tracker_kol_holder_scans
+                        SET status='unavailable',observed_at=NULL,
+                            cursor=NULL,matched_wallets_json='[]',
+                            tracked_wallets_json=?,last_error=?
+                        WHERE mint=? AND status='pending'
+                          AND cursor IS ? AND tracked_wallets_json=?""",
+                        (
+                            tracked_wallets_json, error, mint, state_cursor,
+                            original_wallets_json,
+                        ),
+                    ),
+                    component="solana_tracker_collection",
+                )
+                LOGGER.warning(
+                    "Solana Tracker KOL holder scan marked unavailable "
+                    "without another request mint=%s",
+                    mint,
+                )
+                return 1
+            elif not matches_valid or state_cursor is not None:
+                def reset_unstarted_holder_scan():
+                    cursor_result = connection.execute(
+                        """UPDATE solana_tracker_kol_holder_scans
+                        SET cursor=NULL,pages_fetched=0,total_holders=NULL,
+                            matched_wallets_json='[]',tracked_wallets_json=?,
+                            requested_at=?,next_attempt_at=?,attempts=0,
+                            last_error=NULL
+                        WHERE mint=? AND status='pending'
+                          AND cursor IS ? AND tracked_wallets_json=?""",
+                        (
+                            tracked_wallets_json, now.isoformat(),
+                            now.isoformat(), mint, state_cursor,
+                            original_wallets_json,
+                        ),
+                    )
+                    return cursor_result.rowcount
+
+                reset_rows, _ = run_write_transaction(
+                    connection,
+                    "reset_unstarted_kol_holder_scan",
+                    reset_unstarted_holder_scan,
+                    component="solana_tracker_collection",
+                )
+                if reset_rows != 1:
+                    return 0
+                state_cursor = None
+                previous_matches = []
         finally:
             connection.close()
 
         try:
             page = self.api_client.get_token_holders_page(
-                mint, limit=KOL_HOLDER_PAGE_SIZE, cursor=cursor
+                mint, limit=KOL_HOLDER_PAGE_SIZE, cursor=None
             )
             if not isinstance(page, dict):
                 raise SolanaTrackerError(
@@ -3138,7 +3220,6 @@ class SolanaTrackerCollectionWorker:
                     and (
                         not isinstance(next_cursor, str)
                         or not next_cursor.strip()
-                        or next_cursor == cursor
                     )
                 )
             ):
@@ -3167,34 +3248,23 @@ class SolanaTrackerCollectionWorker:
                     if amount > 0:
                         matches.add(wallet)
             pages_fetched += 1
-            complete = len(matches) >= 2 or not has_more
-            status = (
-                "matched" if len(matches) >= 2
-                else "complete" if complete
-                else "pending"
-            )
-            saved_cursor = next_cursor if status == "pending" else None
-            observed_at = now.isoformat() if complete else None
-            next_attempt_at = (
-                (now + timedelta(seconds=TOKEN_INFO_CHECK_INTERVAL_SECONDS)).isoformat()
-                if status == "pending" else None
-            )
+            status = "matched" if len(matches) >= 2 else "complete"
+            observed_at = now.isoformat()
             connection = self._connect_db()
             try:
                 def persist_holder_page():
                     cursor_result = connection.execute(
                         """UPDATE solana_tracker_kol_holder_scans
-                        SET status=?,requested_at=?,next_attempt_at=COALESCE(?,next_attempt_at),
-                            observed_at=?,cursor=?,pages_fetched=?,total_holders=?,
+                        SET status=?,requested_at=?,observed_at=?,cursor=NULL,
+                            pages_fetched=?,total_holders=?,
                             matched_wallets_json=?,tracked_wallets_json=?,
                             attempts=0,last_error=NULL
-                        WHERE mint=? AND status IN ('pending','failed')
+                        WHERE mint=? AND status='pending'
                           AND cursor IS ? AND tracked_wallets_json=?""",
                         (
-                            status, now.isoformat(), next_attempt_at,
-                            observed_at, saved_cursor, pages_fetched,
+                            status, now.isoformat(), observed_at, pages_fetched,
                             total_holders, _json(sorted(matches)),
-                            tracked_wallets_json, mint, cursor,
+                            tracked_wallets_json, mint, state_cursor,
                             tracked_wallets_json,
                         ),
                     )
@@ -3217,25 +3287,13 @@ class SolanaTrackerCollectionWorker:
                 return 0
             LOGGER.info(
                 "Solana Tracker KOL holder scan mint=%s status=%s "
-                "matched_wallets=%s pages_fetched=%s total_holders=%s",
+                "matched_wallets=%s pages_fetched=%s total_holders=%s "
+                "has_more=%s",
                 mint, status, len(matches), pages_fetched, total_holders,
+                has_more,
             )
             return 1
         except (SolanaTrackerError, ValueError) as error:
-            retry_after = getattr(error, "retry_after_seconds", None)
-            delay = (
-                max(1.0, float(retry_after))
-                if isinstance(retry_after, (int, float))
-                and math.isfinite(retry_after)
-                else min(
-                    KOL_HOLDER_SCAN_RETRY_BASE_SECONDS
-                    * (2 ** min(attempt_count, 4)),
-                    KOL_HOLDER_SCAN_RETRY_MAX_SECONDS,
-                )
-            )
-            next_attempt_at = (
-                now + timedelta(seconds=delay)
-            ).isoformat()
             connection = self._connect_db()
             try:
                 run_write_transaction(
@@ -3243,12 +3301,11 @@ class SolanaTrackerCollectionWorker:
                     "record_kol_holder_scan_failure",
                     lambda: connection.execute(
                         """UPDATE solana_tracker_kol_holder_scans
-                        SET status='failed',attempts=attempts+1,
-                            next_attempt_at=?,last_error=?
-                        WHERE mint=? AND status IN ('pending','failed')
+                        SET status='unavailable',attempts=attempts+1,
+                            last_error=?
+                        WHERE mint=? AND status='pending'
                           AND cursor IS ? AND tracked_wallets_json=?""",
                         (
-                            next_attempt_at,
                             f"{type(error).__name__}: {error}"[:500],
                             mint, state_cursor, tracked_wallets_json,
                         ),
@@ -3259,9 +3316,8 @@ class SolanaTrackerCollectionWorker:
                 connection.close()
             LOGGER.warning(
                 "Solana Tracker KOL holder scan failed mint=%s "
-                "status=%s pages_fetched=%s retry_at=%s error=%s",
-                mint, prior_status, pages_fetched, next_attempt_at,
-                type(error).__name__,
+                "pages_fetched=%s error=%s",
+                mint, pages_fetched, type(error).__name__,
             )
             return 1
 

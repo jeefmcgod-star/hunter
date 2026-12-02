@@ -22,8 +22,12 @@ from app.providers.solana_tracker import configured_solana_tracker_api_keys
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ROSTER_PATH = ROOT / "config" / "kol_wallets.json"
 STREAM_URL = "wss://datastream.solanatracker.io/{}"
-KOL_TRADE_ROOM = "transaction:kol"
+KOL_TRADE_ROOM = "v2:transaction:kol"
 LOGGER = logging.getLogger(__name__)
+
+
+class DatastreamSubscriptionError(Exception):
+    """A Datastream room could not be confirmed as joined."""
 
 
 def build_datastream_url(*, websocket_url=None, datastream_api_key=None, api_key=None):
@@ -56,6 +60,8 @@ def build_datastream_url(*, websocket_url=None, datastream_api_key=None, api_key
 
 def describe_datastream_error(error):
     """Summarize disconnects without exposing a credential-bearing URL."""
+    if isinstance(error, DatastreamSubscriptionError):
+        return str(error)[:240]
     if isinstance(error, websockets.exceptions.ConnectionClosed):
         reason = getattr(error, "reason", None)
         suffix = f", reason={reason!r}" if reason else ""
@@ -77,8 +83,46 @@ async def reply_to_datastream_ping(websocket, message):
     return False
 
 
+async def wait_for_datastream_join(websocket, room, *, timeout=15):
+    """Wait for the provider to confirm the requested room subscription."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    pending_messages = []
+    while True:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            raise DatastreamSubscriptionError(
+                f"Datastream did not confirm joining {room} within {timeout}s."
+            )
+        try:
+            raw = await asyncio.wait_for(websocket.recv(), timeout=remaining)
+        except asyncio.TimeoutError as error:
+            raise DatastreamSubscriptionError(
+                f"Datastream did not confirm joining {room} within {timeout}s."
+            ) from error
+        try:
+            message = json.loads(raw)
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if not isinstance(message, dict):
+            continue
+        if await reply_to_datastream_ping(websocket, message):
+            continue
+        if message.get("type") == "joined" and message.get("room") == room:
+            return pending_messages
+        if message.get("type") == "error":
+            detail = message.get("message")
+            if not isinstance(detail, str) or not detail.strip():
+                detail = "provider returned an unspecified error"
+            raise DatastreamSubscriptionError(
+                f"Datastream rejected the {room} subscription: {detail[:180]}"
+            )
+        if message.get("type") == "message":
+            pending_messages.append(message)
+
+
 def load_wallet_roster(path=DEFAULT_ROSTER_PATH):
-    """Load and validate unique addresses from the compact Hunter roster."""
+    """Load unique addresses from Hunter or Solana Tracker roster JSON."""
     try:
         payload = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
@@ -89,7 +133,10 @@ def load_wallet_roster(path=DEFAULT_ROSTER_PATH):
     for item in payload:
         if not isinstance(item, dict):
             raise ValueError("Every KOL roster entry must be an object.")
-        address, name = item.get("address"), item.get("name")
+        address = item.get("address")
+        if address is None:
+            address = item.get("trackedWalletAddress")
+        name = item.get("name")
         if not is_solana_public_key(address):
             raise ValueError(f"Invalid Solana wallet address in KOL roster: {address!r}")
         if not isinstance(name, str) or not name.strip():
@@ -113,23 +160,30 @@ def normalize_wallet_trade(message, *, expected_wallet=None):
     side = data.get("type")
     if side not in {"buy", "sell"}:
         return None
-    token = data.get("token")
-    token = token if isinstance(token, dict) else {}
+    token_value = data.get("token")
+    if isinstance(token_value, str):
+        mint = token_value
+        token = {}
+    else:
+        mint = None
+        token = token_value if isinstance(token_value, dict) else {}
     metadata = data.get("meta")
     metadata = metadata if isinstance(metadata, dict) else {}
     from_leg = data.get("from") or token.get("from") or metadata.get("from")
     to_leg = data.get("to") or token.get("to") or metadata.get("to")
-    if not isinstance(from_leg, dict) or not isinstance(to_leg, dict):
-        return None
-    from_mint = from_leg.get("address") or from_leg.get("mint")
-    to_mint = to_leg.get("address") or to_leg.get("mint")
-    if side == "buy":
-        mint, token_leg = to_mint, to_leg
-    else:
-        mint, token_leg = from_mint, from_leg
-    nested_token = token_leg.get("token")
-    if isinstance(nested_token, dict):
-        mint = nested_token.get("address") or mint
+    token_leg = {}
+    if mint is None:
+        if not isinstance(from_leg, dict) or not isinstance(to_leg, dict):
+            return None
+        from_mint = from_leg.get("address") or from_leg.get("mint")
+        to_mint = to_leg.get("address") or to_leg.get("mint")
+        if side == "buy":
+            mint, token_leg = to_mint, to_leg
+        else:
+            mint, token_leg = from_mint, from_leg
+        nested_token = token_leg.get("token")
+        if isinstance(nested_token, dict):
+            mint = nested_token.get("address") or mint
     mint = mint or data.get("mint")
     signature = data.get("tx")
     timestamp = data.get("time")
@@ -146,7 +200,7 @@ def normalize_wallet_trade(message, *, expected_wallet=None):
         return None
     amount = token_leg.get("amount", data.get("amount"))
     amount = _finite_number(amount)
-    volume = data.get("volume")
+    volume = data.get("volumeUsd", data.get("volume"))
     volume_usd = volume.get("usd") if isinstance(volume, dict) else volume
     volume_usd = _finite_number(volume_usd)
     return {
@@ -165,10 +219,17 @@ def normalize_kol_datastream_message(message, *, tracked_wallets):
     """Extract configured wallets from the provider's shared KOL trade room."""
     if not isinstance(message, dict):
         return []
-    if message.get("type") != "message" or message.get("room") != KOL_TRADE_ROOM:
+    if message.get("type") != "message" or message.get("room") not in {
+        KOL_TRADE_ROOM, "transaction:kol",
+    }:
         return []
     payload = message.get("data")
-    trades = payload if isinstance(payload, list) else [payload]
+    if isinstance(payload, dict):
+        trades = payload.get("trades")
+    else:
+        trades = payload if isinstance(payload, list) else []
+    if not isinstance(trades, list):
+        return []
     normalized = []
     for item in trades:
         trade = normalize_wallet_trade(item)
@@ -211,9 +272,9 @@ class KolWalletTrackerWorker:
         connection = connect(self.db_path)
         try:
             def sync():
+                connection.execute("DELETE FROM tracked_kol_wallets")
                 connection.executemany(
-                    "INSERT INTO tracked_kol_wallets(address,name) VALUES (?,?) "
-                    "ON CONFLICT(address) DO UPDATE SET name=excluded.name",
+                    "INSERT INTO tracked_kol_wallets(address,name) VALUES (?,?)",
                     roster.items(),
                 )
             run_write_transaction(connection, "sync_kol_wallet_roster", sync,
@@ -232,14 +293,21 @@ class KolWalletTrackerWorker:
                     """INSERT INTO kol_wallet_stream_state
                     (id,status,connected_since,updated_at,last_error) VALUES (1,?,?,?,?)
                     ON CONFLICT(id) DO UPDATE SET status=excluded.status,
-                    connected_since=COALESCE(excluded.connected_since,
-                        kol_wallet_stream_state.connected_since),
+                    connected_since=excluded.connected_since,
                     updated_at=excluded.updated_at,last_error=excluded.last_error""",
                     (status, connected_since, now, error),
                 ), component="kol_wallet_tracker",
             )
         finally:
             connection.close()
+        log = LOGGER.warning if status in {"reconnecting", "failed"} else LOGGER.info
+        log(
+            "Solana Tracker KOL wallet stream status=%s connected_since=%s "
+            "error=%s",
+            status,
+            connected_since,
+            error,
+        )
         print(
             f"Solana Tracker KOL wallet stream status={status}"
             + (f" error={error[:240]}" if error else ""),
@@ -264,6 +332,23 @@ class KolWalletTrackerWorker:
         finally:
             connection.close()
 
+    async def _process_stream_message(self, message, roster):
+        for trade in normalize_kol_datastream_message(
+            message, tracked_wallets=roster
+        ):
+            for attempt in range(3):
+                try:
+                    await asyncio.to_thread(self._persist_trade, trade)
+                    break
+                except sqlite3.Error:
+                    if attempt == 2:
+                        LOGGER.exception(
+                            "Could not persist KOL trade for mint=%s signature=%s",
+                            trade["mint"], trade["signature"],
+                        )
+                    else:
+                        await asyncio.sleep(0.25 * (2 ** attempt))
+
     async def _consume(self):
         roster = self._roster()
         delay = 1
@@ -278,7 +363,12 @@ class KolWalletTrackerWorker:
                     await websocket.send(json.dumps({
                         "type": "join", "room": KOL_TRADE_ROOM
                     }))
+                    pending_messages = await wait_for_datastream_join(
+                        websocket, KOL_TRADE_ROOM
+                    )
                     self._set_state("connected", connected_since=connected_since)
+                    for message in pending_messages:
+                        await self._process_stream_message(message, roster)
                     while not self.stop_event.is_set():
                         try:
                             raw = await asyncio.wait_for(websocket.recv(), timeout=1)
@@ -290,26 +380,22 @@ class KolWalletTrackerWorker:
                             continue
                         if await reply_to_datastream_ping(websocket, message):
                             continue
-                        for trade in normalize_kol_datastream_message(
-                            message, tracked_wallets=roster
-                        ):
-                            for attempt in range(3):
-                                try:
-                                    await asyncio.to_thread(self._persist_trade, trade)
-                                    break
-                                except sqlite3.Error as error:
-                                    if attempt == 2:
-                                        LOGGER.exception(
-                                            "Could not persist KOL trade for mint=%s signature=%s",
-                                            trade["mint"], trade["signature"],
-                                        )
-                                    else:
-                                        await asyncio.sleep(0.25 * (2 ** attempt))
-            except (OSError, websockets.exceptions.WebSocketException, asyncio.TimeoutError) as error:
+                        await self._process_stream_message(message, roster)
+            except (
+                OSError, websockets.exceptions.WebSocketException,
+                asyncio.TimeoutError, DatastreamSubscriptionError,
+            ) as error:
                 connected_for = asyncio.get_running_loop().time() - connection_started
                 if connected_for >= 30:
                     delay = 1
                 error_summary = describe_datastream_error(error)
+                LOGGER.warning(
+                    "Solana Tracker KOL Datastream disconnected "
+                    "connected_for_seconds=%.1f retry_in_seconds=%s error=%s",
+                    connected_for,
+                    delay,
+                    error_summary,
+                )
                 self._set_state(
                     "reconnecting",
                     error=f"{error_summary}; retry_in={delay}s",
