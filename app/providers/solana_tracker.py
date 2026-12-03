@@ -29,11 +29,11 @@ DEFAULT_MONTHLY_REQUEST_BUDGET_PER_KEY = 2_500
 DEFAULT_REQUEST_INTERVAL_SECONDS = 1.0
 DEFAULT_429_COOLDOWN_SECONDS = 1.0
 MAX_RETRY_AFTER_SECONDS = 24 * 60 * 60
-MAX_KEY_FAILOVERS_PER_REQUEST = 1
-MAX_KEY_ATTEMPTS_PER_REQUEST = 1 + MAX_KEY_FAILOVERS_PER_REQUEST
+MAX_KEY_ATTEMPTS_PER_REQUEST = 4
+MAX_KEY_FAILOVERS_PER_REQUEST = MAX_KEY_ATTEMPTS_PER_REQUEST - 1
 MAX_TOKEN_HOLDER_PAGE_SIZE = 5000
-# A request may try one alternate configured key. It ends on the first usable
-# response or after its two-attempt limit.
+# A request rotates through up to four distinct configured keys and ends on
+# the first usable response or when its per-request attempt limit is reached.
 FORBIDDEN_KEY_QUARANTINE_SECONDS = 24 * 60 * 60
 _USAGE_SCHEMA_READY = set()
 LOGGER = logging.getLogger(__name__)
@@ -127,12 +127,15 @@ def configured_solana_tracker_api_keys():
     load_dotenv(ROOT / ".env", override=False)
     keys = []
     # Accept the unsuffixed key and every numbered key slot.
-    names = ["SOLANA_TRACKER_API_KEY"]
-    names.extend(
-        name for name in os.environ
-        if name.startswith("SOLANA_TRACKER_API_KEY_")
-        and name.rsplit("_", 1)[-1].isdigit()
+    numbered_names = sorted(
+        (
+            name for name in os.environ
+            if name.startswith("SOLANA_TRACKER_API_KEY_")
+            and name.rsplit("_", 1)[-1].isdigit()
+        ),
+        key=lambda name: int(name.rsplit("_", 1)[-1]),
     )
+    names = ["SOLANA_TRACKER_API_KEY", *numbered_names]
     for name in names:
         value = os.getenv(name, "").strip()
         if value and value not in keys:
@@ -755,10 +758,12 @@ class SolanaTrackerClient:
                 return False, None
             LOGGER.warning(
                 "Solana Tracker request failed; trying next configured key "
-                "endpoint=%s key_fingerprint=%s tried=%s/%s reason=%s",
+                "endpoint=%s key_fingerprint=%s tried=%s/%s "
+                "configured_keys=%s reason=%s",
                 endpoint,
                 hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16],
                 len(tried_key_fingerprints), MAX_KEY_ATTEMPTS_PER_REQUEST,
+                len(self.api_keys),
                 reason,
             )
             return True, self.get_json(
